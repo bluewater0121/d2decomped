@@ -271,13 +271,47 @@ The base y is 539 (= 60 + 255 + 224):
   by `FUN_0055eea0`. Any other mode comes off its body slot
   (`FUN_00627d40` → `FUN_00560cd0`, which needs nothing else on the
   cursor). A belt item has no body slot, so that fails and the sale
-  returns with nothing paid and no message. A worn belt sold spills its
-  boxes (`FUN_005608c0`). d2d: the World's `cmd::Sell`.
+  returns with nothing paid and no message (the vendor's copy, made
+  first, is freed: `FUN_00557fd0` at `0x579a2f`). A worn belt sold spills
+  its boxes (`FUN_005608c0`). d2d: the World's `cmd::Sell`.
+- The client never asks to sell a belt item: the belt's clicks don't
+  look at the store. A left click (`FUN_00498870`) sends C->S 0x24 with
+  an empty hand (`0x498918`), 0x23 or 0x25 with a Beltable item held
+  (`0x4988d4` / `0x4988c8`); a use (`FUN_00499d10` -> `FUN_00498a90`)
+  sends 0x26 (`0x498b4d`). Neither calls the sell click `FUN_004b3870`
+  (the only caller of the 0x32 / 0x33 sender `FUN_004b2650`) nor goes
+  through the grids' Ctrl + click sale (`FUN_0048ffe0`, `0x490261`). A
+  belt potion is sold by lifting it (its column drops, `FUN_0055edc0`)
+  and selling it from the cursor. d2d's belt clicks don't sell either,
+  and its World refuses a belt item's sale as above. One lifted into the
+  hand sells as the cursor's (mode 4): d2d's held item keeps the belt
+  box it came from, so the World's `cmd::Sell` takes the hand's item
+  before its belt and body-slot checks.
+- The answers' sounds (`FUN_004b53f0`, both through `FUN_004b9a00`):
+  result 1 (sold) plays Sounds.txt 0xdd, item_gold (`0x4b5426`); result
+  0 (bought) plays the row in `0x7c0d5b` (`0x4b545c`), then clears it.
+  The buy's sender `FUN_004b2650` stores there the stock item's
+  dropsound (`FUN_004c1d60`, `0x4b27bf`), so every buy, a Shift + right
+  click's included, plays the bought item's dropsound; the 0x9c item
+  that follows into the belt (action 0xe, `FUN_004c4130`) plays nothing
+  more. d2d: the World's `cmd::Buy` and `cmd::Sell` cue them.
 - The client (FUN_004b6390 -> FUN_004b53f0) answers 7..0x10 with an
   NPC-menu box at the mouse (FUN_00468730 / 40): the text in colour 1
   (red), line height 0x15, over "Continue" (0xd4b, height 0xf, handler
   0x4b4cf0). Texts: 7 / 8 0xd1e, 9 / 0xd / 0xe 0xd21, 10 0xd1c, 11 0xd20,
   12 0xd22, 15 0xd23, 16 0xd1d (string.tbl "TransactionResults4".."11").
+  Before the box (dialog state `0x7c0c6b` 5 -> 6) the store panel goes to
+  mode 7 (`FUN_00487d30`: `0x7bcbf0`): no button drawn down, no clicks
+  taken (`FUN_00486b30` refuses 7). A refused sale whose item is still
+  in the cursor (`0x7c0d31` 2, `0x7c0d3f` 1) gets the hand cursor
+  (`FUN_00468070`). Continue (`LAB_004b4cf0`): `FUN_00466fe0`, the click
+  (`FUN_004b9a00(1)`), the box freed, then state 3 (the store open) and
+  `FUN_00487d40`: mode 7 -> 1 (it asserts 7), four panel words cleared
+  (`0x7bc9e4`, `0x7bc9f8`, `0x7bca0c`, `0x7bca20`), the hand cursor. Mode
+  1 is the plain store, so a buy, sell or repair button toggled on is off
+  after a refusal. A refusal at state 0xc (the NPC's service box, not
+  the store) goes back to the NPC's menu (`FUN_004b4830`), or the
+  repair panel when `0x7c0d31` is 5. d2d: `rules::Store::refused`.
 - d2d: `rules::Trade`, `rules::sellable`, `ev::TradeRefused`,
   `open_trade_refused`.
 
@@ -349,8 +383,15 @@ worn items only: the 13 body slots, not the inventory grid or the stash
 
 ## Gambling (FUN_0062efb0 mode 2 → FUN_00629370)
 
-Menu entry 0xd46. Price: rings and amulets cost their "gamble cost"
-column. Everything else, with C = max(clvl, 5), qlvl the base's level:
+Menu entry 0xd46. The price is the item's normal version's: FUN_00629370
+looks up FUN_006287d0(item), the Items record's normcode (+0x84) when it
+is non-zero, else its code (+0x80) (`0x629379..0x62938b`), so an
+exceptional or elite base on the tab costs what its normal one does
+(`tools/emu/gamble_price.py`, 73,062 cases). Mode 2 takes this path when
+the item's version (item data +0x30, FUN_0062a670) is at least 1; with 0
+it is the normal record's +0xd4 (`0x62f09d..0x62f0af`, read, not run).
+Rings and amulets cost their "gamble cost" column. Everything else, with
+C = max(clvl, 5), qlvl the normal base's level and its uber / ultra codes:
 
     pb  = max(0, (clvl − exceptional qlvl) × 100 / 2 + 1)    (of 10000)
     pu  = max(0, (clvl − elite qlvl)       × 100 / 4 + 1)
@@ -412,9 +453,12 @@ The list is the player's own, and it lasts one talk with the vendor:
 - An interaction cut short (`FUN_00555500` → `FUN_00536b50`) frees the
   node whether or not anyone else is talking.
 
-d2d rolls a list at every opening, so every talk gets a new one, as in
-game.exe. Not yet: game.exe keeps the player's list if another player
-is still talking to the vendor when they close.
+d2d (`World::deal`): CloseTrade with another player still talking to
+the vendor (their `talking[0]`, on the same level) keeps the closer's
+list in `World::kept_gambles`, and their next opening takes it back
+instead of rolling; else the list is dropped and the next talk rolls a
+new one. Leaving town drops the kept lists with the stocks
+(`FUN_00536580` frees the record's +8 list too).
 
 ## Item generation (d2d, `components/rules` `generate_item`)
 
@@ -432,7 +476,13 @@ else rare.
   held) at x 155, bottom 100; the stash gold (stat 15) at x 245,
   baseline 100. Over the coin's box (`FUN_00486820`: 20x18 up from
   (153, 102)) string 0x101c "Withdraw" at x 133, baseline 82. The
-  inventory's coin box is (483, 471) the same way.
+  inventory's coin box is (483, 471) the same way. In a classic game
+  (`FUN_0044dcc0` 0) all of the stash's sit 0xc4 lower (coin bottom foot -
+  0xf4 against - 0x1b8, box foot - 0xf2 against - 0x1b6, Withdraw foot -
+  0x106 against - 0x1ca), its grid is inventory.txt "Bank Page2" (record 8
+  + 0x10, `FUN_004835b0`) and its `bank` art goes where `TradeStash`'s does
+  (`FUN_0048edf0`: quarters at x, x + 0x100, bottoms foot - 0xe0 / - 0x30).
+  d2d: `stash_gold_drop`, `stash_art_spot` (storage_close.hpp).
 - The server's 0x4f buttons with a stash open (`FUN_00564d50`): 0x13
   withdraws `n` (n <= stash gold, carried + n <= clvl x 10000
   (`FUN_00622e70`), else nothing moves and a message); 0x14 deposits
@@ -449,6 +499,13 @@ else rare.
   (`0x454080`): 0/1 C->S 0x50 (u32 player id, u32 amount; `FUN_00535510`
   drops it), 2 `FUN_004b9110` (0x4f 8), 3 0x4f 0x14, 4 0x4f 0x13; an
   amount of 0 sends nothing but a trade's.
+- The box's fonts: the amount's edit box takes font 1 (Font16) as its
+  last argument (+0x4e, `set_font` at 0x4bb246 / 0x4bb7fa). A button's
+  string shows only while the mouse is over its art, x .. x + width by
+  bottom - height .. bottom, edges in (ButtonImplementation's draw
+  0x4bb000, slot 1 of vtable 0x6da6f4): Font16 (ECX 1 at 0x4bb088),
+  colour 0, at x + (width - text) / 2, baseline bottom - height - 5
+  (`FUN_00502320`), then the old font back. d2d: `draw_gold_box`.
 - The spinner (`SpinnerImplementation`, vtable 0x6da83c; the box's
   callback 0x453fe0 adds the step, at most the gold it's from, or takes
   it, not below 0): a click on an arrow (`FUN_004bc0a0`) notes the tick
@@ -456,7 +513,8 @@ else rare.
   (+0x40, cleared on release) and asks `FUN_004bbfb0` for a step: none
   if under 70 ms (0x46) since the last, else 1 for the first second, the
   count >> 5 past 1000 ms, >> 4 past 2000, >> 2 past 3000, and (ms held
-  >> 11) x the count past 4096. d2d counts the draws at 25 a second.
+  >> 11) x the count past 4096. d2d counts its frames drawn the same
+  (`GoldBox::draws`, `ClientSession::update`).
 - A button's hover (`FUN_004886c0`): box x .. x + 0x2d by 432..474, the
   string centred on x = 80 + the button table's x, bottom 440. Repair
   all's string 0x276f ("Repair all equipment: %d") takes the total

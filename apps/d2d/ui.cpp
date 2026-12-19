@@ -3,15 +3,19 @@
 #include "ui.hpp"
 
 #include "common.hpp"
+#include "input/touch/input.hpp"
 #include "scene.hpp"
 
+#include <box_pieces.hpp>
 #include <dc6.hpp>
+#include <hire.hpp>
 #include <hire_list.hpp>
 #include <monster_ids.hpp>
 #include <palette.hpp>
 #include <quests.hpp>
 #include <quests_act5.hpp>
 #include <rules.hpp>
+#include <text_units.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -83,6 +87,7 @@ NpcMenuState open_npc_menu(const Scene& scene, const Level& level, int npc, int 
                                 : id == 0xfb1 || id == 0x58dc || id == 0x58dd ? NpcMenuState::kImbue
                                 : id == 0x1507 ? NpcMenuState::kResurrectMerc : NpcMenuState::kClose });
     menu.lines.push_back({ string_id(scene, 0x102e), 15 });
+    menu.select_first();                 // FUN_004b85f0 selects the first choosable line it adds
     layout_npc_menu(scene, menu, screen_x, screen_y);
     return menu;
 }
@@ -95,22 +100,26 @@ std::string resurrect_line(const Scene& scene, int merc_type, int name_index, in
     return line;
 }
 
+// The respec confirmation window (FUN_004b85f0 lines: title, confirm, cancel), first choosable line lit.
 NpcMenuState open_respec_menu(const Scene& scene, int npc, int screen_x, int screen_y) {
     NpcMenuState menu;
     menu.npc = npc;
     menu.lines.push_back({ string_id(scene, 0x2ba0), 21, 0, 0, true });
     menu.lines.push_back({ string_id(scene, 0xd49), 15, 0, 0, false, NpcMenuState::kRespecOk });
     menu.lines.push_back({ string_id(scene, 0xd48), 15 });
+    menu.select_first();                 // FUN_004b85f0 selects the first choosable line it adds
     layout_npc_menu(scene, menu, screen_x, screen_y);
     return menu;
 }
 
+// The window that tells why a trade was refused (`result`), opened under the mouse.
 NpcMenuState open_trade_refused(const Scene& scene, int npc, d2d::rules::Trade result, int mouse_x, int mouse_y) {
     NpcMenuState menu;
     menu.npc = npc;
     const auto text = std::uint16_t(result == d2d::rules::Trade::refused ? 0xd21 : result == d2d::rules::Trade::no_room ? 0xd1c : 0xd22);
     menu.lines.push_back({ string_id(scene, text), 21, 0, 0, true, NpcMenuState::kClose, -1, true });
     menu.lines.push_back({ string_id(scene, 0xd4b), 15 });
+    menu.select_first();                 // FUN_004b85f0 selects the first choosable line it adds
     layout_npc_menu(scene, menu, mouse_x, mouse_y + 150);   // at the mouse itself, not 150 up as an NPC's
     return menu;
 }
@@ -130,6 +139,7 @@ NpcMenuState open_talk_menu(const Scene& scene, const Level& level, int npc, int
         if (!message.greet)
             menu.lines.push_back({ string_id(scene, std::uint16_t(d2d::rules::quest_name(message.string))), 15, 0, 0, false, NpcMenuState::kQuest, message.string });
     menu.lines.push_back({ string_id(scene, 0xd48), 15 });
+    menu.select_first();                 // FUN_004b85f0 selects the first choosable line it adds
     layout_npc_menu(scene, menu, screen_x, screen_y);
     return menu;
 }
@@ -147,6 +157,27 @@ void layout_npc_menu(const Scene& scene, NpcMenuState& menu, int screen_x, int s
     if (menu.y + menu.box_height > int(kScreenHeight) - 0x3a) menu.y = int(kScreenHeight) - menu.box_height - 0x30;
     if (menu.x < 11) menu.x = 10;
     if (menu.y < 11) menu.y = 10;
+}
+
+void layout_npc_menu_touch(const Scene& scene, NpcMenuState& menu) {
+    menu.box_height = 0;
+    int text_width = 0;
+    for (auto& line : menu.lines) {
+        line.height = std::max(line.height, 44);
+        line.width = scene.font.measure(line.text);
+        text_width = std::max(text_width, line.width);
+        menu.box_height += line.height;
+    }
+    menu.box_width = std::max(text_width + 40, 300);
+    menu.box_height += 20;
+    for (auto& line : menu.lines) line.x = line.width < menu.box_width ? (menu.box_width - line.width + 1) / 2 : 0;
+    const float margin = 10.f + touch::safe_inset.bottom;
+    const int max_height = std::max(44, int(600.f - margin - touch::safe_inset.top - 10.f));
+    if (menu.box_height > max_height) menu.box_height = max_height;
+    menu.y = int(600.f - margin - float(menu.box_height));
+    const float usable = 800.f - touch::safe_inset.left - touch::safe_inset.right;
+    menu.x = int(touch::safe_inset.left + (usable - float(menu.box_width)) * .5f);
+    if (menu.x < int(touch::safe_inset.left) + 8) menu.x = int(touch::safe_inset.left) + 8;
 }
 
 int talk_topic(const NpcTalk& talk, bool intro, int cls, d2d::rules::Rng& rng,
@@ -189,32 +220,41 @@ Speech start_speech(const Scene& scene, int npc, std::uint16_t string, std::uint
     return speech;
 }
 
-void draw_speech(std::vector<std::uint8_t>& framebuffer, const Scene& scene, const Speech& speech, std::uint32_t now_ms) {
+void draw_speech(std::vector<std::uint8_t>& framebuffer, const Scene& scene, const Speech& speech, std::uint32_t now_ms,
+                  bool touch_layout) {
     if (speech.npc < 0) return;
     const auto& pal = scene.act_pal.entries().empty() ? scene.pal : scene.act_pal;
-    const int box_x = (int(kScreenWidth) - 0x145) / 2, top = 12;
-    for (int y = std::max(0, top - 5); y < top - 5 + 0x7a; ++y)
-        for (int x = box_x; x < box_x + 0x145; ++x) {
+    constexpr int kBoxW = 0x145;
+    const int box_x = touch_layout ? int(touch::safe_inset.left + (800.f - touch::safe_inset.left - touch::safe_inset.right - kBoxW) * .5f)
+                                  : (int(kScreenWidth) - kBoxW) / 2;
+    const int line_count = int(speech.lines.size());
+    const int box_h = touch_layout ? touch_speech_box_height(line_count, touch::safe_inset.top, touch::safe_inset.bottom) : 0x7a;
+    const int top = touch_layout ? touch_speech_box_top(box_h, touch::safe_inset.top, touch::safe_inset.bottom) : 12;
+    for (int y = std::max(0, top - 5); y < top - 5 + box_h; ++y)
+        for (int x = box_x; x < box_x + kBoxW; ++x) {
             auto* pixel = &framebuffer[(std::size_t(y) * kScreenWidth + std::size_t(x)) * 4];
             pixel[0] = std::uint8_t(pixel[0] / 2); pixel[1] = std::uint8_t(pixel[1] / 2); pixel[2] = std::uint8_t(pixel[2] / 2);
         }
     const auto& font = scene.font_formal11.line_height() > 0 ? scene.font_formal11 : scene.font;
     const int cell = font.sheet().frames_per_direction() > 0 ? int(font.sheet().frame(0, 0).height) : 16;
+    const int clip_top = top - 5;
+    const int clip_bottom = clip_top + box_h;
     const int off = speech.offset_px(now_ms);
     for (std::size_t i = 0; i < speech.lines.size(); ++i) {
         const int base = top + 0x70 - off + int(i) * 18;
-        if (!speech_line_visible(base, cell)) continue;
+        if (!speech_line_visible(base, cell, clip_top, clip_bottom)) continue;
         font.draw_tinted(framebuffer, kScreenWidth, kScreenHeight, pal, box_x + 16, base - cell + 1, speech.lines[i], 255, 255, 255,
-                      kSpeechBoxTop, kSpeechBoxBottom);
+                      clip_top, clip_bottom);
     }
 }
 
 void draw_npc_menu(std::vector<std::uint8_t>& framebuffer, const Scene& scene, const NpcMenuState& menu,
-                   int mouse_x, int mouse_y, std::uint32_t now_ms) {
+                   std::uint32_t /*now_ms*/) {
     if (menu.npc < 0) return;
     const auto& pal = scene.act_pal.entries().empty() ? scene.pal : scene.act_pal;
     shade_box(framebuffer, menu.x, menu.y, menu.box_width, menu.box_height);
-    const int hover = menu.line_at(mouse_x, mouse_y);
+    draw_box_frame(framebuffer, scene, menu.x, menu.y, menu.x + menu.box_width - 1, menu.y + menu.box_height - 1);
+    const int hover = menu.selected;                       // +0x44: the first line on opening, then what the mouse moved to (FUN_004b7200)
     const int cell = scene.font.sheet().frames_per_direction() > 0 ? int(scene.font.sheet().frame(0, 0).height) : 16;
     int base = menu.y;
     const auto& blue = scene.act_text_blue.entries().empty() ? pal : scene.act_text_blue;
@@ -224,8 +264,7 @@ void draw_npc_menu(std::vector<std::uint8_t>& framebuffer, const Scene& scene, c
         const int x = menu.x + line.x;
         if (line.header && line.red) scene.font.draw_tinted(framebuffer, kScreenWidth, kScreenHeight, pal, x, base - cell + 1, line.text, 255, 77, 77);
         else if (line.header) scene.font.draw_tinted(framebuffer, kScreenWidth, kScreenHeight, pal, x, base - cell + 1, line.text, 199, 179, 119);
-        else          scene.font.draw(framebuffer, kScreenWidth, kScreenHeight, int(i) == hover && menu.blue_hover ? blue : pal, x, base - cell + 1, line.text);
-        if (int(i) == hover && !menu.blue_hover) draw_focus(framebuffer, scene, x, base, line.width, now_ms);
+        else          scene.font.draw(framebuffer, kScreenWidth, kScreenHeight, int(i) == hover ? blue : pal, x, base - cell + 1, line.text);
     }
     // The hire window's list box (FUN_004bee90): the rows that fit from the
     // first shown, each line at x + 0x20 on rules::list_line_y, white, the
@@ -268,12 +307,14 @@ void shade_box(std::vector<std::uint8_t>& framebuffer, int x, int y, int width, 
         }
 }
 
-void draw_focus(std::vector<std::uint8_t>& framebuffer, const Scene& scene, int x, int base, int width, std::uint32_t now_ms) {
-    if (scene.focus16.frames_per_direction() == 0) return;
+void draw_box_frame(std::vector<std::uint8_t>& framebuffer, const Scene& scene, int left, int top, int last_x, int last_y) {
     const auto& pal = scene.act_pal.entries().empty() ? scene.pal : scene.act_pal;
-    const auto& frame = scene.focus16.frame(0, (now_ms / 40) % std::min<std::uint32_t>(7, scene.focus16.frames_per_direction()));
-    blit_sprite(framebuffer, frame, pal, x - 24, base + 4 - int(frame.height) + 1);
-    blit_sprite(framebuffer, frame, pal, x + width + 2, base + 4 - int(frame.height) + 1);
+    const auto& pieces = scene.boxpieces;
+    d2d::rules::box_piece_cels(left, top, last_x, last_y, [&](d2d::rules::BoxCel piece) {   // each by its bottom-left (FUN_004f6480, mode 5)
+        if (std::uint32_t(piece.frame) >= pieces.frames_per_direction()) return;
+        const auto& image = pieces.frame(0, std::uint32_t(piece.frame));
+        blit_sprite(framebuffer, image, pal, piece.left, piece.bottom - int(image.height));
+    });
 }
 
 std::vector<std::string> parse_credits_utf16(std::span<const std::byte> bytes) {
@@ -289,8 +330,8 @@ std::vector<std::string> parse_credits_utf16(std::span<const std::byte> bytes) {
         index += 2;
         if (high == 0 && low == '\r') continue;         // ignore CR
         if (high == 0 && low == '\n') { out.push_back(std::move(cur)); cur.clear(); continue; }
-        // Latin-1 subset: keep low byte, drop chars we can't render.
-        if (high == 0 && low >= 32) cur.push_back(char(low));
+        // Every unit from 0x20 up, as d2d's UTF-8 (tbl text_units.hpp).
+        if (const auto unit = char16_t(low | high << 8); unit >= 32) d2d::tbl::append_unit(cur, unit);
     }
     if (!cur.empty()) out.push_back(std::move(cur));
     return out;

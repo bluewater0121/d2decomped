@@ -6,7 +6,7 @@ table `0x73ca18 + 61*16` = `{0, no init, think 0x5e52d0, other think
 0x5e5280}`. The other think (Diablo's, monster-ai.md "Curse thinks and
 other thinks") clears state 0xc, toggles the AI back and stands 1 frame.
 
-Port: `components/rules/merc.hpp` (`hireable_think`), run by
+Port: `components/rules/ai/merc.hpp` (`hireable_think`), run by
 `Fight::merc_turn`. Checked: `tools/emu/merc.py` runs FUN_005e52d0 natively
 on random setups against the port (30,000 cases: every move tried, stand,
 teleport, attack hand-off and the merc's seed after, all equal);
@@ -16,7 +16,11 @@ teleport, attack hand-off and the merc's seed after, all equal);
 
 Calls: `FUN_005e52d0(ECX game, EDX merc, [8] AI params)`. The owner is
 `FUN_0058f0d0` (monster data +0x28 → AI control, +0x2c the owner's id); none,
-or not a player: it stands 10.
+or not a player: the AI toggle `FUN_005b0e00` puts it on special AI 6 (the
+NPC melee think `FUN_005e7c10`), or 5 (GoodNpcRanged's `FUN_005e7ac0`) for
+class 0x10f, roguehire (the toggle calls at 0x5e5312, 0x5e5337, 0x5e536a,
+0x5e538f), and it stands 10. d2d's merc
+always has its owner (monster-ai.md "Unplaced spawners and special AIs").
 
 1. In a walk or run (mode 2 / 0xf) it does nothing.
 2. Its distance to the owner, `FUN_005dc380`: per axis the gap less the
@@ -84,6 +88,16 @@ extra call) and the pet's `FUN_005e3ea0` follow, `pet-ai.md`
   merc put there (`FUN_00554ea0`), standing 5.
 - Modes 2 (wander), 4 and 5 aren't reached from the think.
 
+## Its walk %
+
+A hireling is a monster unit: FUN_00555230's type-1 case (0x555393..0x5553a0)
+runs FUN_00574250, whose stat init FUN_00573cb0 sets velocitypercent (0x43) to
+75 (0x573f14..0x573f1a); the hireling's level stats (FUN_00572840) leave it.
+Its walk and run go at MonStats Velocity x max(0x43 + its think's pace + its
+gear's faster run/walk (stat 96, 150 v / (150 + v)), 25) % (FUN_00623f50).
+d2d: `Fight::merc_turn`; V: `tools/emu/walk_velocity.py` (merc cases, with
+the gear's stat 96).
+
 ## The footsteps
 
 A player's data +0xa0 (cursor) / +0xa8 (20 spots). `FUN_00580c20`, the walk
@@ -138,7 +152,70 @@ them), from the skill's reqlevel on, Level + (LvlPerLvl × (level − Level)
 >> 5), 1..32 (`rules::merc_skill_levels`). The same function sets its
 stats: Str / Dex + (per level × d >> 3) (10 at least), life (HP + HP/Lvl ×
 d, 40 at least), defence, AR, damage (+ Dmg/Lvl × d >> 3) and all four
-resistances Resist + (Resist/Lvl × d >> 2).
+resistances Resist + (Resist/Lvl × d >> 2). It sets the base max life
+(stat 7, 0x5729d1) and then the life (stat 6, 0x5729dc) to the same value:
+a merc whose level a kill raises (`FUN_0057e860`) has its new level-up
+life, its items' max life left out, and one above that loses the rest
+(d2d `Fight::merc_share`; `tools/emu/merc_levelup.py`).
+
+## Its stats sent to the client (FUN_005726c0)
+
+`FUN_005726c0` takes its owner in ECX and asks it for the hireling
+(`FUN_00574ec0`, index 7, flag 0); with none it returns without sending
+(0x5726ce..0x572831). With one it reads fourteen stats of the hireling at
+layer 0 — `FUN_00625480` for 0xc, 0x6, 0xd and 0x1e, `FUN_006253b0` for
+0x0, 0x2, 0x7, 0x1f, 0x27, 0x29, 0x2b and 0x2d — adding 0x17 into 0x15 and
+0x18 into 0x16, in that order. Each total goes out as a unit stat set
+packet (`FUN_005718c0`, net-packets.md:335) naming the hireling and the
+stat: so the client sees 0x15 and 0x16 carry the pairs, and the five
+callers (`0x533f40`, `0x56b338`, `0x5733f0`, `0x579be0`,
+`0x57e950`) can repeat the sync after a change (`tools/emu/merc_stats_send.py`).
+
+## Its life regeneration
+
+The level-up (`FUN_00572840`; its callers: the save's merc `FUN_00533c70`,
+`FUN_0056aa50`, `FUN_00573270` and the experience `FUN_0057e860`) also sets
+stat 0x4a to the base stat 7 it has just set, in 256ths, / 2000, 0 at least
+(0x572ac2..0x572af2): its level-up life, not its items'. A Rogue at level 1
+(40 life) gets 5 256ths a frame. A merc is unit type 1, so its unit event 3
+is a monster's (`FUN_005417d0` files it in list 1, `FUN_005a7f80` runs
+table 0x6e2490[3]): `FUN_005a6920` (combat.md "Regeneration"). Once a
+frame it takes the total stat 0x4a (`FUN_00625480`: with its items'
+Replenish Life, stat 74), files itself for the next frame; a total of 0
+removes it; a negative total under one point of life does nothing in a
+town room or with no room (`FUN_00620bb0`, `FUN_0061ab00`); else life
+(stat 6) += it: over the max life (`FUN_00625d10`) the max, and the event
+removed; under 1 it's 0 and, out of mode 0 / 12, the kill (`FUN_0057ccb0`).
+Nothing files the event when the merc is made. The damage path does when a
+hurt leaves a monster-type unit alive with a total stat 0x4a (`FUN_0057c6c0`,
+0x57c8fd..0x57c92f), a poison does (`FUN_0057ac50`), and so does a healing
+potion's state on a non-player (`FUN_005be3f0`, 0x5be62b..0x5be659): so the
+merc regenerates from a hurt, poison or potion until it's full again. A
+poison's −rate is stat 0x4a in state 2's own list, on top of this, and a
+healing potion's rate is stat 0x4a in its own state's list (0x5be559),
+filing the event only when that list is new (0x5be5e2).
+`tools/emu/merc_regen.py` runs `FUN_00572840` and `FUN_005a6920` against
+`test_merc_regen --merc-regen`, from a filed event.
+
+d2d: `rules::merc_life_regen`, the merc's `stats.regen` (set while the event
+is filed) by `Fight::hurt_side` on a hurt or a poison and by
+`Fight::merc_drinks` on a healing potion (again at a level-up,
+`merc_level_stats`), added with its items' Replenish Life once a frame by
+`Fight::apply_regen`, which ends it as `FUN_005a6920` does.
+ponytail: the event's frame isn't kept: a hurt re-files it for the next
+frame, so each frame with a hurt may cost game.exe one add (by the order of
+the event and the damage in a frame, not traced), and the first comes the
+frame after the first hurt; d2d adds in every frame from the hurt's own.
+The merc's poison and healing potion stay their own rates
+(merc_poison_rate, merc_heal_rate), not parts of stat 0x4a; d2d files on
+every timed drink. A state of the States group at datatables +0x14c (`FUN_0063a750`,
+which states not traced) takes the level-up's part off, and state 0x34
+holds back a gain and ends the event: neither is modelled. Burning
+(`FUN_0057add0`, state 0x73, 0x57ae28) files it too, and d2d's merc takes no
+burning; the barrel's and a shrine's damage (World) don't start it;
+`FUN_005beac0` (rejuvenation) files it only for a timed potion, and
+Misc.txt's rvs / rvl have no length; the filers at 0x54d11f, 0x534b02 and
+0x54fba7 aren't read (the 0x55xxxx / 0x56xxxx ones look like item timers).
 
 ## Its gear
 
@@ -209,12 +286,32 @@ A friendly aura it starts (do 65, `FUN_005cf010`: Act 2's Prayer, Defiance,
 Blessed Aim, Thorns, Might) puts its aurastats on itself and on the player
 within its aurarangecalc subtiles of it, at its level for the skill; the
 player's friendly aura and a totem's go on the merc the same way. Prayer's
-hitpoints (edns, 256ths) heal the player and the merc in range every
-perdelay frames. Its Holy Freeze (do 81) is an enemy aura as the
+hitpoints (edns, 256ths) heal the caster and, each perdelay frames, every
+unit FUN_0056b7e0 takes (the player, the merc, the player's pets: a whole
+subtile in the aurarange circle, aurafilter 0x12003, no town, no
+MonStats.noAura; `tools/emu/prayer_heal.py`, `test_prayer_heal`). Its Holy Freeze (do 81) is an enemy aura as the
 player's: its aurastats (velocitypercent, attackrate / other_animrate at
 -dm34) on the monsters within its range, its cold on them each perdelay
 (struck by the merc). d2d: `Fight::friendly_auras`, `enemy_auras`,
-`prayer_pulse`, `enemy_pulse`.
+`prayer_pulse`, `enemy_pulse`. Vigor's velocitypercent (stat 0x43) adds
+to its walk % beside its gear's FRW, as a curse's (Decrepify) does
+(`merc_turn`), and its armor takes its speed off (units.md "An item's speed on
+its wearer").
+
+**Its attack and cast speed** are a monster unit's (`FUN_00623f50`, the
+modes in combat.md "Rates"; `tools/emu/mode_rates.py` runs it on every
+MonStats row): A1 / A2 at stat 0x44 (100, `FUN_00573cb0` 0x573f0c, + its
+weapon's minus its speed, + its gear's, curse's, potions' and auras'
+attackrate, Fanaticism's) + 120 v / (120 + v) of stat 93, 15..175 %; SC at
+100 + the same of stat 105, 175 at most; an SQ skill (Jab) as A1 by its
+UseAttackRate. The action and the mode's end fall on the tick the frame is
+reached (`FUN_005539b0`). d2d: `Fight::merc_turn` through `mode_rate` /
+`action_due_ms`; drawn at `UnitState::rate_pct`. Its SQ (Jab) plays on
+game.exe's default AnimData record, as any monster's sequence: `FUN_00620f00`
+for mode 14 names MonMode's token `xx`, which animdata.d2 lacks
+(monster-ai.md "Sequences"; `tools/emu/sq_record.py`), so each row is a frame
+at speed 256 on its rate (`ai.hpp sequence_step_ms`).
+Fanaticism's attackrate reaches it as any friendly aura's aurastat.
 
 ## Not built yet
 

@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -84,6 +85,17 @@ int main() try {
     assert(walled.at(102, 100) == open.at(102, 100) && walled.at(104, 100) == open.at(104, 100));   // up to and on the wall
     assert(walled.at(107, 100) == 0 && open.at(107, 100) > 0);                                 // behind it
     assert(walled.at(100, 108) == open.at(100, 108));                                          // off to the side
+    // A static light's shade (FUN_004750f0) kept from when the wall stood:
+    // the wall gone, the kept square still shades behind it, a new one not.
+    const auto wall = [](int subtile_x, int subtile_y) { return subtile_x == 104 && subtile_y >= 97 && subtile_y <= 103; };
+    const auto kept = LightGrid::shade_square(100 * 8 + 4, 100 * 8 + 4, 13 * 8, wall);
+    assert(kept.size() == std::size_t((13 * 2 + 1) * (13 * 2 + 1)));
+    LightGrid cached, fresh;
+    cached.reset(100, 100, 0); fresh.reset(100, 100, 0);
+    cached.stamp_shaded(100 * 8 + 4, 100 * 8 + 4, 13 * 8, 255, kept);
+    fresh.stamp_shaded(100 * 8 + 4, 100 * 8 + 4, 13 * 8, 255, LightGrid::shade_square(100 * 8 + 4, 100 * 8 + 4, 13 * 8, [](int, int) { return false; }));
+    assert(cached.at(107, 100) == walled.at(107, 100) && fresh.at(107, 100) == open.at(107, 100));
+    assert(LightGrid::shade_square(0, 0, 247, wall).size() == std::size_t(62 * 62) && LightGrid::shade_square(0, 0, 248, wall).empty());
     // A bigger grid: a light 40 subtiles off still lands; game.exe's size loses it.
     LightGrid big, game;
     big.reset(100, 100, 0, 120); game.reset(100, 100, 0);
@@ -181,6 +193,31 @@ int main() try {
     const BorderRoom across{ 9, 0, 1, 1, 80 };
     border_grid.paint_border_rooms(10, 0, std::array{ across });
     assert(border_grid.at(-2, 0) == 80 && border_grid.at(-1, 4) == 80 && border_grid.at(0, 0) == 40);
+
+    // Light Quality (FUN_00475780): Low is 0; Medium and High 2 at 25 fps. Drawing
+    // 11 frames a second for 3 s gives 1, held 2000 ms after the last change.
+    // Each frame() steps the state: called outside the asserts.
+    LightQuality low;
+    const int low_first = low.frame(0, 100);
+    assert(low_first == 0);
+    LightQuality quality;
+    std::uint32_t now_ms = 5000;
+    const int first = quality.frame(1, now_ms), second = quality.frame(2, now_ms + 40);
+    assert(first == 2 && second == 2);
+    for (int frame = 0; frame < 33; ++frame) quality.frame(2, now_ms += 91);
+    now_ms += 91;
+    const int slow = quality.frame(2, now_ms);
+    assert(slow == 1 && quality.rate.fps == 11);
+    now_ms += 91;
+    const int held = quality.frame(0, now_ms);
+    assert(held == 1);                                            // Low inside 2000 ms: held
+    now_ms += 2001;
+    const int dropped = quality.frame(0, now_ms);
+    assert(dropped == 0);
+    // At quality 0 (FUN_004748d0): another player's type 0 over 15 eighths is 16, a type 1 light 8.
+    assert(light_radius8(0, 0, false, 104) == 16 && light_radius8(0, 0, true, 104) == 104);
+    assert(light_radius8(0, 1, false, 40) == 8 && light_radius8(0, 1, false, 0) == 0 && light_radius8(0, 3, false, 40) == 0);
+    assert(light_radius8(1, 1, false, 40) == 40);
     std::puts("test_light: ok");
 } catch (const std::exception& error) {
     std::fprintf(stderr, "test_light: %s\n", error.what());

@@ -5,18 +5,23 @@
 // collision shapes, every level's monster region, Act 1's drops.
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <character.hpp>
 #include <d2s_items.hpp>
 #include <drops.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <item_gen.hpp>
 #include <item_text.hpp>
+#include <level.hpp>
 #include <monster_ids.hpp>
 #include <monsters.hpp>
 #include <montypes.hpp>
 #include <rules.hpp>
+#include <set_list.hpp>
 #include <skills.hpp>
 #include <sound_ids.hpp>
+#include <spawning.hpp>
 #include <uniques.hpp>
 
 #include <algorithm>
@@ -60,14 +65,27 @@ int main() try {
         std::printf("OK: the camp keeps %zu room seeds\n", camp.room_seeds.size());
     }
     if (data->patched) {
-        // The antidote's and thawing's states (misc.txt pSpell 6, FUN_005beda0):
-        // +50 resist, +10 max, for len 750.
-        const auto& antidote = data->rules.potions.at("yps");
-        const auto& thawing = data->rules.potions.at("wms");
+        // The antidote's and thawing's states (misc.txt pSpell 6, FUN_005beda0): +50 resist, +10 max,
+        // for len 750, as calcs (FUN_00631530), and the states they end and put on.
+        assert(data->rules.potions.at("yps").ticks == 750 && data->rules.potions.at("wms").ticks == 750);
         using StatValue = std::pair<int, int>;
-        assert(antidote.antidote && antidote.ticks == 750 && (antidote.state_stats == std::vector<StatValue>{ { 45, 50 }, { 46, 10 } }));
-        assert(thawing.thawing && thawing.ticks == 750 && (thawing.state_stats == std::vector<StatValue>{ { 43, 50 }, { 44, 10 } }));
+        const d2d::rules::CalcEnv no_unit{};
+        for (const auto& [code, ends, state, stats] : { std::tuple{ "yps", std::array<std::string, 2>{ "poison", "" }, "antidote", std::vector<StatValue>{ { 45, 50 }, { 46, 10 } } },
+                                                        std::tuple{ "wms", std::array<std::string, 2>{ "freeze", "cold" }, "thawing", std::vector<StatValue>{ { 43, 50 }, { 44, 10 } } } }) {
+            const auto& spell = data->state_spells.at(code);
+            assert(spell.ends == ends && spell.state == state && d2d::rules::eval_item_calc(data->skills, spell.length, no_unit) == 750);
+            std::vector<StatValue> values;
+            for (const auto& [id, calc] : spell.stats) values.emplace_back(id, d2d::rules::eval_item_calc(data->skills, calc, no_unit));
+            assert(values == stats);
+        }
         std::printf("OK: the antidote's and thawing's state stats\n");
+    }
+    if (data->patched) {
+        // Skills.txt InGame and reqstr / reqint / reqdex / reqvit (FUN_00644920): every 1.14d class skill is in
+        // the game, none asks for a stat.
+        for (const auto& list : data->rules.class_skills)
+            for (const auto& class_skill : list) assert(class_skill.in_game && class_skill.req_stat == (std::array<int, 4>{}));
+        std::printf("OK: every class skill is InGame with no stat requirement\n");
     }
     if (data->patched) {
         // Runes whose gems.txt mods go through Properties funcs 8, 2 and 20:
@@ -83,7 +101,7 @@ int main() try {
     }
     {
         // MonProp knock and crush on a monster foe (FUN_005bf960, FUN_005bffc0):
-        // MonStats2 small / large, a hireling's 10, a boss's or unique's 8, +50 % a player past one.
+        // MonStats2 small / large, a hireling's 10, a boss's or superunique's 8, +50 % a player past one.
         const auto row = [&](std::string_view id) { return int(data->monsters.by_id.at(std::string(id))); };
         const auto props_of = [&](int type, d2d::rules::Boss boss, int players) {
             Monster monster; monster.type = type; monster.boss = boss; monster.players = players;
@@ -93,7 +111,7 @@ int main() try {
         const int zombie = row("zombie1"), quill = row("quillrat1");
         assert(!data->monsters.types[std::size_t(zombie)].small && !data->monsters.types[std::size_t(zombie)].large);
         assert(props_of(zombie, d2d::rules::Boss::none, 1) == std::pair(0x40, 4) && props_of(zombie, d2d::rules::Boss::champion, 1).second == 4);
-        assert(props_of(zombie, d2d::rules::Boss::unique, 1).second == 8 && props_of(zombie, d2d::rules::Boss::superunique, 3).second == 16);
+        assert(props_of(zombie, d2d::rules::Boss::unique, 1).second == 4 && props_of(zombie, d2d::rules::Boss::superunique, 3).second == 16);
         assert(props_of(zombie, d2d::rules::Boss::none, 2).second == 6 && props_of(row("andariel"), d2d::rules::Boss::none, 1).second == 8);
         assert(props_of(row("roguehire"), d2d::rules::Boss::none, 4).second == 10 && row("roguehire") == 0x10f);
         assert(data->monsters.types[std::size_t(quill)].small == (props_of(quill, d2d::rules::Boss::none, 1).first == 0x80));
@@ -141,6 +159,11 @@ int main() try {
         assert(d2d::rules::monster_props(data->rules, data->monsters.types[267], 2, seed).knock == 1);
         std::printf("OK: MonProp rows match game.exe's (%zu slots)\n", slots);
     }
+    // Every monster's MissA1 / MissA2 / MissS1 / MissC row is loaded: the Wills o' the Wisp 5..8 cast
+    // willowisplightningbolt2, which no skill names.
+    for (const auto& type : data->monsters.types)
+        for (const auto* fired : { &type.miss_a1, &type.miss_a2, &type.miss_s1, &type.miss_c })
+            assert(fired->empty() || data->missiles.contains(*fired));
     // Skill and missile sounds (unit-sounds.md): Fire Bolt's cast, Bash's grunt (the
     // Barbarian's own), its swing held back; the fire bolt's flight and impact.
     if (const auto* fire_bolt = data->skills.get(36); fire_bolt && data->missiles.contains("firebolt")) {
@@ -158,6 +181,12 @@ int main() try {
         const auto& zombie = data->mon_sounds.at("zombie");   // its Neutral every 300 ticks at most, two light steps a walk
         assert(zombie.neutral == data->sound_index.at("zombie_neutral_1") && zombie.neutral_time == 300 && zombie.footstep == data->sound_index.at("light_walk_dirt_1") && zombie.fs_count == 2);
         assert(data->states.at("amplifydamage").on_sound == data->sound_index.at("necromancer_amplifydamage") && data->states.at("wolf").off_sound > 0);
+        // Bone Armor's overlay1..4 and castoverlay as Overlay.txt rows, its "null" delays too (FUN_004d8b90's row),
+        // and their Frames / AnimRate / 1ofN (rules::ArmorOverlays).
+        if (data->patched) {                                      // 1.14d's Overlay.txt rows
+            assert((data->states.at("bonearmor").rows == std::array{ 0x8d, 0x8e, 0x8f, 0x90, 0x8c }) && data->states.at("bonearmor").set_func == 6);
+            assert((data->overlay_timing.at(0x8f) == std::array{ 2, 4, 1 }) && (data->overlay_timing.at(0x8c) == std::array{ 12, 16, 1 }));
+        }
         assert(bolt.travel_sound == data->sound_index.at("sorceress_firebolt_1") && bolt.hit_sound == data->sound_index.at("sorceress_firebolt_impact_1"));
     }
     // Collision shapes (FUN_006484e0): the Rogue merc stamps 0x2000 and
@@ -216,12 +245,13 @@ int main() try {
         const std::string& name = act1[job % act1.size()];
         const int level = int(job * 37 % 100), ilvl = int(1 + job * 13 % 99), players = int(1 + job % 8);
         const int magic_find = std::array{ 0, 0, 0, 50, 110, 250, 600, -100 }[job / 8 % 8];
-        d2d::rules::Rng seed{ job * 0x9E3779B1u };
+        const auto mixed = std::uint32_t(std::uint64_t{ job } * 0x9E3779B1u);   // the golden-ratio mix, wrapped to 32 bits
+        d2d::rules::Rng seed{ mixed };
         const auto moved = d2d::rules::tc_upgrade(data->rules, name, level);
         std::vector<d2d::rules::Drop> dropped;
         d2d::rules::roll_drops(data->rules, moved, ilvl, seed, dropped, players, magic_find);
         char text[128];
-        std::snprintf(text, sizeof text, "%08x %s@%d>%s i%d p%d m%d:", job * 0x9E3779B1u, name.c_str(), level, moved.c_str(), ilvl, players, magic_find);
+        std::snprintf(text, sizeof text, "%08x %s@%d>%s i%d p%d m%d:", mixed, name.c_str(), level, moved.c_str(), ilvl, players, magic_find);
         drops += text;
         for (const auto& drop : dropped) drops += " " + drop.code + ":" + std::to_string(drop.quality) + (drop.mul ? "*" + std::to_string(drop.mul) : "");
         std::snprintf(text, sizeof text, " -> %08x\n", seed.low);
@@ -259,6 +289,46 @@ int main() try {
         std::printf("OK: Vidala's Rig's full set, 15-20 cold\n");
     }
     {
+        // A set's mods go by the piece whose stats went on last (FUN_00660120's ESI ->
+        // FUN_0065fe10 -> FUN_0065ecf0 / FUN_0065ee80): Hsarus' Defense (row 1, all armour)
+        // FCode1 dmg-max on the one-hand, two-hand and thrown max; Death's Disguise (row 12)
+        // FCode2 dmg-min on all three with the gloves or belt last, one-hand with Death's
+        // Touch (a war sword) last. tools/emu/set_list.py, tests/test_set_list.cpp.
+        auto set_worn = [&](int set) {
+            std::vector<d2d::d2s::Item> worn;
+            for (std::size_t row = 0; row < data->rules.sets.size(); ++row)
+                if (data->rules.sets[row].set == set) {
+                    d2d::d2s::Item piece{ .code = data->rules.sets[row].code };
+                    piece.quality = 5; piece.set_id = int(row);
+                    piece.location = d2d::d2s::item_location::kEquipped;
+                    piece.slot = std::uint8_t(d2d::d2s::body_location::kFirst + int(worn.size()));
+                    worn.push_back(std::move(piece));
+                }
+            return worn;
+        };
+        auto value = [&](const std::vector<d2d::d2s::Item>& worn, int stat) {
+            int sum = 0;
+            for (const auto& prop : set_props(*data, worn)) if (prop.stat == stat) sum += prop.value;
+            return sum;
+        };
+        assert(data->rules.set_bonuses.size() > 12 && data->rules.set_bonuses[1].full[0].code == "dmg-max"
+               && data->rules.set_bonuses[12].full[1].code == "dmg-min");
+        const auto hsarus = set_worn(1);
+        const int most = value(hsarus, d2d::d2s::kMaxDamage);
+        assert(hsarus.size() == 3 && most > 0 && value(hsarus, d2d::d2s::kSecondaryMaxDamage) == most
+               && value(hsarus, d2d::d2s::kThrowMaxDamage) == most);
+        auto death = set_worn(12);
+        const auto sword = std::ranges::find_if(death, [&](const d2d::d2s::Item& piece) { return data->rules.item_info.at(piece.code).kind == 2; });
+        assert(death.size() == 3 && sword != death.end());
+        for (auto& piece : death) if (&piece != &*sword) d2d::rules::stats_on(death, piece);
+        const int least = value(death, d2d::d2s::kMinDamage);
+        assert(least > 0 && value(death, d2d::d2s::kSecondaryMinDamage) == least && value(death, d2d::d2s::kThrowMinDamage) == least);
+        d2d::rules::stats_on(death, *sword);
+        assert(value(death, d2d::d2s::kMinDamage) == least && value(death, d2d::d2s::kSecondaryMinDamage) == 0
+               && value(death, d2d::d2s::kThrowMinDamage) == 0);
+        std::printf("OK: Hsarus' +%d max damage on all three hands; Death's Disguise's +%d min by the last piece on\n", most, least);
+    }
+    {
         // FUN_0062b5b0: an affix of the wearer's class takes its classlevelreq
         // (MagicSuffix "of Lightning": 18, a Sorceress 9); an other class's
         // skill (stat 97) needs its reqlevel + 6, the wearer's own class's not.
@@ -289,6 +359,28 @@ int main() try {
         bow.quality = 8;
         assert(d2d::game::required_level(*data, bow) < 30);
         std::printf("OK: the class automod's levelreq in magic and rare items' required level\n");
+    }
+    {
+        // The rare name rolls count the rows the hover names (FUN_00633f40's one
+        // list, RareSuffix then RarePrefix): 1.14d's 155 suffixes put a first
+        // name at 156 and up.
+        const auto& rules = data->rules;
+        assert(std::size_t(rules.rare_suffixes) == data->item_names.rare_suf.size() && rules.rare_suffix_names.size() == data->item_names.rare_suf.size());
+        assert(std::size_t(rules.rare_prefixes) == data->item_names.rare_pre.size() && rules.rare_prefix_names.size() == data->item_names.rare_pre.size());
+        assert(!data->patched || rules.rare_suffixes == 155);
+        std::printf("OK: the rare name rolls and the hover count the same rows\n");
+    }
+    if (data->patched) {   // ROP (H)'s "Annihilus" is a unique by name (FUN_00654440): flag 1, its row, the small charm.
+        const auto& rop = data->rules.treasure.at("ROP (H)");
+        const auto entry = std::ranges::find(rop.items, std::string("cm1"), &std::pair<std::string, int>::first);
+        assert(entry != rop.items.end());
+        const auto slot = std::size_t(entry - rop.items.begin());
+        assert(rop.entry_flags[slot] == 1 && data->rules.uniques[std::size_t(rop.entry_index[slot])].index == "Annihilus");
+        // Uber Diablo's drop is ilvl 110 (FUN_00628220 floors at 1, no cap): the row (lvl 110) fits and wins.
+        d2d::rules::Rng seed{ 5 };
+        const auto charm = d2d::rules::generate_item(data->rules, "cm1", 110, 7, seed, nullptr, nullptr, false, 2, rop.entry_index[slot] + 1);
+        assert(charm.ilvl == 110 && charm.quality == 7 && charm.unique_id == rop.entry_index[slot]);
+        std::printf("OK: ROP (H) names Annihilus, unique row %d, made at ilvl 110\n", rop.entry_index[slot]);
     }
     return 0;
 } catch (const std::exception& error) {

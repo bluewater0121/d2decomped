@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // test-links: dcc font game
-// test-sources: apps/d2d/common.cpp apps/d2d/items.cpp apps/d2d/skilltree.cpp
+// test-sources: apps/d2d/common.cpp apps/d2d/items/items.cpp apps/d2d/skills/tree.cpp
 // test-includes: apps/d2d
 // FUN_004abf60 icon colour (5 grey, 3 hover, else the act palette), FontFormal10
 // and a 4 px left shift from level 10, and blue/red when items change the level.
+// The tooltip kept for the frame's late draw, over the HUD.
 #include "common.hpp"
 #include "scene.hpp"
-#include "skilltree.hpp"
+#include "skills/tree.hpp"
 
 #include <d2s_items.hpp>
 #include <dc6.hpp>
 #include <font.hpp>
 #include <palette.hpp>
 #include <skills.hpp>
+#include <tbl.hpp>
 
 #include <algorithm>
 #include <array>
@@ -20,8 +22,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
+#include <string>
 #include <vector>
 
 namespace {
@@ -57,13 +61,16 @@ d2d::font::Font digit_font(std::uint8_t index) {
     metrics[2] = std::byte{'o'};
     metrics[3] = std::byte{'!'};
     metrics[4] = std::byte{1};
+    metrics[8] = std::byte{10};   // found by FUN_00501690's search (the Latin finder indexes 0..0xff)
     for (int digit = 0; digit < 10; ++digit) {
         const std::size_t offset = 12 + std::size_t(digit) * 14;
         metrics[offset] = std::byte(std::uint8_t('0' + digit));
         metrics[offset + 3] = std::byte{1};
         metrics[offset + 4] = std::byte{1};
     }
-    return d2d::font::Font(metrics, d2d::dc6::Sprite(glyph_sheet(index)));
+    d2d::font::Font font(metrics, d2d::dc6::Sprite(glyph_sheet(index)));
+    font.search_glyphs(true);
+    return font;
 }
 
 struct Swatch {
@@ -95,6 +102,26 @@ void expect_colour(const std::vector<std::uint8_t>& framebuffer, int column, int
 
 void expect_clear(const std::vector<std::uint8_t>& framebuffer, int column, int row) {
     assert(pixel_at(framebuffer, column, row).alpha == 0);
+}
+
+// A one-entry TBL (FUN_005259c0's layout): `key`, its text `text`.
+std::vector<std::byte> one_string_tbl(const std::string& key, const std::string& text) {
+    constexpr std::size_t kHeader = 21, kNode = 17, kNodesAt = kHeader + 2, kTextAt = kNodesAt + kNode;
+    std::vector<std::byte> bytes(kTextAt);
+    const auto put16 = [&](std::size_t offset, std::uint16_t value) { std::memcpy(bytes.data() + offset, &value, 2); };
+    const auto put32 = [&](std::size_t offset, std::uint32_t value) { std::memcpy(bytes.data() + offset, &value, 4); };
+    put16(2, 1);
+    put32(4, 1);
+    bytes[kNodesAt] = std::byte{ 1 };
+    put16(kNodesAt + 1, 0x7fff);
+    put32(kNodesAt + 7, std::uint32_t(kTextAt));
+    put32(kNodesAt + 0x0b, std::uint32_t(kTextAt + key.size() + 1));
+    put16(kNodesAt + 0x0f, std::uint16_t(text.size() + 1));
+    for (const std::string* part : { &key, &text }) {
+        for (const char letter : *part) bytes.push_back(std::byte(letter));
+        bytes.push_back(std::byte{ 0 });
+    }
+    return bytes;
 }
 
 }  // namespace
@@ -137,7 +164,7 @@ int main() try {
 
     auto draw = [&](int mouse_x, int mouse_y, const d2d::rules::CalcEnv& env) {
         std::fill(framebuffer.begin(), framebuffer.end(), 0);
-        d2d::client::draw_skill_tree(framebuffer, scene, 0, 1, levels, stats, env, -1, mouse_x, mouse_y);
+        d2d::client::draw_skill_tree(framebuffer, scene, 0, 1, levels, stats, {}, env, -1, mouse_x, mouse_y);
     };
     auto with_shown = [](int shown) {
         d2d::rules::CalcEnv env;
@@ -202,6 +229,27 @@ int main() try {
     draw(-1, -1, with_shown(3));
     expect_colour(framebuffer, icon_left, icon_bottom, 70, 70, 70);
     expect_colour(framebuffer, level_x, level_y, 40, 40, 220);
+
+    // The hovered icon's tooltip, kept for the frame's late draw (FUN_00502280 →
+    // FUN_00503000, after the control panel): the panel without it, then the
+    // same picture as drawn at once.
+    levels[0] = 1;
+    scene.skills.rows.resize(kSkillId + 1);
+    scene.skills.rows[kSkillId].id = kSkillId;
+    scene.skills.rows[kSkillId].str_name = "SkillName";
+    scene.strings = d2d::tbl::Table(one_string_tbl("SkillName", "1"));
+    const auto hovered = [&](d2d::client::SkillTreeTip* late_tip) {
+        std::fill(framebuffer.begin(), framebuffer.end(), 0x80);   // grey: the tooltip's darkened box shows on it
+        d2d::client::draw_skill_tree(framebuffer, scene, 0, 1, levels, stats, {}, {}, -1, icon_left + 8, icon_bottom - 8, d2d::client::kTreeR, late_tip);
+    };
+    hovered(nullptr);
+    const auto at_once = framebuffer;
+    d2d::client::SkillTreeTip tip;
+    hovered(&tip);
+    assert(!tip.lines.empty());
+    assert(framebuffer != at_once);
+    d2d::client::draw_skill_tree_tip(framebuffer, scene, tip);
+    assert(framebuffer == at_once);
 
     return 0;
 } catch (const std::exception& error) {

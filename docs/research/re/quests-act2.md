@@ -23,6 +23,15 @@ flag, record id, quest word}`), Act 2's rows:
 +0x10f4); `FUN_00544760(game, word, bit)` reads the game's own quest
 flags (game +0x10f4 +0xc). Record +9 is open in this game, +0xc its state.
 
+**Log sends.** Each `FUN_00544300` call in these records (its flag 1 sends
+the log to each player the record's callback passes) is listed with its
+log, flag and d2d function in quests.md (the act 2 call-site table). d2d
+raises each record's `news` at the flag-1 ones and `World::act2_update`
+sends it (`tests/test_quest_log_sends_act2.cpp`); a2q2 has none (its log
+goes out from the item pickup, `FUN_00599a30`, an event too: below). Not ported: Radament's
+think's `FUN_00599420` (state 3, log 2, flag 1 only the first time) and
+the Tainted Sun's join's darkness send.
+
 ## Jerhyn and the palace gate (a2q4.cpp)
 
 Lut Gholein's DS1 holds two invisible objects named "jerhyn" (objects.txt
@@ -69,9 +78,14 @@ and calls a2q4's hook:
 d2d: `rules::palace_spots` (quests.hpp, tests/test_quests.cpp); Lut
 Gholein builds every candidate (`Npc::palace` 1..4) and
 `World::show_palace` shows them as the quest bits stand.
-Ponytails: the game's flags are the player's (one player), and record 13's
-"under 2" is quest 14 having none of bits 1..11 (the Seven Tombs record
-isn't ported); FUN_00545340's spot search is the nearest free spot.
+It reads the game's flags (`World::game_bits`) and record 13's state
+(`tombs.state`). The makes themselves are the objects' inits as their room
+comes up (`objgroups.cpp` `palace_init`, gated by `Spawning::game_quests`,
+`tombs_open`, `tombs_state`). Each spot is tried on the seed of the room
+holding it, with that room's units (`FUN_005b2a00`: three steps at radius -1;
+Jerhyn in the palace again at radius 2), and the unit is made off the game
+seed (`tests/game/test_palace_makes.cpp`). Ponytail: FUN_00545340's spot search is the nearest free
+spot.
 
 ## Act 2's opening (a2q0.cpp, record 7, quest 8)
 
@@ -147,9 +161,10 @@ d2d: `rules::RadamentQuest`, `World::radament_died`, the book in
 state 2 / log 1 / bit 2; out of town → state 3; the kill → bits
 1 2 3 5 13, log 3, the book dropped; read → +1 skill point, bit 5 clear;
 Atma 334 → state 5, log 0xd; the log's Act 2 tab says "Quest completed".
-Ponytails: one player (the lists are bools, no party), "near" is the
-player in Sewers level 3, the chain on to the Seven Tombs waits for its
-record.
+The kill's credit goes to the players in the Lair by the killer (his
+room or one next to it, `World::near_room`) and their party
+(`World::kill_credit`); the rewarded list is a player list; the chain goes
+on to record 13 (`tombs.chain()`).
 
 ## The Tainted Sun (a2q3.cpp, record 10, quest 11)
 
@@ -161,7 +176,7 @@ told, 4 in the temple, 13 took part, 14 done by someone else, 15 closed.
 | field | function | when |
 |---|---|---|
 | +0xa0 | `FUN_0059a270` | bit 1 → block 3; bit 14 → none; rewarded → 4; else open, state 1..3, no bit 0 → state − 1 |
-| +0xac | `FUN_0059ee00` | into 44 / 45, state 0: the darkness timer (`FUN_0059edc0`: rand(17) ticks on the quest seed, once); into 40 with the dark pending: dark; out of 40: off the rewarded list, state 2 → 3 |
+| +0xac | `FUN_0059ee00` | into 44 / 45, state 0: the darkness timer (`FUN_0059edc0`: `FUN_004bc500(seed, 15, 17)`, 15 or 16 ticks on the quest seed, once; `tools/emu/eclipse_period.py`); into 40 with the dark pending: dark; out of 40: off the rewarded list, state 2 → 3 |
 | +0xcc | `LAB_0059ebe0` | 348 from Drognan (177): log 1 → 2, state 1 → 2 + mark; 362..372 from anyone: bit 13 and not done → log 0xd, state 5, the chain; bit 1 → bit 0, rewarded (closed: the game's bit 13) |
 | +0xd4 | `FUN_0059a5d0` | bit 0 / 1: the game's bit 13; bit 2: dark for them (`FUN_0059a570`), then bit 4 → log 2 state 3, bit 3 → log 2 state 2, else log 1 state 1 |
 | +0xec | `FUN_0059a1c0` | the "!": no bit 0, and bit 1 over Atma, Warriv, Greiz, Elzix, Drognan, Lysander, Cain, Meshif, Geglash, Jerhyn; or Drognan in state 1 |
@@ -199,8 +214,9 @@ altar in `World::operate`; a joined game takes 0x53 (`NetGame::sky`).
 Checked live (devctl, 2026-10-11): the Lost City darkens (light 32), the
 Act 1 sky stays clear, the temple is state 3, the altar gives state 4 →
 log 3, bits 1 2 13, the amulet, the chest roll and 8 gold piles, sunrise.
-N-player gaps: one player (the rewarded list a bool, no party credit, the
-altar's room is "the player"); one day clock for all acts.
+The rewarded list is a player list; the altar credits the players in its
+room and the party in Act 2 (`World::operate`, OperateFn 24). N-player
+gap: one day clock for all acts.
 
 ## The Horadric Staff (a2q2.cpp, record 9, quest 10)
 
@@ -236,16 +252,28 @@ read (or any part shown), 4 / 5 / 6 the amulet / shaft / Cube shown,
   staff: unless all three parts are carried, the missing ones' shown bits
   (5 shaft, 6 Cube, 4 amulet) clear.
 - **+0xac** (`LAB_00599a00`): leaving 40, off the rewarded list.
-- **Item pickup** (`Q10_Callback04_ItemPickedUp`, `FUN_00599a30`): on
-  picking up `tr1` / `vip` / `box` / `msf` (not `hst` itself, handled
-  above), records which part in `nStateFlagPrev` (the scroll (`tr1`) →
-  1 unless bit 3 already set, else no change; the amulet (`vip`), the
-  Cube (`box`), and the staff piece (`msf`) all take the same bit-3
-  split → 6 when bit 3 is clear, 2 when set) and, while the player is
-  physically in this quest's act, refreshes the log through
-  `Q10_CheckHoradricStaffState` /
-  `Q10_NotifyHoradricStaffActive` (quest-update packet 9). Reads bit 3
-  only; no `SetQuestState`.
+- **Item pickup** (event 4 to record 9, `FUN_00599a30`; Items.txt quest 10
+  binds `tr1`, `vip`, `box`, `msf` and `hst`, `FUN_00555d20`; `FUN_005439a0`
+  runs it while record +0xa is 1: `FUN_0059eb00` sets it, `FUN_00544410`
+  clears it). +0x14 = 0; the scroll with bit 3 clear → +0xb 1; the amulet,
+  Cube or shaft → +0xb 2 with bit 3, else 6; then for those four the log
+  goes to the picker (`FUN_00544190(game, player, 9)` at 0x599acb, the
+  shaft's through `FUN_00599570`) when `FUN_00599510` passes (bits 0 and
+  15 clear, or 13 or 14: `rules::quest_log_goes_to`). A read scroll and the
+  staff send nothing. The act test is `FUN_00544190`'s (the player's level's
+  act against the record's); the `FUN_00599510` call at 0x599a96, under the
+  record's act, has its result unused. These are record 9's only
+  `FUN_00544190` calls. d2d: `World::item_event` raises `ev::QuestNews{10}`,
+  and the client reads no View change for quest 10
+  (`ClientSession::take_view`). A corpse has its own newly clear
+  player data and quest bits, so these four items pass `FUN_00599510` even
+  when the owner is done. Both corpse makers attach the owner's client to it:
+  the death path `FUN_0057f700` calls `FUN_005531c0(owner)` at `0x57f7b5`
+  then `FUN_00553180(corpse, client)` at `0x57f7c7`; saved-corpse
+  `FUN_00533850` does the same at `0x5338ae..0x5338bc`. Thus
+  `FUN_00544190` resolves the corpse's player-data `+0x9c` and sends 0x5d
+  to its owner's client. d2d raises the same event on the acting owner;
+  `tools/emu/staff_corpse_news.py`, `tests/game/test_staff_pickup_news.cpp`.
 - **The chests** (objects.txt 355 / 356 / 354; InitFns 32 / 33 / 31 do
   nothing): OperateFns 40 `FUN_00599c10` (Sewers 3), 41 `FUN_00599cf0`
   (Maggot Lair 3), 39 `FUN_00599df0` (Halls of the Dead 3). Once
@@ -258,8 +286,9 @@ read (or any part shown), 4 / 5 / 6 the amulet / shaft / Cube shown,
 d2d: `rules::HoradricStaffQuest`, the chests in `World::operate`, the
 scroll's removal in the said path. Checked live (devctl, 2026-10-11): the
 three chests give their parts; Cain takes the Cube, then the shaft (bits
-3, 5, 6); the Cube makes the staff (cube.md; bit 11, `FUN_0059e5c0`). Not
-yet: the orifice (a2q6). N-player gaps: one player's counts, the rewarded bool.
+3, 5, 6); the Cube makes the staff (cube.md; bit 11, `FUN_0059e5c0`); the
+orifice is a2q6's. The rewarded list is a player list, and the parts are counted from each
+player's own items (`World::staff_items`, as each player).
 
 ## The Arcane Sanctuary (a2q4.cpp, record 11, quest 12)
 
@@ -335,10 +364,11 @@ pads in `World::operate`, `World::canyon_portal` (portal slots 4 / 5).
 Checked live (devctl, 2026-10-11): the staff made opens it; Drognan → 2,
 Jerhyn → 3, the Sanctuary → 4; the Summoner's death (bits 1, 13, log 4);
 the journal (bits 0 1 7 8 13), its 396 opens the Canyon portal, which
-leads to the Canyon of the Magi. Gaps: the Summoner's AI isn't ported
-(awareness stands in for its first attack think); "by him" is the player
-in the Sanctuary; the portal draws as a town portal, not object 60's red
-one; the palace door's mode; one player.
+leads to the Canyon of the Magi. His first think opens it
+(`Act2Thinks::summoner`); his death credits the players by him (his room
+or one next to it) and their party (`World::kill_credit`). Gaps: the
+portal draws as a town portal, not object 60's red one; the palace door's
+mode.
 
 ## The Seven Tombs (a2q6.cpp, record 13, quest 14)
 
@@ -441,6 +471,40 @@ lines after Tyrael, 13 took part, 14 by others, 15 closed.
     overlay `light_jet` (Overlay.txt 0xb5, 13 frames) played once on the
     orifice (`FUN_00470390` kind 2); Duriel's (class 0xd3) graphics
     loaded ahead (`FUN_0046f870(0xd3, 1)`).
+  - **The staff's light show** (missile 338: Range 440, `HoradricStaff`
+    8 frames looped, one direction, additive, TravelSound
+    `quest_horadric_staff_spin`). Every client missile gets a motion
+    record (`FUN_004cd540`: `FUN_004da000`, then `FUN_004da690`), and the
+    client's unit frame (`FUN_00480810`) steps it (`FUN_004da350`, gfx.md
+    "The motion record") before the missile's own step (`FUN_004d2c70`).
+    So the staff starts 40 up (0x28 << 11), rises 0x200 raw (a quarter)
+    a frame, and stops at 70 (the limit, flag 0x20: at or above): 120
+    frames. Its client function 31 (`FUN_004d6820`, table 0x72a398) then
+    works on its remaining frames r (`FUN_0064a380`), x, y its spot:
+    - r 0x145, 0x12c, ... 0xaf (325 down to 175, every 0x19): one of
+      seven missile 340 `horadriclight` (`HoradricLightBeamstreaks`,
+      Light 2, TravelSound `quest_horadric_staff_light`) at its offset
+      from the staff, in its direction (the table at 0x6db7f0, 12 bytes a
+      row {dx, dy, direction}: (3, -2, 4), (1, -3, 58), (3, 1, 13), (-2,
+      -3, 49), (1, 3, 22), (-3, 0, 40), (-2, 2, 31)), its life r
+      (`FUN_0064a2b0`, `FUN_0064a330`), so all seven end with the staff;
+    - r 0x96 (150): the screen shake, strength r - 0x7d = 25, no ramp,
+      hold 4000 ms, no fade (`FUN_00476a80`, rules/shake.hpp);
+    - r under 0xa5 (165), r even: missile 339 `horadriclightning`
+      (`LightningStrike`, Vel 20, 32 directions, Light 3, TravelSound
+      `monster_lightning_1`) from (x, y) at (x - 13, y + 3), the way
+      down's spot (block flags 0x21), 70 up (`FUN_004da1d0` 0, 0, 0x46),
+      falling one a frame (`FUN_004da200` 0, 0, -1, shifted), direction
+      0x15 (`FUN_006488a0`);
+    - r under 0x96 (150): missile 150 `dust` (`FireSmoke`, Vel 4, Range
+      100) from (x - 13, y + 3) at (x - 13 + 1 + rand(5), y + 3 - 5 +
+      rand(10)) on the staff's seed (unit +0x20), `FUN_00621780(it,
+      0x40)`;
+    - then the missile step (`FUN_004d30c0`).
+    On the staff's clock: the beams from frame 115 to 265, the lightning
+    from 276, the shake at 290, the dust from 291; the way down comes 361
+    to 380 frames after the staff went in (the quest clock), the staff
+    goes at 440.
   - The orifice's ClientFn 8 (table 0x7277f0, at `0x4bdca0`): out of
     mode 0, the same load of class 0xd3 once (`FUN_004a30a0`, flag
     0x7c025d).
@@ -450,12 +514,16 @@ lines after Tyrael, 13 took part, 14 by others, 15 closed.
 - **Tyrael** is the Lair's DS1 preset (`1:251`, NpcStationary) by
   objects 352 / 353; he stands there from the start, and leaves once his
   portal is open and no player is within 12 of him (monster-ai.md).
-- **Tyrael's door object** (`Objects_InitFn38_TyraelsDoor`,
-  `FUN_0059dad0`): records the object's GUID and sets
-  `bAllPlayersLeft`; while the quest isn't introduced yet, the object's
-  update flag is forced hidden (mode 2), otherwise it follows
-  `nDurielState` (the data byte read by the InitFn-21 orifice code
-  above). No `QuestRecord` bit.
+- **Tyrael's door object** (153, InitFn 38, `FUN_0059dad0`): registers
+  the door and initializes it in mode 0 while Duriel is alive. Duriel's
+  death (`FUN_0059d050`, at `0x59d15c`) starts mode 1 on a loaded door
+  and schedules the end of its animation 12 frames later. A door first
+  loaded after the kill or with the quest completed starts in mode 2.
+- When the staff was placed in an earlier game, the orifice can load
+  after the player enters the true tomb. InitFn 21 (`0x59db50`)
+  schedules `FUN_0059d870` when the object appears. The callback creates
+  object 100 already open. See `tools/emu/duriel_prison.py` and
+  `tests/game/test_duriel_way_down.cpp`.
 - **The tomb map marker**: `Q14_SendTombLevelInfo` (`FUN_0059d6a0`)
   sends S->C **0x50** QuestSpecial type 0xd carrying (true tomb's level
   id − 0x42), from `Dungeon::GetHoradricStaffTombLevelId(act)`, so the
@@ -474,17 +542,23 @@ lines after Tyrael, 13 took part, 14 by others, 15 closed.
   and `nStateFlag < 2`) and `Q14_IsSevenTombsAtState1`
   (`FUN_0059d7e0`, true only at `nStateFlag == 1`). None write state.
 
-d2d: `rules::SevenTombsQuest`, the orifice in `World::operate`,
+d2d: `rules::SevenTombsQuest`, the orifice in `World::operate`, its item
+panel (the client's `use_item` kind 0, C->S 0x44 as `cmd::ObjectItem`:
+`World::object_item`; a joined game's host gets game.exe's 0x44,
+`c2s::object_item`, its 0x58 UI 0 opening the panel on d2d's nearest
+object, `ClientSession::open_object_item`), its light show (S->C 0x89 {3}
+as `ev::UniqueEvent`: `rules::staff_show`, the client's
+`ClientSession::staff_show_tick`, light_jet through `ObjectFlash`),
 `World::durielportal_open`, portal slot 6. Checked headless (devctl,
 2026-10-11, quests 8..13 done by `debug quest`): into the Lair → state
 2, log 2 (bit 2); Duriel's death → 3 / 3 (bit 5); Tyrael → 4 / 4, bits
 3 and 13, his portal; Jerhyn → 5 / 6 (bit 4); Meshif → done (bits 0, 2,
 5, 13). The way down is drawn as object 100 (SJ): OP for 20 ticks (the
 client's counter, `object_op_ticks`), then ON; from an earlier game ON at
-once (0x59d976). Gaps: the orifice's panel (using it with the staff places
-it);
-Tyrael's prison (data+0x2c) isn't opened; the log override (data+0x10 /
-+0x14) isn't traced; Meshif's Sail East (Act 3) isn't there; one player.
+once (0x59d976). Gaps:
+The log override (data+0x10 /
++0x14) isn't traced. Meshif's Sail East is below; the rewarded list is a
+player list.
 
 ## Meshif's boat to Act 3
 

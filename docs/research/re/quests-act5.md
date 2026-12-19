@@ -36,6 +36,13 @@ superunique): prisondoor 0x1b2 and act5pow → 0x20; Nihlathak (base 0x20e)
 
 **Log values** are DL at `FUN_00544300` (the record's +0xb). Records
 with +0xe8 null (a5q2, a5q5, a5q6) use the default log with done = +0xd 4.
+The six per-player callbacks `FUN_00586c80`, `FUN_005879d0`,
+`FUN_00588eb0`, `FUN_0058aea0`, `FUN_0058be20` and `FUN_0058d770` select
+difficulty from game +0x6d, get player data with `FUN_006221a0`, and test
+words 0x23..0x28 with `FUN_0065c310`. A done or closed word (bit 0 or 15)
+is skipped unless bit 13 or 14 is set; a pass calls `FUN_00544190` with
+record 0x1f..0x24. `tools/emu/quest_log_sends.py` runs all 16 combinations
+per callback and checks the record id.
 
 ## NPC introductions (a5q0) and the save
 
@@ -107,6 +114,17 @@ dead, +0xac freed, +0xb0 prisoner ids (3 × 5), +0x108 cage emptied,
   all: bit 4, log 2.
 - Qual-Kehk's 20110: runes r07 / r08 / r09 (3, 2 with bit 6, 1 with 7),
   bit 0. A level change moving the log from 0 clears the record's +0xa8.
+- The paid list (record +0x1c): `FUN_00587b00` adds the player
+  (`FUN_00545200`) once any rune is given. While bit 1 is clear and the
+  player is on it, `FUN_00587d30` gives Qual-Kehk's block 4 (20110 without
+  the "!") before every other test (`FUN_005452c0`). `FUN_00588200` takes
+  the player off it (`FUN_00545310`) on leaving Harrogath (109), past the
+  branch for the Highlands / Plateau, which returns first; the leave hook
+  `LAB_00587f20` takes the leaver off it and off data +0, which nothing
+  fills. Siege's +0x1c (`FUN_00586e70`) is added to and never read; no
+  other Act 5 record is added to (game-calls.tsv: `FUN_00545200` called
+  from those two alone), so Prison's and Betrayal's `FUN_005452c0`
+  (`FUN_00589b00`, `FUN_0058b2c0`) find no one.
 
 ## Prison of Ice (a5q3)
 
@@ -164,7 +182,9 @@ second scroll.
   quest timer that finds that same corpse monster by its stored GUID
   (`nAnyaCorpseGUID`) and runs `A5Q3_KillMonsterInstantly` on it — the
   cleanup once the rescued-Anya NPC has taken over from the
-  frozen-monster placeholder.
+  frozen-monster placeholder. **Verified**: `tools/emu/q33_kill_anya_monster_timer.py`
+  — the kind 0x21 record from `FUN_00543640`, the unit `FUN_00552f60(record +4, 1,
+  data +0x9c)` finds, then `FUN_00589340` with that unit in `ESI` and the record in `EDI`.
 
 The coordinate getter `FUN_0058a7d0` looks up record 0x21 and copies data
 +0xb8 / +0xbc to its output only when the record exists, +9 and data +0xb2
@@ -187,6 +207,16 @@ its data +0x87 is nonzero, it attempts `FUN_0058af90`; when the low return
 byte is zero it schedules event 7 for the supplied unit at game frame +12.
 `tools/emu/quest_betrayal_retry.py` checks 48 combinations with lookup,
 portal attempt and scheduler hooked; it does not test their internals.
+
+A player who joins with the quest shut (`FUN_0058b990`: record +9 clear,
+state 5 at 0x58b9a1) and without level 0x7b's waypoint (Halls of Pain:
+`FUN_00660e00`, then `FUN_00660e50` on the player-data buffer at +0x1c by
+difficulty) sets data +0x89 (0x58b9de). Anya's think (Npc AI
+`FUN_005e7130`, class 0x200) calls `FUN_0058bc80` each time: with +0x89
+and her room in act 5 it opens her portal again at her +10, +5, clearing
++0x89 once made; it doesn't look at +0x88. So a player who finished the
+quest but never took the Halls of Pain waypoint finds her portal open
+again. d2d: `BetrayalQuest::portal_again`, `World::act5_update`.
 
 ## Rite of Passage (a5q5)
 
@@ -430,6 +460,39 @@ client), not a cinematic. The client's 0x61 handler is `FUN_0045e660`
   (+0xf8); fana not made: event 7 at 25 frames.
 - 69 (`FUN_0058a6c0`, 462 "Nihlathak Start Outside Town"): with +0x88 1
   and not made (+0x92), superunique 60 at its spot (`FUN_0054e600`).
+- 71 (`FUN_00587840`, 543 "Larzuk Start", quest record 0x1f): with the
+  record's byte +0x15 clear, `FUN_00545340(2, 0x100, 100)` from the marker's
+  spot in the marker's room (none: no Larzuk); then `FUN_005b2f20` ONCE, in the
+  room that search handed out (not the marker's), class 0x1ff, mode 1, radius 5,
+  flags 0: radius 5 walks rings 3..15, so the spot itself is not tried first
+  (`FUN_005459a0`'s Nihlathak does try -1 first). Made: +0x15 = 1, +0x10 = his
+  unit id, unit flags |= 0x3000000, and once (+0x17) `FUN_00666120` for the
+  record's list (+0 non-null, its +4 non-null). d2d: `rules::larzuk_marker`,
+  `ObjectRooms::marker_make` (the handed room's bounds and seed, `hand_room`);
+  the room is looked up by `FUN_00463740` (own bounds, then the near list, which holds
+  neighbour levels' rooms): d2d's `near_room_holder` (gamedata.cpp) answers it with the
+  room's level and index, in act subtiles (`test_near_holder_level`). `FUN_005b2a00` takes that
+  room (its `param_1[1]`, `local_8`) for its seed (+0x6c, +0x70) and for `FUN_0064d9b0`,
+  `FUN_005fd350` and `FUN_00555230`; only the water path (spawnCol 1) re-looks it up
+  after `FUN_005b2700` (`FUN_00463740` called with the spot's y, its result becomes the room; its register arguments are not read in the decompile).
+  `FUN_00555230` keeps no list by level: its record comes from `FUN_00620290` on its fifth
+  argument's +0x1c, with the act of the room's level id (`FUN_0061a1b0`, `FUN_006427f0`). Its
+  type's jump (table 0x5554e8; type 1 at 0x555393) runs `FUN_00574250` with EDX the room
+  (`[ebp+0x14]`), and with flag 1 `FUN_00554850` (0x55545d) puts the unit in that room:
+  the act of the room's level again, then for a monster `d2d_unit_path_make(+0x1c, room,
+  x, y, unit)`. `FUN_00574250` takes the unit's look from `FUN_00547bc0` (0x5742dc: ECX the
+  region table at its ECX +0xf0, EDX the room), which indexes the table by the room's level
+  id (`FUN_0061a1b0`): a spot in a neighbour level's room makes the NPC that level's, with
+  its region. d2d: `near_holder` hands a neighbour's room (`NearHolder`), and
+  `marker_make_away` makes him with that level's `ObjectRooms` (its grid and stamps, the
+  room's seed from `room_seeds`, the spot shifted by the two levels' world offsets, its
+  region written back to `Spawning::regions`) into that `Level::npcs`, in its subtiles
+  (`test_marker_neighbour`, two made-up levels).
+  `tools/emu/larzuk_init.py`, `test_larzuk_marker`. `Spawning::marker_records`
+  keeps +0x15 for the game rather than the level. Not kept: +0x10, and the
+  +0x17 list call. That call's `FUN_00666120` copies the dword at its ECX
+  source into its EDX destination, clears the source, and returns the copied
+  dword; Larzuk calls it only after the list and its first node's +4 are non-null.
 - 70 (`LAB_00587830`, 542 "Larzuk Greeting"): an empty function
   (stubs.md).
 

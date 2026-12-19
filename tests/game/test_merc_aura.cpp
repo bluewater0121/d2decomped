@@ -6,17 +6,20 @@
 // the player's on the merc, Prayer's pulse healing both.
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
 #include <d2s_items.hpp>
 #include <fight.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <level.hpp>
 #include <level_ids.hpp>
 #include <rules.hpp>
 #include <world.hpp>
 
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -84,19 +87,21 @@ int main() try {
     assert(fight.merc_fighter().defense > bare_merc);
     std::printf("OK: the player's Defiance on the merc\n");
 
-    // The merc's Prayer heals both on its pulse.
+    // The merc's Prayer heals itself on its pulse; the player beside it in a town it doesn't (aurafilter 0x12003 has
+    // kSkipTownRooms 0x2000, FUN_0056b7e0), outside one it does (test_prayer_heal).
     actor.aura = -1;
     actor.merc_aura = prayer;
     actor.merc_aura_next = 0;
     actor.merc->hit_points = 1;
     auto& life = actor.character.stats.values[d2d::d2s::kLife];
     life = 256;
-    fight.aura_pulse(2000);
-    assert(actor.merc->hit_points > 1 && life > 256);
+    fight.aura_pulse(2040);                               // frame 51: 1 more than a multiple of perdelay 50
+    assert(actor.merc->hit_points > 1 && life == 256);
     const auto healed = life;
-    fight.aura_pulse(2040);                               // before perdelay: no second pulse
+    assert(actor.merc_aura_next == 101 * 40);             // the next such frame (FUN_0056cda0)
+    fight.aura_pulse(100 * 40);                           // before it: no second pulse
     assert(life == healed);
-    std::printf("OK: the merc's Prayer heals the player and itself on its pulse\n");
+    std::printf("OK: the merc's Prayer heals itself, not the player in a town, on its pulse\n");
 
     // Its Holy Freeze (do 81): -dm34 velocity and attack rate on a monster near it, its cold pulse.
     // Out of town (its aurafilter 0x4a283 passes over a town room, 0x2000), on the Blood Moor
@@ -126,12 +131,40 @@ int main() try {
     auto& chilled = fight.monsters.back();
     chilled.hit_points = chilled.stats.hit_points = 100000;
     fight.monster_states(3000);
-    assert(chilled.speed_pct < 0 && chilled.anim_pct < 0);
+    assert(chilled.speed_pct < 0 && chilled.anim_pct < 0 && chilled.attack_pct == chilled.anim_pct);
     fight.aura_pulse(3000);
     assert(chilled.hit_points < 100000);                    // its cold (no ELen: the slow is the aurastats')
     chilled.unit.x = actor.merc->unit.x + 40;
     fight.monster_states(3000);
     assert(chilled.speed_pct == 0 && chilled.anim_pct == 0);
+    // The player's Holy Freeze too, at a higher level, over the merc's: one state (FUN_005cedc0 -> FUN_0056e970), the
+    // higher level's slow alone, not the two added.
+    chilled.unit.x = actor.merc->unit.x + 1;
+    fight.monster_states(3000);
+    const int merc_slow = chilled.speed_pct;
+    actor.aura = holy_freeze;
+    fight.skill_level = [&](int id) { return id == holy_freeze ? 12 : 0; };
+    fight.monster_states(3000);
+    const int both = chilled.speed_pct;
+    actor.merc_aura = -1;
+    fight.monster_states(3000);
+    assert(both == chilled.speed_pct && both < merc_slow);
+    actor.aura = -1;
+    actor.merc_aura = holy_freeze;
+    chilled.unit.x = actor.merc->unit.x + 40;
+    fight.monster_states(3000);
+    // Decrepify's attackrate (stat 68, Param5) alone: its attack modes slow, its other modes don't; it adds to the
+    // other states' (FUN_00625480 sums the lists), not the largest of them.
+    const int decrepify = data->skills.by_name.at("Decrepify");
+    chilled.curse = { decrepify, 5, 4000000 };
+    fight.monster_states(3000);
+    assert(chilled.attack_pct == data->skills.get(decrepify)->par[4] && chilled.attack_pct < 0 && chilled.anim_pct == 0);
+    chilled.curse = {};
+    // Chilled (FUN_0057af80): its coldeffect on attackrate and other_animrate too, not on the walk % alone.
+    chilled.chill_until = 4000000;
+    fight.monster_states(3000);
+    assert(chill_pct(*data, chilled) < 0 && chilled.attack_pct == chill_pct(*data, chilled) && chilled.anim_pct == chill_pct(*data, chilled));
+    chilled.chill_until = 0;
     // In town its pulse takes no monster.
     world.level = town;
     chilled.unit.x = actor.merc->unit.x + 1;
@@ -148,20 +181,43 @@ int main() try {
     assert(actor.merc_poison_until == 0 && fight.merc_fighter().res[3] > poison_res);
     std::printf("OK: the merc's antidote ends its poison and raises its resist\n");
 
-    // A boss's (Aura Enchanted): Holy Freeze slows the player near it, Fanaticism speeds the monsters' attacks.
+    // A boss's (Aura Enchanted): Holy Freeze slows the player near it out of town (0x4a283 skips town
+    // rooms, 0x2000), Fanaticism speeds the monsters' attacks.
     actor.merc.reset();
     fight.monsters.clear();
     fight.update_fighters(4000);
     const int pace = actor.player_combat.velocity_pct, rate = actor.player_combat.sias;
     fight.monsters.push_back(make_monster(*data, int(zombie), actor.player.x + 1, actor.player.y, make_rng, 0));
     fight.monsters.back().aura = holy_freeze; fight.monsters.back().aura_lvl = 6;
-    fight.update_fighters(4000);
-    assert(actor.player_combat.velocity_pct < pace && actor.player_combat.sias < rate);
+    const auto pulse = [&](std::uint32_t now_ms) {   // the bosses' pulse (the list it puts, Hero::boss_aura), then the stats
+        std::vector<Foe> player_side{ fight.player_foe(now_ms) };
+        fight.monster_auras(player_side, now_ms);
+        fight.update_fighters(now_ms);
+    };
+    pulse(4000);
+    assert(actor.player_combat.velocity_pct == pace && actor.player_combat.sias == rate);   // in town: skipped
+    world.level = moor;
+    fight.update_fighters(4040);
+    assert(actor.player_combat.velocity_pct == pace);   // out of town, but no pulse yet
+    pulse(151 * 40);
+    const int slowed = actor.player_combat.velocity_pct;
+    assert(slowed < pace && actor.player_combat.sias < rate);
+    // A weaker boss pulsing while that list lasts adds nothing (FUN_0056e970 refuses it, 0x56ead3); the stronger
+    // one gone, its list stays to the frame after its next pulse (FUN_0056cd50 + 1), then the slow is off till
+    // the weaker one's next pulse.
+    fight.monsters.back().aura_lvl = 2;
+    fight.monsters.back().aura_next = 0;
+    pulse(201 * 40);
+    assert(actor.player_combat.velocity_pct == slowed);
+    fight.update_fighters(202 * 40);
+    assert(actor.player_combat.velocity_pct == pace);
+    pulse(251 * 40);
+    assert(actor.player_combat.velocity_pct < pace && actor.player_combat.velocity_pct > slowed);
     fight.monsters.back().aura = data->skills.by_name.at("Fanaticism");
     std::vector<Foe> foes(1);
     fight.monster_auras(foes, 4000);
     assert(fight.monsters.back().aura_rate > 0 && anim_rate_pct(fight.monsters.back(), "A1") > anim_rate_pct(fight.monsters.back(), "WL"));
-    std::printf("OK: a boss's Holy Freeze slows the player, its Fanaticism speeds the attacks\n");
+    std::printf("OK: a boss's Holy Freeze slows the player out of town, its Fanaticism speeds the attacks\n");
     return 0;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());

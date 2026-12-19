@@ -34,6 +34,8 @@ for index, name in enumerate(["Alpha", "Beta", "Gamma"]):   # expansion softcore
     struct.pack_into("<I", b, 0x30, 1_000_000 - index)   # last played
     with open(os.path.join(saves, name + ".d2s"), "wb") as f:
         f.write(b)
+    stamp = 2_000_000_000 - index * 60     # char select lists newest file time first (FUN_00438ad0)
+    os.utime(os.path.join(saves, name + ".d2s"), (stamp, stamp))
 patch = os.environ.get("D2_PATCH_INSTALLER")
 if patch and os.path.exists(patch):
     with open(os.path.join(user, "d2d.cfg"), "w") as f:
@@ -129,11 +131,12 @@ wide, tall = max(p[0] for p in iso) - min(p[0] for p in iso), max(p[1] for p in 
 assert wide <= 620 + 40 and tall <= 380 + 40, (spread, wide, tall)
 if os.environ.get("COOP_SHOT"): cmd("screenshot " + os.environ["COOP_SHOT"].replace(".png", "-leash.png"))
 
-# A partner's panel (one screen): Beta's Y opens their inventory, the screen
-# is Beta's while pad 0 still walks Alpha; Y again shuts it, the screen's Alpha's.
+# A partner's panel (one screen): Beta's Start, down and A open their inventory
+# from the panel list, the screen is Beta's while pad 0 still walks Alpha; B
+# shuts it, the screen's Alpha's.
 def screen_name():
     return cmd("state").split(" name=")[1].split(" hardcore=")[0]
-press(2, "y")
+press(2, "start"); press(2, "dpdown"); press(2, "a")
 frames(5)
 assert screen_name() == "Beta", cmd("state")[:300]
 cmd("pad 2 axis rightx 0.6"); frames(15); cmd("pad 2 axis rightx 0")   # the cursor out over the inventory
@@ -143,7 +146,7 @@ walk(0, 30, -1)                    # back west: east, both walked up to the town
 moved_alpha = players()
 assert abs(moved_alpha["Alpha"][0] - held["Alpha"][0]) + abs(moved_alpha["Alpha"][1] - held["Alpha"][1]) > 0.5, (held, moved_alpha)
 assert moved_alpha["Beta"][:2] == held["Beta"][:2], (held, moved_alpha)   # Beta's stick isn't Alpha's
-press(2, "y")
+press(2, "b")
 frames(5)
 assert screen_name() == "Alpha", cmd("state")[:300]
 

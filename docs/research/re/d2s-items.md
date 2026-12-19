@@ -47,7 +47,7 @@ from ItemStatCost. Stats 17 (+18), 48 (+49), 50 (+51), 52 (+53), 54
 (+55, +56) and 57 (+58, +59, and stat 326 set to 1) read their partners
 too. Saves before 0x5d had their own widths for a few stats
 (item_addclassskills and its neighbours, item_singleskill's 14 bits);
-d2d reads only 1.14d's.
+d2d reads them as below (`detail::width`, `detail::stat_109`).
 
 The older column: ItemStatCost's loader list (`FUN_00637a00`) puts
 "save bits" at record +0x19, "save add" +0x1c, "save param bits" +0x24,
@@ -57,10 +57,15 @@ and +0x1c + 4 x index, so such a save takes the 1.09 columns for defence
 (row 31), max durability (73), durability (72, but 8 bits below 0x60),
 the socket count (194) and every property. Its generic property reader
 (`FUN_0062ac80`) also reads the param bits at +0x24 + 4 x index (+0x28,
-which the loader list doesn't fill: not traced further), and below 0x5d
+which the loader list doesn't fill: 0 in every row of the loaded table,
+read under the emulator, so such a save has no param bits), and below 0x5d
 reads stats 0x5c / 0x5e as 0x5d, 0x5f / 0x61 as 0x60, 0x62 / 100 as 99,
-0x65 / 0x67 as 0x66 and 0x68 / 0x6a as 0x69. Of the versions d2d loads
-(92..96) only 92 (0x5c) is below 0x5d.
+0x65 / 0x67 as 0x66 and 0x68 / 0x6a as 0x69, each read with its own
+record's widths. Its other cases (below 0x5a, 0x58) never run, since
+`FUN_0056a090` takes versions 0x5c up. Of the versions d2d loads (92..96)
+only 92 (0x5c) is below 0x5d. Of the fixed fields only defence (row 31)
+has a 1.09 width of its own (10 bits less 10, not 11); rows 70, 73 and
+194 are the same in both columns.
 
 ## What this changed in d2d
 
@@ -74,11 +79,21 @@ reads stats 0x5c / 0x5e as 0x5d, 0x5f / 0x61 as 0x60, 0x62 / 100 as 99,
 - A tome's 5 bits belong to normal quality and come before the runeword.
   Normal tomes are never runewords or personalized, so the bits on disk
   are the same.
-- Durability is one 9-bit value from save version 0x60 (8 bits before);
-  d2d keeps it as 8 + 1 (`dur_extra`), the extra bit only from 0x60.
+- Defence, max durability, durability and the socket count go by their
+  rows' Save Bits and Save Add (31, 73, 72, 194; durability 8 bits before
+  version 0x60, the socket count no add), read and written alike
+  (`detail::field_width`). d2d had them fixed at 1.14d's numbers (11 less
+  10, 8, 8 + 1, 4), and its writer wrote defence so even where the
+  reader took the row's: a row 31 wider than 11 bits misread an armour
+  and the bits after it in the View codec.
 - Saves before 0x5d take a second set of Save Bits (ItemStatCost's
   older column) for defence, durability, sockets and properties; d2d
   reads 1.14d's only (`ponytail:` in `detail::item`).
-- Not ported (`ponytail:` in `detail::item`): a normal charm's affix and a
-  monster body part's 10 bits. d2d has no ItemTypes hierarchy in the
-  parser, and none of the 21 saves has one.
+- A normal charm's bit and affix and a monster body part's 10 bits are
+  read and written (`ItemTables::charms` / `body_parts`, from ItemTypes
+  rows 13, 40 and not 7 through the item's type and type2, as
+  `FUN_00629bb0` tests them). A scroll or book's 5 bits go by ItemTypes
+  rows 22 / 18 the same way (`ItemTables::books`; 22 tested first, then
+  18, in `FUN_0062cbe0`'s quality-2 case). None of the 21 saves
+  has a normal charm or a body part; `test_d2s` checks both on a
+  synthetic list.

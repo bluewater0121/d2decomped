@@ -3,12 +3,14 @@
 // Cry Help (do 128, FUN_005d1800) from an Overseer at the player: on S1's
 // action frame its srvoverlay (Skills.txt +0x4e: curseattract, Overlay.txt
 // row 133) goes on the unit (FUN_00621e40), played once: Foe::flashed, which
-// Fight keeps as the player's flash_overlay. Needs the data; SKIPs without it.
+// Fight keeps in the player's one_shots. Needs the data; SKIPs without it.
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <ds1.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <level.hpp>
 #include <level_ids.hpp>
 #include <rules.hpp>
 
@@ -44,12 +46,13 @@ int main() try {
     std::vector<Missile> shots;
     std::array<Foe, 1> player{};
     player[0].x = 10.1f; player[0].y = 8.1f;
+    player[0].id = -2;                                           // a player's (Fight::player_foe_id)
     d2d::rules::Rng rng(7);
     d2d::rules::Rng spawn{ 0x5eed };
     std::vector<Monster> pack{ make_monster(*data, int(overseer->second), 8.1f, 8.1f, spawn, 0) };
     auto& caller = pack[0];
     caller.aware = true;
-    caller.chase = 0;
+    caller.chase = player[0].id;
     caller.skill = cry;
     constexpr std::uint32_t kStart = 40000;
     set_mode(*data, caller, "S1", kStart);

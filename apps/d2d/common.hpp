@@ -9,9 +9,13 @@
 #include <dc6.hpp>
 #include <palette.hpp>
 
+#include <array>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -72,10 +76,41 @@ inline bool g_world_only = false;
 // A tile drawn: its cell in render_world's level grid and where it came
 // from, the Level::Pick or DS1 layer cell (nullptr: all of the cell's).
 struct DrawnCell { int x, y; const void* source; };
+// The warp record lit now (the cursor's warp, FUN_00466de0 -> FUN_0061ac50): its level, room and LvlWarp id.
+struct WarpGlow { const Level* level = nullptr; int room = -1, id = -1; };
+// The warp under the cursor this frame (ClientSession::warp_under_cursor): its Level::warps index (-1 none), its
+// text (empty: too far to name), and the spot FUN_00502280 keeps it at (the 800-wide view's pixels: the box's
+// middle, its bottom). The draw sets `shown` when no unit took the cursor: the cursor has the warp.
+// A subtile's screen point less the view's centre (FUN_00643260: 16 / 8 pixels a subtile, its corner): what the
+// cursor's pick measures from the player's (FUN_004673c0, squared pixels).
+inline std::array<int, 2> subtile_screen(int sub_x, int sub_y, float view_x, float view_y) {
+    const float dx = float(sub_x) / 5 - view_x, dy = float(sub_y) / 5 - view_y;
+    return { int(std::lround((dx - dy) * (kIsoW / 2))), int(std::lround((dx + dy) * (kIsoH / 2))) };
+}
+// The cursor's warp: its LvlWarp index, name and label spot and its tile unit's subtile, for the pick against a drawn unit (rules::warp_takes_cursor); `kept`: it had the cursor last frame.
+struct WarpLabel {
+    int warp = -1; std::string text; int x = 0, y = 0; bool shown = false, kept = false;
+    std::array<int, 2> sub{};
+};
+// The cursor's unit as the next frame finds it again: a monster (npc -10 - i), ground item (-1000 - i) or other
+// player (-4000 - i) by its unit id, as that npc number is its place in this frame's list; the rest by npc number.
+struct CursorPick {
+    int band = 0;
+    std::uint32_t id = 0;
+    bool operator==(const CursorPick&) const = default;
+};
+inline CursorPick cursor_pick(int npc, std::uint32_t id) {
+    if (npc <= -10 && npc > -1000) return { -10, id };
+    if (npc <= -1000 && npc > -2000) return { -1000, id };
+    if (npc <= -4000 && npc > -5000) return { -4000, id };
+    return { npc, 0 };
+}
 struct Drawn {
     const Level* level = nullptr;
     int panel_side = 0;                         // Automap::panel_side: a wall draws only in the other half (FUN_005130a0)
     std::vector<DrawnCell> cells;
+    WarpGlow warp_glow;                         // set by the session before the frame's draw
+    std::optional<CursorPick> cursor;           // the unit the cursor had last frame (none: nothing, or the warp)
 };
 inline Drawn g_drawn;
 
@@ -103,6 +138,12 @@ void blit_at_anchor(std::vector<std::uint8_t>& framebuffer,
                     const d2d::dc6::Frame& frame,
                     const d2d::palette::Palette& pal,
                     int anchor_x, int anchor_y);
+
+// The same, half over what's there (draw mode 1: the PL2 50 % table).
+void blit_half_at_anchor(std::vector<std::uint8_t>& framebuffer,
+                         const d2d::dc6::Frame& frame,
+                         const d2d::palette::Palette& pal,
+                         int anchor_x, int anchor_y);
 
 // Additive blit — D2's fire assets are drawn with TRANS_ADDITIVE. When a
 // PL2 is available we resolve through Blizzard's authored

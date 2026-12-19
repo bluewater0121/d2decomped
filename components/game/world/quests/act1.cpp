@@ -3,6 +3,7 @@
 // A new act adds its own file like this one and a call at each hook.
 #include "fight.hpp"
 #include "gamedata.hpp"
+#include "level.hpp"
 #include "log.hpp"
 #include "world.hpp"
 #include <algorithm>
@@ -11,24 +12,31 @@
 #include <cstdint>
 #include <d2s_items.hpp>
 #include <format>
+#include <item_gen.hpp>
 #include <iterator>
 #include <level_ids.hpp>
 #include <monster_ids.hpp>
 #include <object_ids.hpp>
 #include <quests.hpp>
-#include <rules.hpp>
+#include <quests_act5.hpp>
 #include <string_view>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace d2d::game {
 
+// Each act's quests at the World's quest hooks (world/quests/actN.cpp),
+// called act by act; a new act adds its file and a call at each hook.
+// The quest log's states (World::view).
 auto World::act1_log(d2d::rules::QuestLogStates& log, const d2d::rules::QuestBits& bits) const -> void {
         const int clvl = int(actor->character.stats.get(d2d::d2s::kLevel));
         log = { 0, std::uint8_t(den.log_state(bits)), std::uint8_t(burial.log_state(bits)),
-                std::uint8_t(tools.log_state(bits, holding_malus(), clvl)), std::uint8_t(cain.log_state(bits)),
+                std::uint8_t(tools.log_state(bits, malus_party(), clvl)), std::uint8_t(cain.log_state(bits)),
                 std::uint8_t(tower.log_state(bits)), std::uint8_t(andy.log_state(bits)) };
     }
 
+// A new game's join (FUN_00546270): each record's join, the chains.
 auto World::act1_join() -> void {
         cow_portal_opened = false;
         den = {};
@@ -41,36 +49,39 @@ auto World::act1_join() -> void {
         tower.join(quests());
         tools = {};
         tools.join(quests(), carries("hdm"));
+        // A save's corpse's Bark Scroll raises event 4 before this join, on the
+        // new record (state 0): LAB_00592130 marks nothing then (World::item_event).
         cain = {};
         cain.join(quests(), carries("bks"), carries("bkd"));
-        actor->had_bks = carries("bks"); actor->had_bkd = carries("bkd");
         chain(1);
-        cain.camp_spawn();
+        if (cain.camp_spawn()) place_camp_cain();
+        camp_cain_state();                                           // the join keeps the current level's states
     }
 
-// A Bark Scroll into the inventory (event 4 on an item bound to a1q4,
-// FUN_00592e20). ponytail: polled from what's carried, not the item event.
-auto World::act1_update() -> void {
-        const bool bks = carries("bks"), bkd = carries("bkd");
-        if (!hosted_quests && ((bks && !actor->had_bks) || (bkd && !actor->had_bkd))) cain.item_event(quests());
-        actor->had_bks = bks; actor->had_bkd = bkd;
-    }
-
-auto World::act1_enter(const Level& from) -> void {
-        andy.enter(quests(), from.id, level->id);
-        burial.enter(quests(), from.id, level->id, actor->id);
-        if (tower.enter(quests(), from.id, level->id, actor->id)) each_player([&](Player&) { tower.mark(quests()); });
+// The player went from level `from` to this one: each record's level-change hook (+0xac).
+auto World::act1_enter(const Level& from, const Level& into) -> void {
+        if (from.id == d2d::rules::level_ids::kRogueEncampment && into.id != d2d::rules::DenQuest::kDen) den.left_town(quests());   // FUN_00590470
+        andy.enter(quests(), from.id, into.id);
+        burial.enter(quests(), from.id, into.id, actor->id);
+        if (tower.enter(quests(), from.id, into.id, actor->id)) each_in_game([&](Player&, int) { tower.mark(quests()); });
         tools.enter(quests(), from.id);
         const bool cain_open = cain.state != 7;
-        cain.enter(quests(), from.id, level->id, actor->id);
-        if (cain_open && cain.state == 7) each_player([&](Player& player) { cain.missed_it(quests(), player.id); });   // FUN_00592b10 over the players
+        if (cain.enter(quests(), from.id, into.id, actor->id)) place_camp_cain();   // FUN_00596de0: into the camp, at the start object
+        if (cain_open && cain.state == 7) each_in_game([&](Player& player, int) { cain.missed_it(quests(), player.id); });   // FUN_00592b10 over the players
     }
 
 // As each object is made (its room up): the Moldy Tome's InitFn 4 (FUN_00595a00) with
 // its record closed at the join (+9 clear) puts it in mode 3, not selectable; the malus
 // stand's InitFn 15 (FUN_00544950) with its record off, mode 2; cellar 5's
 // chests' InitFn 47 (FUN_00595a50) lists each (up to 8) for the Countess's
-// treasure, then FUN_005954f0.
+// treasure, then FUN_005954f0. Tyrael's portal to Harrogath (InitFn 78,
+// FUN_005b5840), Baal's portals (75, FUN_0058e670) and the last portal (77,
+// FUN_0058e710) take their record's mode: the game's first mode 1, later ones 2
+// (both Selectable; mode 0 isn't); the client's OP counter takes mode 1 to 2 (slime_doors_on).
+// The Gidbinn stand's InitFn 39 (FUN_005b9d40) takes a3q3's data +0x2c: 2 once
+// Ormus has it (BladeQuest::stand_done), else 0; the Gidbinn's altar's InitFn 25
+// (0x5b9af7) mode 2 with a3q3 shut (+9 clear: closed_at_join). Act 5's preset red
+// portals (InitFn 12, FUN_0054fe70) open their pairs (red_portal_made).
 auto World::init_new_objects() -> void {
         auto& seen = objects_inited[level];
         for (; seen < level->npcs.size(); ++seen) {
@@ -84,20 +95,39 @@ auto World::init_new_objects() -> void {
             if (operate_fn == d2d::rules::operate_fn::kMoldyTome && closed_at_join[std::size_t(d2d::rules::TowerQuest::kQuest)])
                 doors.try_emplace({ level, int(seen) }, Door{ 3, now });
             if (operate_fn == d2d::rules::ToolsQuest::kStand && !tools.active) doors.try_emplace({ level, int(seen) }, Door{ 2, now });
+            if (made.root != "objects") continue;
+            // The sewers' stairs (InitFn 41, FUN_005b8660): mode 2 with a3q2 closed (+9) or its stairs open (data +8);
+            // the Durance's (53, FUN_005bbb70): 2 with the orb broken (a3q5 data +0xc).
+            if ((operate_fn == d2d::rules::operate_fn::kSewerStairs && (!khalim.open || khalim.stairs_open))
+                || (operate_fn == d2d::rules::operate_fn::kDuranceStairs && temple.orb_broken))
+                doors.try_emplace({ level, int(seen) }, Door{ 2, now });
+            if (made.object_id == d2d::rules::object_ids::kLastPortal)
+                doors.try_emplace({ level, int(seen) }, Door{ std::exchange(last_portal_made, true) ? 2 : 1, now });
+            if (made.object_id == d2d::rules::object_ids::kGidbinnStand && blade.stand_done) doors.try_emplace({ level, int(seen) }, Door{ 2, now });
+            if (operate_fn == d2d::rules::operate_fn::kGidbinnAltar && !blade.open) doors.try_emplace({ level, int(seen) }, Door{ 2, now });
+            if (made.object_id == d2d::rules::EveQuest::kChamberPortal || made.object_id == d2d::rules::EveQuest::kThronePortal)
+                doors.try_emplace({ level, int(seen) }, Door{ std::exchange(eve.chamber_portal_mode, 2), now });
+            if (made.object_id == d2d::rules::EveQuest::kLastPortal)
+                doors.try_emplace({ level, int(seen) }, Door{ std::exchange(eve.last_portal_mode, 2), now });
+            if (made.object_id == d2d::rules::object_ids::kPermanentPortal && d2d::rules::object_ids::red_portal_destination(level->id))
+                static_cast<void>(red_portal_made(seen, now));   // false: it stays an object leading nowhere, logged
         }
     }
 
 auto World::act1_talk(std::vector<d2d::rules::QuestMsg>& out, int hc_idx, bool fresh) -> void {
         if (hc_idx == d2d::rules::monster_ids::kFlavie) {
-            // Flavie's chat (quest record 0x1d's hook, FUN_00596a90): with the
-            // Den not cleared in this game and the player's not done (bits 0,
-            // 13, 1), "Turn back" / "Halt" (rand 2), else a "Beware" (rand 3 + 2).
+            // Flavie's chat (FUN_00596a90: the talk hook FUN_00596c40 puts on
+            // quest records 7 and 25, so a talk runs it twice, each a roll on the
+            // player's seed; the second's line is the one left): with the Den not
+            // cleared in this game and the player's not done (bits 0, 13, 1),
+            // "Turn back" / "Halt" (rand 2), else a "Beware" (rand 3 + 2).
             // Block n of the record's table (0x738778) is message 59 + n for
             // Flavie, and the client's speech box (FUN_004a10e0) shows message m
             // as string m: RogueSignpostGossip1..5.
             namespace quest = d2d::rules::quest;
             const bool warn = !quest::bit(game_bits, 1, 13) && den.active && !quest::bit(quests(), 1, 0) && !quest::bit(quests(), 1, 13) && !quest::bit(quests(), 1, 1);
-            if (fresh) flavie_line = 59 + (warn ? int(fight.spawning.quests.next() % 2) : 2 + int(fight.spawning.quests.next() % 3));
+            if (fresh)
+                for (int run = 0; run < 2; ++run) flavie_line = 59 + d2d::rules::flavie_block(warn, actor->seed);
             out.push_back({ flavie_line, true });
         }
         std::ranges::copy(den.talk(quests(), hc_idx), std::back_inserter(out));
@@ -110,7 +140,9 @@ auto World::act1_talk(std::vector<d2d::rules::QuestMsg>& out, int hc_idx, bool f
         std::ranges::copy(cain.talk(quests(), hc_idx, carries("bks"), actor->id), std::back_inserter(out));
     }
 
+// A talk with `hc_idx` closed: each record's +0xa8 hook.
 auto World::act1_talk_closed(int hc_idx) -> void {
+        den.talk_closed(hc_idx);
         andy.talk_closed(hc_idx);
         burial.talk_closed(quests(), hc_idx);
         tools.talk_closed(quests(), hc_idx);
@@ -125,9 +157,9 @@ auto World::act1_said(int hc_idx, int message_string) -> void {
         const int tools_was = tools.state;
         if (tools.said(quests(), hc_idx, message_string, holding_malus())) {   // FUN_00544160: the malus goes
             class_cue("act1_complete_tools", now);   // Charsi's completion voice, unit event 0x24
-            const int returner = actor->id;          // the party's share (local co-op: everyone's the party)
+            const Player& returner = *actor;         // the party's share (local co-op: everyone's the party)
             each_player([&](Player& player) {
-                if (player.id != returner) d2d::rules::ToolsQuest::party_credit(quests(), int(player.character.stats.get(d2d::d2s::kLevel)));
+                if (&player != &returner && same_party(player, returner)) d2d::rules::ToolsQuest::party_credit(quests(), int(player.character.stats.get(d2d::d2s::kLevel)));
             });
             if (tools_was == 4 && tools.state == 5) chain(3);   // FUN_00591490: its own +0xf0
             else if (tools.active && tools.carried_in) andy.chain();   // data+0xa1: quest 6's +0xf0
@@ -137,8 +169,9 @@ auto World::act1_said(int hc_idx, int message_string) -> void {
         using Said = d2d::rules::CainQuest::Said;
         const auto scroll = std::ranges::find(actor->character.items, std::string_view("bks"), &d2d::d2s::Item::code);
         const bool cain_flagged = cain.rescued_flag;
+        const d2d::rules::CainQuest cain_before = cain;   // a copy on purpose: a ring that finds no floor is never made: the claim below is put back
+        const auto bits_before = quests();
         const auto cain_said = cain.said(quests(), hc_idx, message_string, scroll != actor->character.items.end(), actor->id);
-        if (cain_said == Said::ring && !cain_flagged && d2d::rules::quest::bit(quests(), 4, 13)) chain(4);   // FUN_00592250: the game's (4, 13) goes on
         if (cain_said == Said::decipher) {        // the scroll goes (FUN_00544160), a new bkd (FUN_005466b0): into the inventory, else at the feet
             take_carried("bks");
             give_item("bkd", now, d2d::rules::player_ilvl(int(actor->character.stats.get(d2d::d2s::kLevel))));
@@ -147,10 +180,17 @@ auto World::act1_said(int hc_idx, int message_string) -> void {
         if (cain_said == Said::ring) {            // FUN_005466b0: into the inventory, else at the feet
             static constexpr int kIlvl[3] = { 7, 30, 60 };
             const int diff = std::clamp(actor->character.header.active_difficulty(), 0, 2);
-            loot.put({ .code = "rin", .quality = diff ? 6 : 4 }, actor->player.x, actor->player.y, kIlvl[diff], fight.spawning.game, now);
-            loot.take(loot.ground.size() - 1, now);
-            cues.cue("item_ring", now, actor->player.x, actor->player.y);   // FUN_005458e0(4): S->C 0x5d flags 2, the client's item_ring (FUN_004a2cb0)
-            d2d::log::info("Search for Cain: done, Akara's ring");
+            // A put that finds no floor makes no item (FUN_00555da0 returns 0): nothing to take, cue or log.
+            if (loot.put({ .code = "rin", .quality = diff ? 6 : 4 }, actor->player.x, actor->player.y, kIlvl[diff], fight.spawning.game, now)) {
+                loot.take(loot.ground.size() - 1, now);
+                cues.cue("item_ring", now, actor->player.x, actor->player.y);   // FUN_005458e0(4): S->C 0x5d flags 2, the client's item_ring (FUN_004a2cb0)
+                d2d::log::info("Search for Cain: done, Akara's ring");
+                if (!cain_flagged && d2d::rules::quest::bit(quests(), 4, 13)) chain(4);   // FUN_00592250: the game's (4, 13) goes on
+            } else {
+                // d2d's choice (not traced): no ring means no reward, so the claim (bits, rewarded, state) stays open for a retry.
+                cain = cain_before;
+                quests() = bits_before;
+            }
         }
         const int den_was = den.state, burial_was = burial.state;
         if (den.said(quests(), hc_idx, message_string)) {
@@ -168,12 +208,29 @@ auto World::act1_tick() -> void {
         tower_treasure(day_at);
     }
 
+// A quest step: act 1's timers (Andariel's, Blood Raven's, the Tower's, the Den's log 5 and the stones' portal).
 auto World::act1_quest_step() -> void {
-        if (andy.tick() && level->id == d2d::rules::level_ids::kCatacombsLevel4) actor->portal_due = true;   // her timer's 10 (FUN_00596490)
+        if (andy.tick())                                    // her timer's 10 (FUN_00596490): each player in level 0x25, a town portal at them
+            each_in_game([&](Player& player, int) { if (level_of(player)->id == d2d::rules::level_ids::kCatacombsLevel4) player.portal_due = true; });
         burial.tick();
         tower.tick();
-        if (den_log_in > 0 && --den_log_in == 0 && den.state == 4) den.log = 5;   // LAB_00590230: "Return to Akara", only still cleared (0x590232)
+        if (den_log_in > 0 && --den_log_in == 0 && den.state == 4) { den.log = 5; den.news = true; }   // LAB_00590230: "Return to Akara" (flag 1), only still cleared (0x590232)
         if (stones_portal_in > 0 && --stones_portal_in == 0) stones_portal();      // 0x59366e -> FUN_00592d50
+    }
+
+// A log moved with flag 1 (FUN_00544300): sent (S->C 0x5d) to each player its record's callback passes
+// (rules::quest_log_goes_to: each player's own bits, not the lead's alone), for each of act 1's six records.
+auto World::act1_update() -> void {
+        const std::tuple<int, bool*, const int*> records[] = { { d2d::rules::DenQuest::kQuest, &den.news, &den.log }, { d2d::rules::BurialQuest::kQuest, &burial.news, &burial.log },
+                                                  { d2d::rules::ToolsQuest::kQuest, &tools.news, &tools.log }, { d2d::rules::CainQuest::kQuest, &cain.news, &cain.log },
+                                                  { d2d::rules::TowerQuest::kQuest, &tower.news, &tower.log }, { d2d::rules::AndyQuest::kQuest, &andy.news, &andy.log } };
+        for (const auto& [quest, news, log] : records) {
+            if (!std::exchange(*news, false)) continue;
+            for (auto& player : players) {
+                const auto difficulty = std::size_t(std::clamp(player->character.header.active_difficulty(), 0, 2));
+                if (d2d::rules::quest_log_goes_to(player->character.header.quests[difficulty], quest)) player->events.push_back(ev::QuestNews{ quest, *log });
+            }
+        }
     }
 
 auto World::act1_alert(int hc_idx) -> bool {

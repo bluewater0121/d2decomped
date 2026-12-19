@@ -6,11 +6,11 @@
 // local co-op is one party, so the second player, who killed none, gets bits
 // 13 and 1 too, not bit 14. A player already done is left alone.
 
-#include <ai.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <level.hpp>
 #include <quests.hpp>
 #include <rules.hpp>
 #include <world.hpp>
@@ -69,7 +69,7 @@ int main() try {
         assert(world.level == den && world.fight.mon_level == den);
 
         // Every Den room up, its monsters all dead, the last at the first player's hand.
-        world.fight.spawning.levels[den].up.assign(den->rooms.size(), true);
+        world.fight.spawning.levels[den].rooms_up.assign(den->rooms.size(), true);
         for (auto& monster : world.fight.monsters) monster.hit_points = 0;
         world.den.state = 3;
         world.den_left = 1;

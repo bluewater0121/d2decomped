@@ -1,6 +1,6 @@
 # Monsters — spawning (1.14d game.exe)
 
-Our port: `components/game/objgroups.cpp` (room population), `components/rules/monsters.hpp`
+Our port: `components/game/objgroups.cpp` (room population), `components/rules/monsters/monsters.hpp`
 (`monster_region`, `monster_stats`), loaded by `load_monsters` (components/game/gamedata/gamedata_load.cpp), tested by
 `tests/monsters/`. How they notice the player and when they think:
 monster-ai.md.
@@ -29,8 +29,11 @@ monster-ai.md.
   `FUN_00573910` the same), at most 0x7fffff, stats 6 / 7 in 256ths;
   defense stat 31, experience stat 13. Per mode (`FUN_005a4f50`) A1 / A2
   / S1 damage and to-hit, and El1..3 MinD / MaxD as DM % the same way
-  (length as written). Checked: `tools/emu/monstats.py` (every row ×
-  difficulty, 2202/2202).
+  (length as written). The overlay asks for mask `0x40 + slot`
+  (0x5a51d7, 0x5a525c), so every slot gets El1's numbers (0x653bbc)
+  with its own mode, type and chance, and a chance of 0 skips the slot
+  (0x5a521d; `tools/emu/el_rows.py`, `test_monster_el_numbers`).
+  Checked: `tools/emu/monstats.py` (every row × difficulty, 2202/2202).
 - **MonProp** (the end of `FUN_00573cb0`): `FUN_00573470` finds the row
   by MonStats `+0x1a` (MonProp; the table at `[0x744304]+0xc30`, count
   `+0xc34`, 0x138 bytes a row, loaded as `monprop` by `FUN_00658720` into
@@ -56,8 +59,10 @@ monster-ai.md.
     A2 and SC rates (`FUN_00623f50` → `FUN_00621740`, 120 × v / (120 +
     v)). Thorns (78, damagedinmelee func 6, `FUN_005bf670`) puts its flat
     value on a melee striker (unit +0xc4 bit 2) as physical damage through
-    `FUN_0057c6c0` → `FUN_0057c1e0`, so its damage reduction applies: the
-    player's swings and the merc's (`Fight::merc_strike`), only off a blow
+    `FUN_0057c6c0` → `FUN_0057c1e0`, so flat DR applies before % DR in 256ths
+    (`tools/emu/death_blast_thorns.py`): the
+    player's swings, the merc's (`Fight::merc_strike`), and pets (`Fight::pet_strike`,
+    including active `kDamageResist` buffs/curses), only off a blow
     that landed (`Fight::land`: none on a block, a miss, or a converted
     monster, which takes no blow, `FUN_00554200`). Knockback (81,
     func 7, `FUN_005bf960`) is a seed draw's low 7 bits under a bound,
@@ -65,12 +70,17 @@ monster-ai.md.
     MonStats2 `large` one, 0x80 (always) a `small` one (byte +5 & 8 / & 4,
     masks [0x6ce274] / [0x6ce270]; the column list at 0x6580a5 puts large
     at flags bit 11, small at 10). Crushing blow (136, func 16,
-    `FUN_005bffc0`) is a seed draw % 100 under the value: current life
-    (stat 6) / a divisor, after the hit. The divisor: 10 for a player or a
+    `FUN_005bffc0`) is a seed draw % 100 under the value: the life the
+    target has BEFORE the hit (stat 6 in 256ths: the handler runs at the
+    strike event 5 or 6, which `FUN_0057c6c0` raises before
+    `LAB_0057c852` takes the record's damage; `tools/emu/crush.py order`)
+    / a divisor; the leech of the same blow is cut to the life it leaves
+    (`0x57c7f8`, `crush.py pair`). The divisor: 10 for a player or a
     hireling (`FUN_0063ee90`: classes 0x10f, 0x152, 0x167, 0x230, 0x231);
     for another monster (a pet, or one made a foe by Confuse or Attract) 4,
-    8 for a MonStats boss (+0xc & 0x40, `FUN_0063e9f0`) or a unique (data
-    +0x16 & 2, `FUN_005a0180`), plus its monster_playercount share (stat
+    8 for a MonStats boss (+0xc & 0x40, `FUN_0063e9f0`) or a superunique (data
+    +0x16 & 2, `FUN_005a0180`; a plain unique has 1 | 8 and a champion
+    1 | 4 | 8, so they take 4), plus its monster_playercount share (stat
     0x64, at least 1, through `FUN_005738f0`: the table at 0x6e1590, 0, 0,
     50, 100 … %, then (n − 2) × 50); doubled for the missile event (6).
     The share it takes off is the raw damageresist (stat 0x24), 100 at
@@ -78,11 +88,15 @@ monster-ai.md.
     50 % cap. Life is set to the rest (0 at most: result flag 2), state
     0x93 on when it took any. d2d: `Foe::knock_under` / `crush_divisor`
     (`game::monster_foe_props`), `game::crushing_blow`; a monster foe
-    takes its crushes and knockback (`Fight::knock_back`) after the hits.
-    Stupidity (`FUN_005bfaa0`) acts on monster targets only; fade is
+    takes its crushes and knockback (`Fight::knock_back`) after the hits, so
+    its crush still reads the life the hits left (a player's crush,
+    `rules::player_blow`, reads the life before).
+    Stupidity (`FUN_005bfaa0`) acts on monster targets only: the one
+    holder, druidhawk (the Raven), puts Dim Vision on a monster its claws
+    land on (skills.md, item event 9; `Fight::pet_strike`). Fade is
     drawn by the client; fire mastery reaches only missiles the monster
     owns, and the Council's and baalhighpriest's fire comes from their
-    Hydra's heads, so none of those three acts.
+    Hydra's heads, so neither of those two acts.
 
 ## Monster region — FUN_005479c0 / FUN_005475e0
 
@@ -144,6 +158,14 @@ distinct Ids (bugs.md #13).
   side's first flagged room (FUN_0066be10); each appended and the list
   sorted again (FUN_0066bda0). So the camp's edge rooms bring up the
   Blood Moor's, and the Den's mouth room brings up the Den's first room.
+  The slot's level is the level record's Vis n (Levels.txt's plus the
+  act's links, added both ways: FUN_00642920); in it FUN_0066c220 takes the
+  slots j whose Vis names this level, for a warp the k-th of them (k this
+  slot's rank among this level's slots to it) first. So a close level that
+  neither Vis names (the Black Marsh's east edge by the Monastery Gate)
+  brings nothing up. Oracle: `tools/emu/near_rooms.py` (FUN_0061b730 on each
+  room, room2 +8 / +0x2c) against `test_room_near --near`: seeds 0x1234 and
+  0xbeef, 56 levels of all five acts, 3877 rooms, all lists equal (2026-11-22).
 - **Populating** (FUN_0052d160, each game tick while an act is marked):
   the act's room list from the head (newest first), every room1 without
   flag 1 (+0x34): its presets (FUN_005559a0), FUN_00542b40, FUN_00552610,
@@ -171,12 +193,59 @@ distinct Ids (bugs.md #13).
   with at least one choice (MonStats2 +0x15.., FUN_006647c0), a
   one-choice layer included. Checked in the emulator: 2000 seeds.
   FUN_00573cb0 then rolls the monster's life on the same seed.
+- **The stat init's draws, in order** (FUN_00573cb0 on the unit seed,
+  after FUN_00547bc0's join, whose new entry rolls its sets on that seed
+  first): the look; rows 0x137 / 0x138 (doomknight2, doomknight3) a
+  rand(4) written over the look's S3 byte (data +0xe), 0x138's S4 (+0xf)
+  too (0x573d68..0x573d9b), so their missile's element is the part they
+  wear; the life, `min + rand(max - min + 1)` (0x573f8f: a range of one
+  still steps); the MonProp row's chance and range draws (0x5741e0); the
+  MonEquip walk FUN_005d6b60, one pick a row (its items take game seed
+  steps, not this one). A monster's first think draws on what that left.
+  `tools/emu/unit_seed_init.py` runs FUN_00573cb0 with all of these for
+  real on every MonStats row x difficulty and random ones (3250 cases;
+  FUN_00536b20 / FUN_0063abd0 give the inventory the walk needs) and
+  `test_unit_seed_init` checks d2d's `make_monster` against its answers:
+  the seed left, the life and the look. d2d: every made monster takes its
+  seed off the game seed (`Spawning::game`) and its look off its level's
+  region (`rules::region_sets`), room spawns, a think's laid and summoned
+  monsters and the quests' alike.
+- **The facing it's made with** is 0, no draw: FUN_00649d00 allocates
+  the path zeroed (+0x64 / +0x65), and FUN_005735a0's first mode request
+  (FUN_005a7e60) clears its direction byte (+0x14), which the mode's
+  start takes as the facing. Nothing else in the spawn (FUN_00574250,
+  FUN_00547d90, FUN_00552d60, FUN_005543b0, FUN_005b21b0, FUN_005b1cf0,
+  FUN_005b2830) turns it. A morph (FUN_00574370) keeps the unit's path,
+  so its facing. `tools/emu/spawn_facing.py` reads every monster the
+  room population makes (seeds 1..6; levels 2, 3, 8, 17, 41, 79, 107):
+  all 0 / 0. d2d: `make_monster`, `morph_monster`, `test_spawn_facing`.
 
 d2d: `Spawning` (components/game/gamedata/gamedata.hpp, `start_spawning`,
 `player_moved`), run by `Fight::rooms_up` every tick and on arrival. The
 camp's rooms are 8×8 splits row by row, the level's list newest first
 (town-start.md "The camp populating"), and closeness stands in for the
 border flags.
+
+### MonStats2 `+0x15` accessor — FUN_006647c0 (`monster_layer_choice_count`)
+
+Verified from the disassembly of `0x6647c0..0x6647f8`: two stack words, `RET 8`
+— a type entry whose first dword must be 1 (the callers pass their region
+entry; both check that tag themselves before the loop), then a layer index.
+An index at or past 16 skips the body, and a bad entry or tag gives 0; below
+the bound the class goes to `FUN_00451fe0` (collision.md's MonStats2 row
+lookup) and the byte at that row's `+0x15 + idx` returns — one of MonStats2's
+HDv..S8v list lengths named above; a missing row gives 0. Callers: the look
+roll `FUN_005739d0` (above) and the S→C monster-info builder `FUN_0053e2e0`
+(net-packets.md), each looping over the sixteen layers.
+
+`tools/emu/monster_layer_choice_count.py` hooks the lookup with a scripted row
+pointer, fills a STUB-region block whose bytes the function reads for real, and
+compares the call log plus EAX against a model that indexes the same bytes by
+offset; five planted defects (a dropped tag check, a dropped index bound, the
+wrong class field, a one-byte-off base, a found row yielding 0) diverge on one
+fixed case each.
+
+Run: `cd tools/emu && .venv/bin/python monster_layer_choice_count.py --exe ../../../deps/bin/game.exe --mutation-check`
 
 ## Room population — FUN_0054ec90
 
@@ -219,6 +288,39 @@ seed: parity bit picks the axis, `rand(c)` the offset, two sign bits), the
 first spot inside the room whose collision (FUN_0064d9b0, MonStats2
 spawnCol → mask 0x3c01 / 0x1c0 / 0x3f11 / 0) is clear.
 
+## Placing a pack at a unit — FUN_005b2f70
+
+`FUN_005b2f70(game, record, unit, class, count, radius, request)` (`ret 0x14`)
+fills the 40-byte block `FUN_005b2a00` reads, calls it and hands its answer
+back. The block, in the order `FUN_005b2a00` consumes it:
+
+| block | value |
+|---|---|
+| +0x00 | the game |
+| +0x04 | `unit_roomtype(unit)`, the room to place in |
+| +0x08 | the record (a null record picks a spot inside that room) |
+| +0x0c | the MonStats class |
+| +0x10 | the count |
+| +0x14 | 0 |
+| +0x18 / +0x1c | the spot x / y |
+| +0x20 | the radius |
+| +0x24 | the low word of the request word |
+
+The spot is the one a unit already stands on. A type at `[unit]` of 2, 4 or 5
+reads the static path: x at `path+0xc`, y at `path+0x10`, the path pointer
+taken as it comes. The other types call `path_get_x` / `path_get_y` on
+`unit+0x2c`, and a null path gives 0 for both without a call.
+
+The four callers push the same five words with the unit last and a count of 1.
+`FUN_0054e1e0` (the champion company, place-unit-then-company.md) passes
+radius 4 and its caller tests the answer for 0 before the champion mods
+(FUN_005a48c0); `FUN_005a0c00` (a unique's minions) passes radius 3 with
+the request word 0x40 (0x5a0c69..0x5a0c75), and takes `FUN_005b23c0` on the
+same five words when its record is null; `FUN_0054df80` and `FUN_0054e090` pass radius 3 with a
+request word of 0.
+
+Modelled by tools/emu/place_monster_at_unit.py.
+
 ## Champions and uniques
 
 - **The roll** (FUN_005be020, room seed) per spawn hit: while the level has
@@ -241,8 +343,11 @@ spawnCol → mask 0x3c01 / 0x1c0 / 0x3f11 / 0) is clear.
   unique mods, at most 8 in all (FUN_005a0600: rows without `champion`,
   `upick` weights, none twice). A row is allowed (FUN_005a03e0) when
   enabled, not an LoD row in a classic game, the monster isn't of an
-  `exclude1/2` MonType, and fPick 2 (multishot) isn't on a melee monster
-  (fPick 1 / 3 test FUN_0046c140).
+  `exclude1/2` MonType, and fPick 2 (multishot) isn't on a monster with
+  MonStats +0xc bit 1 (isMelee) or +0xe bit 1 (nomultishot: vampire1..9,
+  slinger5, slinger6), `0x5a046e..0x5a04c7` (fPick 1 / 3 test
+  FUN_0046c140). `tools/emu/umod_can_take.py`: every MonStats row x every
+  MonUMod row, 31,562 pairs.
 - **Its company**: a champion (FUN_0054e1e0) brings `rand(3) + 1` more of
   its type at radius 4, each a champion with mod 16 (FUN_005a48c0); a
   unique (FUN_005a0c00 from FUN_005a2120) brings `rand(4) + 3` of MonStats
@@ -296,7 +401,22 @@ spawnCol → mask 0x3c01 / 0x1c0 / 0x3f11 / 0) is clear.
     element min / max = MonLvl damage for its level × (elemental rows) %,
     cold enchanted (FUN_005a1c70) also the cold's length: the unit's level
     × 5 + 100 frames (stat 0x38; ghostly's FUN_005a1080 adds 150),
-    then FUN_005a1370;
+    then FUN_005a1370. Each sets its own stats on the unit (FUN_006272b0:
+    0x30 / 0x31, 0x32 / 0x33, 0x36 / 0x37), so two or three stack; a swing
+    sets its mode's elements on the hit's list apart (FUN_005a4f50 ->
+    FUN_00627150), so the enchants come with every blow. d2d:
+    `MonStats::enchants`, rolled after the swing's elements (monster_blow);
+  - A unique's or superunique's minions: FUN_005a2120 runs each mod's init
+    (the fixed four at 0x6e2168, then the unit's mod bytes +0x1c) with
+    flag 1 on the boss, then FUN_0058f380(0, FUN_005a2100) runs it with
+    flag 0 on each member of its party: the minions, made before it. The
+    minion rows answer flag 0 (strong 14 / 12, the elemental 16..21, mana
+    burn 0x10 / 0x13); FUN_005a1370 (resists, stone skin's defence),
+    teleport (FUN_005a1600) and the aura (FUN_005a1650) return at once on
+    it. The minion's mod bytes stay empty, so none of the fight's events
+    (below) are its own. d2d: objgroups.cpp and the Act 4 seals hand the
+    leader's mods to make_boss, which keeps `Monster::mods` empty for a
+    minion; `tools/emu/umod_stats.py` (kind m) checks the stats.
   - FUN_005a1370, unless the monster already has two immunities: 8 magic
     resistant +40 cold, fire, lightning (each under 100); 9 / 18 / 17 / 23
     +75 fire / cold / lightning / poison; 25 mana burn +20 magic; 27
@@ -367,7 +487,7 @@ handlers do nothing without it, so a unique's minions don't explode.
 
 | Mod | Hooks | What |
 |---|---|---|
-| 9 fire enchanted | 1 `FUN_005a25f0`, 2 `FUN_005a2620` | on death (mode 0), event 7 four frames on. Then the blast: missile 117 (monstercorpseexplode) for the look, and `FUN_0057e090` hits everyone within difficulty + 4 subtiles. v = max life × MonsterCEDamagePercent (DifficultyLevels +0x3c: 50 / 35 / 20) / 100, then ×3/4, ×2/3 or ×1/8 by difficulty. The roll runs from 60 % of v to v (the monster's seed), and the damage struct takes roll << 6 as both physical (+8) and fire (+0x10) |
+| 9 fire enchanted | 1 `FUN_005a25f0`, 2 `FUN_005a2620` | on death (mode 0), event 7 four frames on. Then the blast: missile 117 (monstercorpseexplode) for the look, and `FUN_0057e090` hits everyone within difficulty + 4 subtiles. v = max life × MonsterCEDamagePercent (DifficultyLevels +0x3c: 50 / 35 / 20) / 100, then ×3/4, ×2/3 or ×1/8 by difficulty. The roll runs from 60 % of v to v (the monster's seed), and the damage struct takes roll << 6 as both physical (+8) and fire (+0x10) through `FUN_0057c1e0` (flat DR before % DR, MDR before fire resist and gear absorb, signed cross-field sum; `tools/emu/death_blast_thorns.py`). d2d: `Fight::fire_blast`, `rules::blast_damage` (`test_death_blast_thorns`) |
 | 17 lightning enchanted | 1 `FUN_005a37d0`, 2 / 4 `FUN_005a29a0` via `FUN_005a2ba0` | a hit into GH: event 7 two frames on; event 4 (a soft hit) out of GH: at once, in GH nothing (`FUN_005a2ba0` tests mode 3 at the hit). Either way at most once every 10 frames (monster data +0x18, flag 0x100). 8 missiles 195 (lightunique), 4 ways (0x6e2188 / 0x6e2178: N, E, S, W) × 2, at level mlvl / 2 (at least 1), steered by `FUN_005c9290` |
 | 18 cold enchanted | 1 `FUN_005a3800` (needs flag 8), 2 `FUN_005a2bd0` | on death, 4 frames on: a nova (`FUN_0056d400`) of missile 194 (coldunique) at level mlvl / 2, range from missile 119's |
 | 7 cursed | 3 `FUN_005a2530` | on a hit, 3 in 4 (its seed): Amplify Damage (skill 66) at level mlvl / 5 + 1, radius from the skill's calc (1..40), through `FUN_0056dbc0` |
@@ -378,7 +498,7 @@ handlers do nothing without it, so a unique's minions don't explode.
 | 10 poisondead | 1 `FUN_005a3800`, 2 `FUN_005a2c20` | on death, 4 frames on: missile 155 (corpsepoisoncloud) at its own spot, level = its level (at least 1), through `FUN_0056ecb0` |
 | 24 thief | 3 `FUN_005a30e0` | on a hit, with the unique flag: rand(100) on its seed at least 30 (7 in 10); its target (`FUN_00553540`) a player; the first item in belt slots 0..15 (`FUN_0063c7f0`), if it's an item in the belt (+0x10 mode 2) and nothing is on the cursor (`FUN_0063c1e0`): a copy (`FUN_0055a2a0`) dropped at the player's feet (`FUN_00555da0`, `FUN_00558aa0`; flag 0x2000), the original taken from the belt (`FUN_00561e70`) and its column moved down (`FUN_0055edc0`). Never reached: MonUMod row 24 has enabled 0 and no cpick / upick (`FUN_005a03e0` refuses it), `FUN_005a49b0` skips it in a superunique's Mod1..3 (0x5a4b07; Lord De Seis has 5, 30, 24), and no other `FUN_005a4850` caller passes 24 (a fixed mod, a family's in `FUN_005b21b0`, a boss's in `FUN_005b1cf0`, Skills.txt sumumod, or a copy of another unit's mods). d2d: never applied (`can_take`, `superunique_mods`; `test_thief_mod`) |
 | 13 rage, 11 durieldead | none | no init (0x73c008) and no hooks (0x73c0b8) |
-| 33 suicideminion | 1 `FUN_005a3e70`, 2 `FUN_005a3ef0` | GH puts it straight into death; dead, 4 frames on, its A1 roll as physical plus aip1's element, within aip4 (monster-ai.md "Act 5's monster skills"); the look on its spot by aip1: 1 suicidefireexplode (427), 2 up suicideiceexplode (428), else suicidecorpseexplode (426) (0x5a4002..0x5a414b). Every suicideminion row has aip1 15, so every one goes off as cold. d2d: `Fight::suicide_blast` (`test_suicide_blast`) |
+| 33 suicideminion | 1 `FUN_005a3e70`, 2 `FUN_005a3ef0` | GH puts it straight into death; dead, 4 frames on, its A1 roll as physical plus aip1's element through `FUN_0057c1e0` (flat DR before % DR, MDR before resist and absorb, signed cross-field sum, `chill_length` independent of MDR; `tools/emu/death_blast_thorns.py`), within aip4 (monster-ai.md "Act 5's monster skills"); the look on its spot by aip1: 1 suicidefireexplode (427), 2 up suicideiceexplode (428), else suicidecorpseexplode (426) (0x5a4002..0x5a414b). Every suicideminion row has aip1 15, so every one goes off as cold. d2d: `Fight::suicide_blast`, `rules::blast_damage` (`test_suicide_blast`, `test_death_blast_thorns`) |
 | 31 goboom | 1 `FUN_005a3800`, 2 `FUN_005a2840` | only the Fire Golem has it (`FUN_005b1cf0` case BaseId 0x124: `FUN_005a4850(0x1f, 0)`, no flag 8; no init in 0x73c008). On death, 4 frames on: missile 0x75 (monstercorpseexplode) on its spot (`FUN_0056ecb0`, EDX 0x75); when that's made, `FUN_0057e090` (radius 6, flags 0x583) with a 0x70-byte record of 0x6400 physical (+8) and 0x6400 fire (+0x10), 100 points each in 256ths, on every unit within 6 subtiles (dx² + dy² ≤ 36) with the line clear of 0x805 that is its enemy (`FUN_00554200`: the missile's owner, the golem, stands for its owner, the player), not the golem itself. d2d: `Fight::golem_blast` (`test_golem_blast`) |
 | 32 firespike_explode | 1 `FUN_005a3800`, 2 `FUN_005a3d20` | a trap's: Wake of Fire, Inferno and Death Sentry's Skills.txt sumumod (skill record +0xe4), put on the trap by `FUN_005c4470` (0x5c4934: `FUN_005a4850(sumumod, 1)` when 0 < sumumod < 0x2b) from do 45's `FUN_005d5e10`. On death, 4 frames on: fire (+0x10) = (El1MinD + rand(El1MaxD − El1MinD) on its seed) << 8, the normal columns (MonStats +0x10e / +0x120) on every difficulty, nothing physical, no missile; `FUN_0057e090` (flags 0, so 0x583) within its level (stat 12) × aip3 (+0x62 by difficulty) subtiles. Only wakeofdestruction has El1 damage (5..10). d2d: `Fight::golem_blast` (`test_trap_blast`) |
 | 21 killself | 2 `FUN_005a3aa0` | given by MonUMod 22's death hooks (`FUN_005dfbf0`, superuniques.md) with its event 7 queued: alive, in state 0x36 another 3 frames on; owned by a player (`FUN_0058f0d0` a type-0 unit) its pet is dropped (`FUN_005750e0`); else into mode 0 (death, no credit). d2d: `Fight::quest_death`, `Monster::killself_at` in `Fight::boss_events` (`test_game_missiles`) |
@@ -386,8 +506,10 @@ handlers do nothing without it, so a unique's minions don't explode.
 | 42 lightningdeath | 1 `FUN_005a3800`, 2 `FUN_005a2910` | a Shadow Warrior's or Master's: Skills.txt sumumod 42, put on by `FUN_005d6cf0` with `FUN_005a4850(.., 1)` (the unique flag, which hook 2 needs). On death, 4 frames on: level = its owner's Shadow Warrior (0x10c, also for a Shadow Master) level (`FUN_006442a0`) / 2 + 1, 1..15, but 1 when it died above 10 % life (`FUN_00621f20`); a nova (`FUN_0056d400`) of missile 0x5a (nova) at that level, the last argument `FUN_00663270(0x5a, 0)`. d2d: `Fight::shadow_nova`, `rules::shadow_nova_level` (`test_on_death_mods`) |
 | 40 worms_on_death | 1 `0x5a4200` | never reached: nothing gives a monster mod 40 (stubs.md) |
 | 41 always_run_ai | init `FUN_005a1330`, 2 `0x5a4230` | never reached: nothing gives a monster mod 41 (stubs.md) |
-| 14 / 15 / 34 | 0x73c0b8 | not traced (traps, bone prisons, Act 5's deaths) |
-| 25 mana burn | (spawn) `FUN_005a1f90` | manadrain min / max (stats 62 / 63) = MonLvl damage × `FUN_005a00f0`'s % |
+| 14 spcdamage | 0 `FUN_005a3b50` | the trap monsters' (BaseId 0x162 trap-melee by `FUN_005b21b0`; the others of 0x146..0x171 reach it by their own rows): level (stat 12) = the area's monster level (`FUN_0061a1b0`, at least 1; 2 with no room), stat 0x13 = level + 50 (at most 90), and by class into its stat list (`FUN_00625760`, list 1): 0x146 trap-firebolt fire 0x30 / 0x31 = level / 2 .. 3 level / 2, physical 0; 0x147 / 0x148 the arrows physical 0x15 / 0x16 = min(level / 2 + 1, level) .. level; 0x149 trap-poisoncloud poison 0x39..0x3b = level, 2 level, 2 level; 0x14a / 0x171 lightning 0x32 / 0x33 = level / 2 .. 3 level / 2. Hook 0 is the event run by `FUN_005a4350` from `FUN_005a7c20` (every mode request except mode 3, after the swing's stats `FUN_005a4f50`), not at spawn: the level is set at the first such change. The hook's ECX is the game (+0x6d difficulty, +0x70 expansion), EDX the unit. 0x171 is in the switch but `FUN_005b21b0` gives the mod only to 0x146..0x14a and 0x162. `tools/emu/spcdamage.py` runs it for BaseId 0x140..0x175 x 20 areas (also no room); d2d: `rules::spcdamage`, `make_monster` sets the trap-melee's level (`test_spcdamage`, `test_spcdamage_level`); a swing's own mode request runs the hook (0x5a7d42) before the mode's start function (0x5a7d67) and so before its action frame's hit, so the first swing already rolls with stat 0x13. `make_monster` also sets the trap-melee's stat 0x13 (`Monster::spc_to_hit`, put over each swing's to-hit in `swing_stats`, after the classic cut as hook 0 follows `FUN_005a4f50`). The stat-list pairs are in `rules::spcdamage` but unused: d2d makes no monster of 0x146..0x14a (chest traps stay objects, kTrapLevel in objects.md "Trap monsters") |
+| 15 partydead | 1 `FUN_005a2d10` | boneprison1..4 (0x154..0x157 by `FUN_005b21b0`; skill-made ones by `FUN_005aeda0`, `FUN_005c56c0`, `FUN_005c5bc0`): as it dies (mode 0), with an owner (`FUN_0058f0d0`, AI control +0x28's): each of the owner's minions (`FUN_0058f380`) leaves the group and, alive, dies (`FUN_005a2cc0` -> `FUN_005a7e60` mode 0, no credit); it leaves the group; then the owner, when a monster other than itself, dies. Diablo's prison (`FUN_005b3270`, 0x73d4f0): the later bones are made minions of the first (`FUN_005b31b0`, `d2d_ai_minion_attach` of its id), so one of them dying takes the prison down, the first falls alone. d2d: `Monster::party_owner`, `Fight::boss_events` (`test_bone_prison_party`); the Necromancer's bones (pets) not done |
+| 34 ai_after_death | 1 `FUN_005a3840`, 2 `FUN_005a3910` | reanimatedhorde1 (BaseId 0x1b4, Act 5). Hook 1: into mode 0, and only when evil (`FUN_006259b0` is the alignment, stat 0xac: 0 evil, 1 neutral, 2 good; the old reading "unless owned" was wrong), it drops its event 7 (`FUN_00540e60`) and rolls rand(100) on its seed under MonStats +0x80 (aip8 by difficulty): event 7 at frame + 1 + aip1 (+0x56) x 10. Hook 2 first drops its event 2, then in order: not dead (`FUN_005541b0`, mode 0 or 0xc), a hidden corpse (`FUN_0063a770`), a unique (data +0x16 & 8) or alignment 2 does nothing; its spot taken (`FUN_0064d870`, pattern 1, 0x3c01) tries again aip1 x 10 + 1 frames on; the AI scratch (`FUN_0058ec50`, control +0x14) at 2 or more, a corpse `FUN_00645510` refuses (mode 0xc, not hidden, MonStats2 corpseSel, MonStats Velocity) or alignment not 0 does nothing; else skill 0x125 (Skills.txt row 293, srvstfunc 61 = `0x5d1bf0`: `FUN_005cc960`'s revive, then unit flags 0xe off) in mode 8 (`FUN_005dead0`), unit flags &= 0xfbfdffff, the scratch + 1 (`FUN_0058ec00`), its think (event 2) 0x33 frames on. A horde in DT when event 7 comes (aip1 x 10 + 1 frames is shorter than its death): with its spot open the corpse test fails and nothing happens (no retry); with its spot taken the retry comes first, as the spot test precedes the corpse test. `tools/emu/ai_after_death.py` (callees hooked; 3000 + 768 cases, `--mutation-check` 3 ways); d2d: `rules::ai_after_death_queue` (run by `set_mode` as it dies, so a death between two `boss_events` passes still queues) / `ai_after_death_rise`, `Fight::boss_events` (`Monster::rise_at`, `rising`, its think in `next_act`; the spot test is one plus at the corpse over `Fight::crowd_around`; `rising` crosses the LAN wire (protocol 7); a DT whose animation ran out of update range is ended to DD before a due event 7; `test_ai_after_death`, `test_ai_after_death_rise`, `test_rising_wire`). A curse's AI toggle (`FUN_005b0e00`: control +0x14, +0x18, +0x1c to 0) zeroes the scratch too, so a horde that has risen twice rises again after a Terror; d2d's `ai_toggle` clears `ai_state` the same way. The flags 0xe come back at its next think: ReanimatedHorde's `FUN_005e1540` ORs them in first (0x5e156c), whatever it then does (d2d: `rising` off there, `test_ai_after_death_rise`). Not traced: the S1 skill's own effect past its start, the unit flags the first death gave |
+| 25 mana burn | (spawn) `FUN_005a1f90`; (hit) `FUN_0057b7d0` | manadrain min / max (stats 62 / 63) = MonLvl damage × `FUN_005a00f0`'s %, stored as `x << 8` (`0x5a20bf`, `0x5a20d7`; MonUMod's Normal minion rows 16 / 19 are 0, so in Normal only the unique burns). A plain monster's damage record (not a hireling, record flag 8 clear) adds `FUN_0057a8e0(0x3e, 0x3f)` to `+0x3c` (`0x57ba96..0x57baac`): the roll shifts each stat by 8 again (`0x57a8ef`, `0x57a91d`), so `(x_lo << 16) + rand((x_hi - x_lo) << 16)` on the unit's seed; `FUN_0057c6c0` takes it off the defender's mana (stat 8, 256ths) through `FUN_0057aa60` (under `0x100` left: 0): x_lo × 256 up to x_hi × 256 points. `tools/emu/mana_burn.py`; d2d `rules::mana_burn_fine` |
 | 26 teleport | spawn `FUN_005a1600`: skill 184 MonTeleport level 1, AI-control flag 0x20 (`FUN_005dd250`); AI `FUN_005b11f0` | at a think: rand(100) < 40 (its seed), then — life under 30 % (`FUN_00621f20`), or not flagged by `FUN_00457490(class, 1)` (monsters 10 / 0x159 / 0x22d count as flagged) and AI param +0x14 < 10 — rand(100) < 15: a free spot in its room (`FUN_0054dc40`), not in town; under 30 %, rand(100) < 25 and no state 0x34: life + mlvl (stat 6 + mlvl × 256); then cast 184 there |
 | 30 aura | spawn `FUN_005a1650` | the table at 0x73bf68 {min mlvl, add, mul, div, skill}: Might 98 /6, Holy Fire 102 /6, Blessed Aim 108 /5, Holy Freeze 114 /7, Conviction 123 /8, Fanaticism 122 /8, Holy Shock 118 /8 from mlvl 20; pick = rand(rows reached) on {name seed (monster data +0x14), 666}; superunique 37 → Fanaticism; class 0x2c0 → Conviction 20; level = (add + mlvl) × mul / div, 1..99 |
 
@@ -408,7 +530,7 @@ mod 26 to, so that name looks wrong and is not used here. Not ported
 - DifficultyLevels +0x34 / +0x30 (ChampionDamageBonus / UniqueDamageBonus,
   90 / 75 / 66) scale the champion and strong damage and to-hit bonuses.
 
-d2d: `components/rules/uniques.hpp` (`roll_boss`, `boss_stats`,
+d2d: `components/rules/monsters/uniques.hpp` (`roll_boss`, `boss_stats`,
 `fire_blast`, `kSpectralElement`, `kBossBonus`), objgroups.cpp's `unique()`
 with a `Population`; `make_boss` (ai.hpp) applies the stats and mana burn when a
 game's monsters are made; `Fight::boss_events` runs the lightning bolts
@@ -719,8 +841,8 @@ diff_drlg.py game`. Kurast needed nothing new. Travincal:
   the ancients (0x21c) FUN_005b1c50; Baal (0x220) 22 + quest 0x24, uber
   (0x2c5) 22, 18, 8, 6. d2d `rules::act_boss` has every mod list (read
   from the code; only Act 1's, the Maggot Queen's and the orb's diffed);
-  the Fire Golem's is `Fight::golem_blast`, the ancients' gear isn't made
-  (below).
+  the Fire Golem's is `Fight::golem_blast`, the ancients' gear is
+  `rules::ancient_gear` (below).
 - **The ancients' gear** (FUN_005b1c50, `EBX` the unit; no mod, no
   quest): four items each from the table at 0x6e1bb0 + class × 8, one
   row of 8 bytes per ancient, 0x18 apart (the code, then at +4 the
@@ -741,10 +863,13 @@ diff_drlg.py game`. Kurast needed nothing new. Travincal:
   Re-check: the 96 bytes at 0x6e2c90..0x6e2cef in game.exe (rows 0x18
   apart, an 8-byte entry per ancient); the codes from
   Weapons.txt / Armor.txt ubercode and ultracode. Misc.txt has neither
-  column: whether the ring is made in Nightmare or Hell is not traced (the
-  loader's value for a missing column). d2d's monsters carry no items, so
-  none of this is built: not the items' stats, nor the game seed steps
-  their making takes.
+  column: the ring's record +0x88 / +0x8c are 0 (read from game.exe's
+  loaded tables in tools/emu), so FUN_00573b20's FUN_00633640 finds no
+  item and Korlic wears no ring past Normal, no seed stepped for it.
+  FUN_005b1cf0 runs inside FUN_005b2a00, before FUN_005a49b0's superunique
+  setup: the items take the unit's start level. d2d: `rules::ancient_gear`,
+  made by `World::seal_boss` on the game seed (`spawn_gear`), worn as any
+  monster's (`wear_gear`); test_ancient_gear.
 - The oracle needs `objgroups.QUEST_STUBS` here: the council's
   superunique specials read quest flags (FUN_00544760).
 
@@ -786,6 +911,24 @@ candidate spots) compare two points, so two outdoor levels' whole rooms
 another. d2d: room_tiles.hpp `logic_areas` / `merge_areas`,
 `game::area_id_at`; `tools/emu/area_ids.py` calls FUN_0061b130 at every
 tile as each room populates.
+
+**Across a level's edge** a monster walks on, as from room to room. A step
+(FUN_00554ca0, from the mode actions: FUN_005a7670 the ordinary one,
+FUN_005a8670 a sequence's) moves the path (FUN_00650840, flag 0x400);
+when the path's room changed (FUN_00620f50), FUN_00554670 takes the new
+room from FUN_005545c0: the path's next room (+0x20, FUN_00648aa0) if it
+is one of the act's rooms (the list at game +0xbc + act * 4, next +0x7c),
+else none (FUN_00648ab0 clears it). Nothing compares levels. FUN_00554670
+then clears a monster's spawn area (monster data +0x50) and tells the
+clients of the old room and of the new one (room +0x48 list, +0x78
+count). d2d runs one level's monsters at a time, so
+`Fight::monsters_cross` (World::cross_level, before `Fight::enter`)
+brings the level's monsters near the player into the next level's list,
+moved by the levels' offset. The client keeps such a chaser while its
+room, still the level left's, is in the player's room's near list (an
+act's rooms, any level): `World::view` looks its room up next door
+(Level::nearby) when the level the player is on holds none there. Not
+traced: what FUN_00648aa0's next room is set from (D2Common's path step).
 
 ## Act 4's population (2026-10-16)
 

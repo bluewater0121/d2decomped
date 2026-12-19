@@ -6,20 +6,25 @@
 // 0x5b5dfc), the Compelling Orb's and Izual's as the orb monster (0x16e) and
 // Izual (0x100) die (the questcomplete mod's client hook, 0x4ad2f0). Each
 // plays only for a player whose room or one next to it holds the unit
-// (FUN_0065a620 over FUN_00619790's list); none on making the staff.
+// (FUN_0065a620 over FUN_00619790's list); none on making the staff. The staff's
+// S->C 0x89 {3} itself goes to every player (ev::UniqueEvent, its light show).
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
 #include <d2s_items.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <level.hpp>
 #include <level_ids.hpp>
+#include <npc.hpp>
 #include <object_ids.hpp>
 #include <quest_music.hpp>
 #include <quests_act3.hpp>
 #include <quests_act4.hpp>
 #include <rules.hpp>
+#include <spawning.hpp>
 #include <world.hpp>
 
 #include <algorithm>
@@ -123,14 +128,29 @@ int main() try {
     enter_level(*tomb);
     const auto& hole = tomb->npcs[std::size_t(orifice)];
     stand(hole.x, hole.y);
-    give(first, "hst", false);
-    world.operate(orifice, 1000);
-    assert(heard(first, "music_quest_horadric") == 1 && heard(second, "music_quest_horadric") == 0);
+    // Operated, its panel opens (S->C 0x58 kind 0); the staff from the cursor goes in (C->S 0x44 3).
+    const auto place_staff = [&](std::uint32_t now_ms) {
+        give(first, "hst", false);
+        world.operate(orifice, now_ms);
+        assert(std::ranges::any_of(first.events, [&](const Event& event) { const auto* opened = std::get_if<ev::ServiceResult>(&event); return opened && opened->kind == 0 && opened->npc == orifice; }));
+        world.object_item({ orifice, 77, true }, now_ms);         // not on the cursor: kind 4, nothing taken
+        assert(heard(first, "music_quest_horadric") == 0);
+        auto staff = std::ranges::find(first.character.items, std::string("hst"), &d2d::d2s::Item::code);
+        staff->id = 77;
+        first.held = *staff;
+        first.character.items.erase(staff);
+        world.object_item({ orifice, 77, true }, now_ms + 40);
+    };
+    place_staff(1000);
+    assert(!first.held && heard(first, "music_quest_horadric") == 1 && heard(second, "music_quest_horadric") == 0);
+    // ... while S->C 0x89 {3} reaches every player (FUN_00545760 at 0x59de02): the light show.
+    const auto show = [](const World::Player& player) { return std::ranges::count_if(player.events, [](const Event& event) { const auto* unique = std::get_if<ev::UniqueEvent>(&event); return unique && unique->event == 3; }); };
+    assert(show(first) == 1 && show(second) == 1);
     second.player.x = hole.x; second.player.y = hole.y + 1;   // both by it: both hear it
     first.events.clear(); second.events.clear();
     world.operated.erase({ tomb, orifice });
-    give(first, "hst", false);
-    world.operate(orifice, 2000);
+    world.tombs.staff_placed = false;
+    place_staff(2000);
     assert(heard(first, "music_quest_horadric") == 1 && heard(second, "music_quest_horadric") == 1);
     std::puts("OK: the Horadric Staff's jingle at the orifice, by it");
 
@@ -168,8 +188,19 @@ int main() try {
     assert(heard(first, "music_quest_compelling") == 0);   // the first hit
     world.operate(orb_index, 9000);
     assert(heard(first, "music_quest_compelling") == 1 && heard(second, "music_quest_compelling") == 0);
-    assert(world.fight.monsters.back().gone);
+    // FUN_005dfee0: the orb monster's orbmist toward object 386 (the stairs' marker), drawn, ending there.
+    const auto mist = std::ranges::find_if(world.fight.missiles, [](const Missile& missile) { return missile.info && missile.info->name == "orbmist"; });
+    assert(mist != world.fight.missiles.end() && mist->visual_only && mist->born == 9000 && mist->dies > 9000);
+    assert(!world.fight.monsters.back().alive() && world.fight.monsters.back().mode == "DT");   // FUN_005ddfc0(0, 0, 0): it dies, not vanishes
     std::puts("OK: the Compelling Orb's jingle as the orb monster goes, by it");
+    // Its end (hit 35 on 386, FUN_005abee0): the Durance's stairs go to mode 1 as it lands, not at the break.
+    const int stairs = find_object(*travincal, d2d::rules::operate_fn::kDuranceStairs);
+    assert(stairs >= 0 && !world.doors.contains({ travincal, stairs }));
+    world.slime_doors_on(mist->dies - 1);
+    assert(!world.doors.contains({ travincal, stairs }));
+    world.slime_doors_on(mist->dies);
+    assert(world.doors.at({ travincal, stairs }).mode == 1 && world.doors.at({ travincal, stairs }).when == mist->dies);
+    std::puts("OK: the Durance's stairs open as the orb's mist lands");
 
     // Izual's death.
     const auto* plains = data->level(level_ids::kPlainsOfDespair);

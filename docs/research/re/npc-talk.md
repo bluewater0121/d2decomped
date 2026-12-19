@@ -40,6 +40,22 @@ Same menu machinery and layout as the NPC menu (npc-menu.md). Lines:
   player's and, when `quest_gated`, whose quest state matches. Up to 10
   tries, else topic 2.
 
+Both end in `FUN_004b40d0` (EAX the topic index, a stack byte "use the
+gossip"; called six times from `0x4b41ca` .. `0x4b4284`). When the NPC
+(`0x7c0d25`, `0x7c0d29` set) is no longer there (`FUN_00463990(id, 1)`
+null): dialog state `0x7c0c6b` = 0, `FUN_00487990`, `FUN_004b3c20(id)`
+and `FUN_00455f20(8, 1, 0)`. Otherwise `0x7c0c69` = 1,
+`text_anchor_set(0x4b18c0, 0)`, the talk window `0x7c0d6f` destroyed
+(`FUN_004b8020`) and cleared, the record's talked byte (+0x11) = 1;
+while `0x7c0c6a` is 0, `FUN_004b17a0` and, with the byte, the index
+becomes the record's gossip (+0xd). The speech is the string of topic
+index % count (`+5` topics, 15 bytes each, `+9` count) on the NPC
+(`FUN_004a10e0`).
+
+`FUN_004b5bc0` (called at `0x4b1955`) opens this submenu: dialog state
+`0x7c0c6b` = 1, `0x7c0c7d` = the NPC's record (`0x726850` + 22 ×
+`FUN_004b1d70`), then `FUN_004b5890(0xd35, the record index)`; returns 1.
+
 ## Speech box
 
 Built by `FUN_004a10e0` / `FUN_004a05e0` and parsed by `FUN_004a0320`;
@@ -67,7 +83,7 @@ Nine calls. The hover-name function `FUN_00454f30` calls it at
 `00455489` when that returns nonzero. It then calls `FUN_004a0000` and
 jumps to the same address when EAX is 1. Otherwise ECX is ESI and it
 calls `FUN_00464a60` (the unit name). d2d cites `FUN_00454f30` for the
-box over the feet (`apps/d2d/world_view.cpp`). The other calls are
+box over the feet (`apps/d2d/render/world_view.cpp`). The other calls are
 `004539df` (`FUN_00453910`: while EAX is nonzero, EDI of 6, 7, 10, 0x11
 or 0x13 falls through, and any other EDI returns 0), `00454ed1`
 (`FUN_00454ad0`), `00456860` (`FUN_004567f0`), `00456acc` and `00456bd3`
@@ -166,7 +182,7 @@ Re-check: `cd tools/emu && uv run python ui_state.py`.
   (`speech_line_visible`, `FUN_00501df0`). A line clear of the box is not drawn.
 - Voice: when a speech starts, `FUN_004a10e0` looks up its string with
   `FUN_004e0650`. That walks `{u32 sound, u32 string}` pairs at
-  `0x72b0e0` (864, zero-terminated; `apps/d2d/speech_sound.hpp`) and plays
+  `0x72b0e0` (864, zero-terminated; `apps/d2d/audio/speech_sound.hpp`) and plays
   the Sounds.txt sound it finds. Example: AkaraIntroGossip1 (11) → 3499
   `akara_act1_intro`, `act1\akara\aka_act1_intro.wav`. Speech WAVs are in
   `data\local\sfx\` (d2speech / d2xtalk); effects are in

@@ -16,21 +16,24 @@
 //   u16 frame           DC6 frame index
 //   4   unknown3        (usually 1, 0, 0, char_code_repeated | 0)
 //
-// D2 encodes each char code as itself (ASCII/Latin-1), except NUL and a few
-// control codes which show up as zero-width placeholders. Non-Latin fonts
-// (JPN/KOR/CYR) use the same layout with different codepoints.
+// Each record's code is a 16-bit unit of game.exe's text; d2d's text is
+// UTF-8 of those units (tbl's text_units.hpp). The Latin fonts hold codes 0..0xff,
+// the others (LATIN2, CYR, JPN, KOR, CHI) their own units, sorted.
 #pragma once
 
+#include <blend.hpp>
+#include <colour_text.hpp>
 #include <dc6.hpp>
 #include <palette.hpp>
+#include <text_units.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -59,20 +62,41 @@ public:
     // Byte 10 of the .tbl, the height game.exe centres a button label by
     // (FUN_00501a40).
     [[nodiscard]] int tbl_height() const noexcept { return tbl_height_; }
-    [[nodiscard]] std::size_t glyph_count() const noexcept { return glyphs_.size(); }
+    [[nodiscard]] std::size_t glyph_count() const noexcept { return records_.size(); }
 
-    // Nullptr when the char isn't in the font — caller decides whether to
-    // skip, substitute, or throw.
+    // The glyph finder (FUN_00502c60's DAT_00841da0): off, LAB_00501650,
+    // the Latin languages'; on, FUN_00501690, the others'
+    // (game::language_glyph_search).
+    void search_glyphs(bool search) noexcept { search_ = search; }
+
+    // The record drawn for `code`, as game.exe's finder picks it; nullptr
+    // only when the font hasn't that record.
     [[nodiscard]] const Glyph* find(std::uint16_t code) const {
-        auto found = glyphs_.find(code);
-        return found == glyphs_.end() ? nullptr : &found->second;
+        if (!search_) {
+            // LAB_00501650: a code up to 0xff indexes the records, any other record 0.
+            const std::size_t index = code <= 0xff ? code : 0;
+            return index < records_.size() ? &records_[index] : nullptr;
+        }
+        // FUN_00501690: a binary search over the header's count (+8) of records by
+        // code, at most 1001 steps; a miss gives record 31 (records + 0x1b2).
+        int low = 0, high = int(std::min<std::size_t>(count_, records_.size())) - 1;
+        for (int steps = 1; low <= high && steps <= 0x3e9; ++steps) {
+            const int middle = (low + high) / 2;
+            const auto middle_code = records_[std::size_t(middle)].code;
+            if (code == middle_code) return &records_[std::size_t(middle)];
+            if (code < middle_code) high = middle - 1;
+            else low = middle + 1;
+        }
+        return records_.size() > 31 ? &records_[31] : nullptr;
     }
 
-    // Total advance width of `text` (single-line — no newline handling yet).
+    // `text`'s width as game.exe measures it (FUN_00501840): its widest
+    // line, the colour codes taking no room (tbl::text_width).
     [[nodiscard]] int measure(std::string_view text) const {
-        int width = 0;
-        for (unsigned char letter : text) if (auto* glyph = find(letter)) width += glyph->width;
-        return width;
+        return d2d::tbl::text_width(text, [&](char16_t unit) {
+            const auto* glyph = find(unit);
+            return glyph ? int(glyph->width) : 0;
+        });
     }
 
     // Blit `text` at (x, y) into `fb` (row-major RGBA, size fbW*fbH*4).
@@ -92,19 +116,20 @@ public:
     // same as D2's PL2 hue-shift (which does index remapping), but visually
     // close enough for section headers and highlight rows.
     // Rows outside [clip_y0, clip_y1) are skipped (a scrolling text box).
+    // A colour code draws nothing (tbl::for_each_drawn_unit).
     int draw_tinted(std::vector<std::uint8_t>& framebuffer,
                     std::uint32_t fbW, std::uint32_t fbH,
                     const palette::Palette& pal,
                     int x, int y, std::string_view text,
                     std::uint8_t tint_red, std::uint8_t tint_green, std::uint8_t tint_blue,
                     int clip_y0 = 0, int clip_y1 = 1 << 30) const {
-        for (unsigned char letter : text) {
-            const auto* glyph = find(letter);
-            if (!glyph) continue;
+        d2d::tbl::for_each_drawn_unit(text, [&](char16_t unit) {
+            const auto* glyph = find(unit);
+            if (!glyph) return;
             const auto& frame = sheet_.frame(0, glyph->frame);
             blit_glyph_tinted(framebuffer, fbW, fbH, pal, frame, x, y, tint_red, tint_green, tint_blue, clip_y0, clip_y1);
             x += glyph->width;
-        }
+        });
         return x;
     }
 
@@ -113,23 +138,21 @@ public:
     // `multiply`: draw mode 4, the renderer's slot 0x42 (FUN_00511d70),
     // which FUN_004fb010 points at the PL2's multiplicative table: each
     // channel fg * bg / 255 (FUN_00605aa0). A button label draws so.
-    // ponytail: the table snaps that to the nearest palette colour; this
-    // keeps the RGB product.
     int draw_tinted_baseline(std::vector<std::uint8_t>& framebuffer,
                              std::uint32_t framebuffer_width, std::uint32_t framebuffer_height,
                              const palette::Palette& palette, int x, int baseline,
                              std::string_view text, std::uint8_t tint_red,
                              std::uint8_t tint_green, std::uint8_t tint_blue,
                              bool multiply = false) const {
-        for (unsigned char letter : text) {
-            const auto* glyph = find(letter);
-            if (!glyph) continue;
+        d2d::tbl::for_each_drawn_unit(text, [&](char16_t unit) {
+            const auto* glyph = find(unit);
+            if (!glyph) return;
             const auto& frame = sheet_.frame(0, glyph->frame);
             blit_glyph_tinted(framebuffer, framebuffer_width, framebuffer_height, palette, frame,
                              x + frame.offset_x, baseline + frame.offset_y - int(frame.height) + 1,
                              tint_red, tint_green, tint_blue, 0, 1 << 30, multiply);
             x += glyph->width;
-        }
+        });
         return x;
     }
 
@@ -154,10 +177,10 @@ private:
                 const int red = int(colour.r) * tint_red / 255;
                 const int green = int(colour.g) * tint_green / 255;
                 const int blue = int(colour.b) * tint_blue / 255;
-                if (multiply) {
-                    pixel[0] = std::uint8_t(red * pixel[0] / 255);
-                    pixel[1] = std::uint8_t(green * pixel[1] / 255);
-                    pixel[2] = std::uint8_t(blue * pixel[2] / 255);
+                if (multiply) {                                    // the PL2's multiply table (palette::blend)
+                    const auto mixed = palette::blend(palette::Blend::kMultiply, { pixel[0], pixel[1], pixel[2], 0xFF },
+                                                      { std::uint8_t(red), std::uint8_t(green), std::uint8_t(blue), 0xFF });
+                    pixel[0] = mixed.r; pixel[1] = mixed.g; pixel[2] = mixed.b;
                     continue;
                 }
                 pixel[0] = std::uint8_t(red);
@@ -177,7 +200,9 @@ private:
             || bytes[2] != std::byte{0x6f} || bytes[3] != std::byte{0x21}
             || bytes[4] != std::byte{0x01})
             throw std::runtime_error("font: bad magic");
-        // 7 header bytes follow (byte 10 the font's height), then 256 * 14 records.
+        // 7 header bytes follow (+8 the record count, byte 10 the font's
+        // height), then the 14-byte records.
+        count_ = std::size_t(std::uint8_t(bytes[8]) | (std::uint8_t(bytes[9]) << 8));
         tbl_height_ = std::uint8_t(bytes[10]);
         std::size_t offset = kHdr;
         while (offset + kRec <= bytes.size()) {
@@ -191,20 +216,22 @@ private:
             glyph.frame  = std::uint16_t(std::uint8_t(bytes[offset + 8])
                                     | (std::uint8_t(bytes[offset + 9]) << 8));
             // p + 10..13: unknown3
-            glyphs_.emplace(glyph.code, glyph);
+            records_.push_back(glyph);
             if (glyph.height > line_height_) line_height_ = glyph.height;
             offset += kRec;
         }
     }
 
-    std::unordered_map<std::uint16_t, Glyph> glyphs_;
+    std::vector<Glyph> records_;   // in the file's order
+    std::size_t count_ = 0;
+    bool search_ = false;
     dc6::Sprite sheet_;
     int         line_height_ = 0;
     int         tbl_height_ = 0;
 };
 
-// The edit box's wrap (FUN_00502970, Src/D2WinFont.cpp). One byte is one
-// code unit, which is the Latin wchar the box copies. `glyph_width` is
+// The edit box's wrap (FUN_00502970, Src/D2WinFont.cpp), over the text's
+// 16-bit units (tbl's text_units.hpp), as the box copies them. `glyph_width` is
 // the font record's byte +3 (FUN_00501730 via DAT_00841da0). A line feed
 // adds no width. 0xff, 'c', and '0'..'6' add no width when three count
 // slots remain (the measure's EBX starts at 3). A prefix fits when its
@@ -219,16 +246,21 @@ private:
 // longest prefix that fits, and one glyph if even that is over.
 // FUN_00526d30 also returns 0 there for the 16-bit units 0x2026, 0x3001,
 // 0x3002, 0xff01, 0xff0c, 0xff0e, 0xff1f, 0xff61, 0xff64, 0xff10..0xff19,
-// 0xff21..0xff3a and 0xff41..0xff5a; a byte unit never holds them, so the
-// byte test above is the whole of it here.
+// 0xff21..0xff3a and 0xff41..0xff5a (wrap_keeps_with_next).
+constexpr bool wrap_keeps_with_next(char16_t unit) {
+    return unit == 0x2026 || unit == 0x3001 || unit == 0x3002 || unit == 0xff01 || unit == 0xff0c || unit == 0xff0e
+        || unit == 0xff1f || unit == 0xff61 || unit == 0xff64 || (unit >= 0xff10 && unit <= 0xff19)
+        || (unit >= 0xff21 && unit <= 0xff3a) || (unit >= 0xff41 && unit <= 0xff5a);
+}
 template <class GlyphWidth>
-auto wrap_edit_box(std::string_view text, int box_width, GlyphWidth glyph_width, int language_id = 0) -> std::vector<std::string> {
-    auto space_unit = [](unsigned char code) {
+auto wrap_edit_box(std::string_view utf8, int box_width, GlyphWidth glyph_width, int language_id = 0) -> std::vector<std::string> {
+    const std::u16string text = d2d::tbl::text_units(utf8);
+    auto space_unit = [](char16_t code) {
         return code == ' ' || (code >= 9 && code <= 13);
     };
-    auto unit_at = [&](int pos) -> unsigned char {
+    auto unit_at = [&](int pos) -> char16_t {
         if (pos < 0 || pos >= int(text.size())) return 0;
-        return static_cast<unsigned char>(text[std::size_t(pos)]);
+        return text[std::size_t(pos)];
     };
     auto measured = [&](int origin, int count) {
         if (origin >= int(text.size()) || unit_at(origin) == 0) return 0;
@@ -267,7 +299,7 @@ auto wrap_edit_box(std::string_view text, int box_width, GlyphWidth glyph_width,
         if (other_break) {
             const bool letter = (unit >= 'A' && unit <= 'Z') || (unit >= 'a' && unit <= 'z');
             const bool digit = unit >= '0' && unit <= '9';
-            return !letter && !digit;
+            return !letter && !digit && !wrap_keeps_with_next(unit);
         }
         if (space_unit(unit)) return false;
         return space_unit(unit_at(origin + index - 1));
@@ -280,12 +312,12 @@ auto wrap_edit_box(std::string_view text, int box_width, GlyphWidth glyph_width,
         if (origin >= int(text.size()) || count <= 0) return std::string{};
         const auto available = int(text.size()) - origin;
         const int take = count < available ? count : available;
-        auto slice = text.substr(std::size_t(origin), std::size_t(take));
-        const auto end = slice.find('\0');
-        if (end != std::string_view::npos) slice = slice.substr(0, end);
-        return std::string(slice);
+        auto slice = std::u16string_view(text).substr(std::size_t(origin), std::size_t(take));
+        const auto end = slice.find(u'\0');
+        if (end != std::u16string_view::npos) slice = slice.substr(0, end);
+        return d2d::tbl::units_text(slice);
     };
-    if (measured(0, int(text.size())) <= box_width) return { std::string(text) };
+    if (measured(0, int(text.size())) <= box_width) return { std::string(utf8) };
 
     std::vector<std::string> lines;
     const int length = int(text.size());

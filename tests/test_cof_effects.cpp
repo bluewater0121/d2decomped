@@ -6,11 +6,13 @@
 // renderer as its draw mode, and FUN_006c8250 picks the table. Cases from
 // tools/emu/cof_effects.py: {effect, kind, sprite percent}, kind 0 opaque,
 // 1 additive, 2 multiply, 3 alpha, 4 max-component.
-#include "world_view.hpp"
+#include "render/world_view.hpp"
 
 #include <cassert>
+#include <cstdio>
+#include <exception>
 
-int main() {
+int main() try {
     struct Case { int effect, kind, percent; };
     constexpr Case cases[]{
 #include "cof_effect_cases.inc"
@@ -27,4 +29,7 @@ int main() {
         }
     }
     return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "test_cof_effects: %s\n", error.what());
+    return 1;
 }

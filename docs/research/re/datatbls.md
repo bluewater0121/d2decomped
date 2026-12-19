@@ -420,6 +420,27 @@ hooked; the oracle checks the loader's own pointer guards and writes.
 | `FUN_0066a770` | Reads `DATA\GLOBAL\AnimData.d2` (line 0x8a): 256 hash buckets, each a count then 0xa0-byte records, into a 0x4a4-byte header (`+0x40c` = 0x800, `+0x410` = 0x100) |
 | `FUN_0066a830` | Frees it (lines 0xbe, 0xbf) |
 
+## Where d2d does the same
+
+d2d keeps its tables in its own containers, so the loaders, frees and
+link tables above stay oracle-only: d2d has no step to cite them at. These
+have a step d2d does the same, cited where it does it:
+
+| game.exe | What d2d does the same | d2d |
+|---|---|---|
+| `FUN_0061e4a0` | A LvlPrest / LvlTypes file name: `/` to `\`, after `DATA\GLOBAL\TILES` | `components/drlg/outdoor_data.hpp` |
+| `FUN_0061eaa0` | LvlTypes row n: d2d finds it by Id, and 1.14d's 36 Ids are the compiled row numbers | `load_room_dt1s` |
+| `FUN_00653ed0` / `00653f10` / `00653f50` | A unique's prefix / suffix / appellation: rand(row count) on the seed. `FUN_004ac870` draws the suffix, then the prefix; when `FUN_0045c390` < 50, a second pass draws the appellation, suffix, then prefix | `unique_name` (`components/game/ai.cpp`) |
+| `FUN_00654e80` | The chest treasure class by (difficulty, act, chest), each clamped | `rules::chest_tc` |
+| `FUN_00656900` | The vendor's npc.txt row (none is fatal in `FUN_0062efb0`, line 0xcdc; d2d skips the mults) | `rules.cpp` prices |
+| `FUN_00656fc0` | MonStats' MonSound row, the last fallback | `rules::boss_sound` |
+| `FUN_00657010` | A MonStats2 look list: one leading quote skipped, a later one ends it, stop at an empty entry or one over 4 characters, at most 12 codes. 1.14d's lists hit none of these limits (`act2male` S1v's trailing comma adds nothing). Ported, `tools/emu/component_list.py` | `split_variants` (`components/game/gamedata/gamedata.cpp`) |
+| `FUN_00659b40` / `00659b80` | MonPreset by act, then a row's id by its kind (MonPlace past MonStats and SuperUniques, a superunique past MonStats) | `ds1_units` (`components/drlg/units.cpp`) |
+
+`FUN_0061fae0`'s per-row DT1 set stops at the first file named `0` (Act 1
+Town, Act 1 Jail and Act 2 Basement have names after it), but rooms list
+their DT1s through `FUN_0066f240` by mask bit with no such stop, as d2d does.
+
 ## Verified in the emulator
 
 Three oracles in `tools/emu/` run these 54 helpers from stock game.exe 1.14d
@@ -872,6 +893,22 @@ is at row + 0x10 + (b >> 3). The masks `gadwBitMasks[k] = 1 << k` are at `0x6ce2
 | Oracle | Functions |
 |---|---|
 | `states_tbls.py` | `FUN_00611d60`, `00611dc0`, `00611e60` |
+
+### The states row getter (`states_row.py`)
+
+`FUN_00452040` (`states_row`, 37 bytes, GAME/Record.cpp) is the bounded row
+getter of the states slot: ECX the state id, the row pointer
+`[0x744304]+0xbc + id * 0x3c` for `0 <= id < [0x744304]+0xc4` (signed), 0
+outside that; the same shape as `monstats_row` (0x451f80) and `skill_row`
+(0x45c4b0), no assert. The three calls are `FUN_00625a70` (0x625b13, the
+state bit set and clear in the unit's state words), `FUN_00453470`
+(0x453535) and `FUN_0056d790` (0x56d7d6, the srvactivefunc runner of state
+event 5, skills.md); d2d cites the first and the last (gamedata.cpp:78,
+units.hpp:479, fight/states.cpp:480) and reads the row fields itself. Run by
+`tools/emu/states_row.py` (--mutation-check, 2026-12-16): a fake tables
+struct with decoy dwords beside base and count, the returned pointer and
+both memory images compared against a model; 8 mutants, each caught by the
+fixed cases (a wrapping id, id -1, id == count, a negative count).
 
 ## Fourteen more functions, run in the emulator
 

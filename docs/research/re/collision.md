@@ -15,7 +15,8 @@ of the room (`FUN_00619660/6a0/6e0`), `FUN_0064c790`:
 - adds bits from the tile entry's own flags (+0x14 of a 0x30 record):
   0x02 → 0x10, 0x40 → 0x01, 0x80 → 0x04, over the whole tile
   (`FUN_0064c700`): FUN_0066db20's tile flags, each word sharing the
-  tile ORs its own in.
+  tile ORs its own in. The OR over the tile's 5x5 subtiles is verified by
+  `tools/emu/room_tile_entry_flags_or.py` (room-tile-entry-flags-or.md).
 
 The grid lives at room1 +0x20 (`{x, y, w, h}` in subtiles, then the room's
 tile rect; u16 cells from +0x24, row-major). It's made with the room1
@@ -93,7 +94,8 @@ the `Crowd` (ai.hpp), each with its `UnitShape` (gamedata.hpp).
   square (`FUN_0064ddf0`), 0 nothing. So a unit is in the doorway when its
   plus (or 3x3) meets the rect, and a pattern-0 unit (SizeX 0: rats,
   hydras) never is. Then a second test with 0x8000 alone (an object
-  stamped there).
+  stamped there). C->S 0x3d (`FUN_005845d0`, a door under the cursor) asks
+  the same 0x8180 test with no 500 ms gate (objects.md).
 - The Maggot Lair's slime door (objects 229 / 230, OperateFn 29,
   `FUN_005821a0`) has no doorway test: in any mode but 0 (unit +0x10,
   0x5821aa) it does nothing; shut, it goes to mode 1
@@ -118,7 +120,8 @@ the `Crowd` (ai.hpp), each with its `UnitShape` (gamedata.hpp).
 - Pathing: game.exe's path types (below). The player walks type 7
   (`rules::player_path` / `ai.cpp player_walk`); monsters, town NPCs,
   Cain, the merc and pets walk as monsters, 0xd then 0xf
-  (`rules::monster_path`; `ai.cpp path_to`, `set_off` / `walk_on`).
+  (`rules::monster_path`; `ai.cpp path_to`, `set_off` / `walk_on`), or by
+  the type their think gave the move (`ai.cpp typed_path`: 5 / 6, 7, 0xf).
 
 ## Path types (`.\PATH\Path.cpp`)
 
@@ -129,6 +132,28 @@ pather `0x6eb6d8[type]`: 0 / 16 `0x67ad00`, 1 `0x67b850` (search), 2 / 5 /
 `0x679f70`, 0xb `0x679fd0`, 0xc `0x679e60`, 0xf `0x67c2d0`; 4, 0xa and 0xe
 (flag 0x40000) go through FUN_00649760 instead.
 
+- A monster's type 2 paths as its 0xd: the same pather (`0x679c80`), the
+  same PATHTYPEPOINTS (0x6eb648: 0 for both; FUN_00679c80 takes another way,
+  FUN_00679b30, only when path +0x98 isn't 0), and FUN_005a6290 retries 0xf
+  for both (its `case 2: case 7: case 9: case 0xd`). Their flags differ by
+  0x100 (0x6eb690: 0 and 0x100), a bit FUN_00648cf0 sets and clears
+  (`& 0xfff800ff`) but no path code in the decompile tests. The Fetish's
+  moves give 2 and 0xd (FUN_005f53e0: `mov edx, 2` at 0x5f554e, `mov edx,
+  0xd` at 0x5f569d, then FUN_005de190); d2d's `path_to` type 0 is both.
+
+- Types 5 and 6 (a circle's, FUN_005df7d0; a pet's round its owner,
+  FUN_005ecbc0; every fourth town NPC's linger walk) carry a direction
+  offset (PATHTYPEPOINTS 0x6eb648: 2 and -2; every other type 0 but 0xc's
+  -4), so FUN_00679c80 takes the side walk (FUN_00679b30) alone, no
+  straight line first: from the start up to `steps` 8-way steps, each the
+  first free of the toward pather's three tries (FUN_00678d70, DAT_006f1518)
+  turned by the offset (& 7), a quarter round from the way to the end;
+  stopping at the end, with no free try or at a step back. A point at each
+  turn (the subtile it left, the start too) and the last unless that step
+  turned. FUN_005a6290 retries 0xf only for 2, 7, 9 and 0xd (its table at
+  0x5a6368 for types 2..0xd: 00 01 01 01 01 00 01 00 01 01 01 00), so a
+  side walk with no point is no path. `rules::side_path`;
+  `tools/emu/moves.py` checks it against game.exe.
 - A player's path is type 7 (FUN_00649d00 for unit type 0: steps +0x91 =
   0x49, +0x92 = 0x46, mask +0x50 = 0x1c09); FUN_00648dc0 puts it back to 7
   before each walk (FUN_0057f090, from C→S 0x01 / 0x03 → FUN_005809d0 →
@@ -223,8 +248,10 @@ were not read in the asm); cited, no oracle run.
   The pattern picks the test: 0 `FUN_0064d450` & 0xffff (the decompile
   shows only the mask as its argument; the rest go in registers, unread);
   1 / 3 / 5 `FUN_0064d4e0(room, x, y)` (the plus); 2 / 4 `FUN_0064d7c0`
-  (the decompile shows y and the mask; the others are in registers,
-  unread); any other pattern returns 1, blocked. The mask is the path's +0x50 (`FUN_00649970` passes path +0x1c
+  (ECX room, EAX x, stack y and the mask, 0x64d958..0x64d966): the rect
+  {x − 1, y − 1, x + 1, y + 1} (0x64d7c6..0x64d7de; inclusive, as
+  `FUN_0064d0d0` makes them) tested by `FUN_0064cf50`, a fixed 3x3 whatever
+  the unit's SizeX (`Level::unit_blocked`'s box); any other pattern returns 1, blocked. The mask is the path's +0x50 (`FUN_00649970` passes path +0x1c
   room, +0x48 pattern, +0x50 mask). d2d: agrees with "Rects and units"
   above and `UnitShape` (gamedata.hpp:61, 274: 0 own subtile, 1 / 3 plus,
   2 / 4 box); the pattern 5 case (the plus again, no footprint) is the one
@@ -250,7 +277,7 @@ were not read in the asm); cited, no oracle run.
   `0x6f1648 + 3 * i + 0 / 1 / 2`, widened to dwords. `FUN_00678cd0` reads
   the first of those bytes alone; `FUN_00678d70` fills the same three from
   the dword table `0x6f1518` (12 bytes a row, 25 rows: d2d's `kTry`,
-  monsters.hpp:567). So 0x6f1648 is a byte table of the same shape that
+  monsters.cpp:294). So 0x6f1648 is a byte table of the same shape that
   follows it (0x6f1518 + 25 * 12 = 0x6f1644). Its rows are not `kTry`'s:
   read, they hold straight ways only (0, 2, 4, 6) and 0xff for a missing
   third (`rules::kBackTry`). A third entry of 0xff is skipped by
@@ -381,8 +408,9 @@ Read from the code; `objdump -d -M intel --start-address=0x64eda0
   give the same in 20,000 aims and 20,000 turn runs (400 each frozen in
   `tests/facing_cases.inc`). d2d: `path_frame` aims and turns a walker's
   `UnitState::facing`, drawn as `dir` through FUN_00600c90's rounding
-  (`missile_direction`). ponytail: a turn left when the walk ends finishes
-  at once, and facings set outside a walk stay `direction16`'s, at once.
+  (`missile_direction`). A turn left when the walk ends goes on a step a
+  frame (World::tick), and a player's action outside a walk turns the
+  same way (`Fight::turn_toward`, path.md `FUN_00649ef0`).
 
 ### What keeps a walk to a unit going: the client
 
@@ -514,14 +542,31 @@ d2d (`World::use_warp`):
 - Same reach: `warp_close`, under 5 by `unit_distance`.
 - The two-walk limit as the item's (`walk_pending`, `tick.cpp`): out of reach when the
   walk ends, blocked or not, it walks once more, and `take_warp` goes at the second's end.
-- It tests every tick, so it takes the warp on the way at reach 4; a single click in
-  game.exe walks on to the path's end first. Up to 4 subtiles early.
-- A held button sets `take_warp` only on the press, so after a stop it's gone.
-- No 500 ms refusal. No 0x32 limit, which a click can't reach: at 800x600 the
+- It tests when the click comes and when the walk ends, as FUN_00548b00 does. In reach on
+  the way, the walk goes on to its path's end (`use_warp` waits while it walks); a click
+  already in reach goes through that tick with no walk (`walk_to`, the client's 0x13 at
+  once). `tests/game/test_warp_walk_end.cpp`: from 3 cells off each Blood Moor warp in 8
+  directions, every walk that came into reach walked on and took the warp at its end, and
+  each start in reach took it in the click's tick.
+- The client's gates, before a move is sent (`ClientSession::click_goes`): on a warp, a held
+  frame sends nothing while the player walks (`rules::held_frame_goes`); stopped, it
+  goes as a fresh click, so a held button clicks again after a stop. A warp's click,
+  a press too, goes at most each 500 ms (`rules::warp_click_goes`, `kWarpClickWaitMs`).
+  **Verified**: `tools/emu/click_gates.py` runs FUN_00462930 (nothing hooked) for a
+  held frame over each unit type and player mode, and FUN_00461dc0 with a warp
+  (FUN_00641530, FUN_00481030 and FUN_00460780 hooked, the clocks native) over the
+  refusal's edges, a wrap of the tick count and distances 0 to 50: no call before
+  0x7a04c8, 0x13 alone under 5, else the walk and the queued 0x13, and 0x7a04c8 then
+  500 ms on. `test_click_gates` checks the rules against all of them.
+- d2d tells a warp's click by the move's spot (`World::warp_clicked`), which a press
+  near the player has moved out to `rules::click_spot`'s least distance; game.exe by the
+  unit under the cursor (FUN_00466870). Not measured.
+- No 0x32 limit, which a click can't reach: at 800x600 the
   screen corner is about 31 subtiles from the player, by the iso projection.
 
-All read from the code, no oracle. It takes a crowd or a blocked path on the way to a warp; how
-often wasn't measured.
+The bullets above are read from the code; the walk's end is run on real levels by the test, with
+no oracle of game.exe's walk. It takes a crowd or a blocked path on the way to a warp; how often
+wasn't measured.
 
 ### The per-frame queue step (`FUN_00481600`, 0x481600, 277 bytes)
 
@@ -699,7 +744,12 @@ arguments), cited, not run. The functions are in the order they are met.
   when unit +4 is 5; 0x12 asks `FUN_0057ed90` (a skill record byte +0x16 non-zero, else
   `FUN_0057ed70`'s test); the other modes in the table read here allow. d2d's "a skill that comes mid-swing is
   dropped" (net.cpp, net-packets.md) is the 7 / 8 / 10 / 0xb arm. **agrees** as far as that arm
-  goes; the other arms are not ported.
+  goes. The 0x12 arm: a sequence whose skill has a seqinput takes a new mode, which the client
+  sends only from that frame on (`FUN_00464600` below, `rules::press_goes`,
+  `tools/emu/press_gate.py`, 7 056 cases equal, 2026-11-28): `Fight::sequence_open` /
+  `cut_sequence` in `World::apply` (`test_sequence_cut`); a joined client facing a game.exe host
+  gates its own clicks the same way on its swing for show (session/net.cpp, `test_client_ask`).
+  The other arms are not ported.
 - **`FUN_0057eec0(game, unit, mode, flag, skill)`: may the player act?** Two callers
   pass different arguments. It returns 0 for a unit in state 0x36 (`FUN_00639df0`), a null
   unit, and a unit whose current mode (+0x10) is 0 or 0x11 (LAB_0057eed6). Past those, a zero
@@ -769,10 +819,12 @@ arguments), cited, not run. The functions are in the order they are met.
   dead player target (mode 0x11): of the player itself (EDX = the player, LAB_00548e39) and of
   the corpse's owner (EDX = the target, LAB_00548e48). Only when both are 0 does it take
   the corpse (`FUN_0057fb70`); otherwise `FUN_00566e60`.
-  `itemmode.md` cites `FUN_005678a0(1)` for the cube too, which this read does not show:
-  the test is on the interact's target type 0 (itemmode.md's "cube open" reading wants a
-  second look). d2d: the corpse take (`FUN_0057fb70`, `world.hpp`) was not checked for this
-  test; **not ported** as one.
+  `FUN_005628c0` (C->S 0x2a) asks it of the player too: itemmode.md's old "cube open"
+  reading of that was wrong, and its row now says "interacting with a player". d2d:
+  `rules::put_in_cube`'s `with_player` (a cube off page 0 refused; `tests/test_held_drop.cpp`,
+  `tools/emu/items_mode_late_live.py` "restricted" and "ok-interacting"); the World passes false,
+  having no trade between players. d2d: the
+  corpse take (`FUN_0057fb70`, `world.hpp`) was not checked for this test; **not ported** as one.
 - **`FUN_0057fb70(game, taker, corpse)`: take a corpse** (ECX game, EDX the taker, stack the
   corpse unit; `FUN_00548b00` case 0, LAB_00548e56). The corpse must be in state 7
   (`FUN_00639df0`, LAB_0057fb80) and `FUN_0057faf0` must pass: the taker is a player and its
@@ -784,8 +836,9 @@ arguments), cited, not run. The functions are in the order they are met.
   (`FUN_00562f30`, combat.md "Taking one's corpse") follows; when it returns non-zero the
   corpse leaves the taker's corpse list (`FUN_0063d4e0`, inventory.md), gets room event
   `FUN_0061a270`, `FUN_00555600` frees it, and `FUN_00553380(taker)` runs; else
-  `FUN_00553380` alone. d2d: `take_corpse_items` reads the same on the experience and the items, cited from the decompile, no oracle run
-  (combat.md); the state 7 test and the second-owner arm were not checked.
+  `FUN_00553380` alone. d2d: `take_corpse_items` reads the same on the experience (cited from the decompile, no oracle run)
+  and matches `FUN_00562f30` on item return value, placements and `wield_enters` (`tools/emu/corpse_pickup_passes.py`, combat.md);
+  the state 7 test and the second-owner arm were not checked.
 - **`FUN_00640e90(index)`: an Objects.txt row.** `[0x96d470] + index * 0x1c0` (the table base stored at 0x96d470) for an index from 0
   below the count at `0x96d474`; an index at or over the count shows message 0xdd and one under 0
   shows 0xde (`FUN_00408090`, `FUN_00408a60`), then exits -1 (`FUN_00681e09`). It returns 0 only if the table base at `0x96d470` is itself 0, so
@@ -969,14 +1022,25 @@ Read from the code, no oracle or packet log.
     (LAB_004627cc); otherwise flag 0x20 casts (LAB_0046289c).
   - FUN_00643860 failing: LAB_004628a8, as "A walk to a spot just ends" has it.
 
-d2d's `input.cpp` sends `cmd::Move` each drawn frame and a held click re-aims each tick with no
-wait. Its spot is `rules::click_spot`'s, the least distance and the dead zone as above, with
+d2d's `input.cpp` makes a `cmd::Move` each drawn frame, and `ClientSession::click_goes` lets a held one of a
+walking player go once 7 ticks (`kTickMs`, 40 ms) have passed since the last ground move that went,
+a press too (`rules::held_walk_goes`; the tick difference unsigned, as LAB_00462542). **Verified**:
+`tools/emu/click_gates.py` runs FUN_004623c0 for each of the 8 first modes, five flag sets and ten
+clock pairs (the 6 / 7 edges and a wrap), with its stamp read back; `test_click_gates` matches all
+400. Its spot is `rules::click_spot`'s, the least distance and the dead zone as above, with
 the run bit `view.running` and stamina left (FUN_0044bec0: the run key `0x7a065c` or the
-toggle `0x7a0660`; FUN_00462d00 tests stat 10). `Town::send` passes each to `NetGame::move_to`, so a
-joined game sends C→S 0x01 or 0x03 each drawn frame (the display's refresh, or `fps_cap`; 60 where none is known)
-that aims at a new subtile, against about 3.6. A packet the same as the last one sent within 200 ms
-is dropped (`NetGame::send`, as FUN_00478350 does), so a held button on one spot sends about 5 a second.
-By reading both are small, a few subtiles of where a walk ends; neither was measured.
+toggle `0x7a0660`; FUN_00462d00 tests stat 10). `ClientSession::send` passes each that goes to `NetGame::move_to`,
+so a joined game sends C→S 0x01 or 0x03 as game.exe's client does: each 280 ms while the player walks,
+each drawn frame while it stands. `NetGame::send` still drops a packet the same as the last one sent
+within 200 ms, as FUN_00478350 does. d2d's frame time over 40 ms stands in for 0x7a0498, a count of
+the ticks FUN_0044c790 ran; the two part only when ticks are skipped or caught up.
+
+A held skill isn't paced at all: `FUN_0044efa0` runs the held-button code (`FUN_0044c000`,
+0x44c2c0) on every pass of the loop, before its 40 ms tick test; `FUN_004f6190` (the present)
+sleeps only to round a frame out to 5 ms; `FUN_00461700` sends unless the mouse word `0x7a6aac`
+is past `[0x711470] - 0x31`; and `FUN_00478350` lets opcodes 5..0x11 (the skill packets) through
+its 200 ms repeat drop. So the client asks once a drawn frame, and the server's skill-packet count
+(stat 0x148, `FUN_00549d00`) follows the frame rate, as d2d's does (deviations.md #16).
 
 ## The stamp family (`FUN_0064d060` .. `FUN_0064eba0`, 1.14d)
 
@@ -1024,11 +1088,22 @@ array. d2d: reads the same as "Rects and units" above, cited from the decompile,
 - **Clear by shape, `FUN_0064eba0`** (room, x, y, shape, bits): the twin of
   `FUN_0064ea00`. With a room, shape 1 calls `FUN_0064db70`, 2 `FUN_0064da40`
   and 3 `FUN_0064dbc0` (point, plus, box clears; the same order as the set).
+  Shape 3 builds its 3x3 block as `(x-1, y-1)` then `(x+1, y+1)` at `EBP-0x10`
+  and hands it with the bits to `coll_cell_clear_rec` (**Verified**:
+  `tools/emu/coll_clear_shape3_box.py`).
   No room or another shape: nothing. Callers: `FUN_00648c30`, `FUN_00649560`,
   `FUN_005adf10`, `FUN_005b01f0`, `FUN_0064ed20`. The pairing of 1 / 2 / 3 to
   point / plus / box is read from the set side and from `FUN_0064ec10`
   (plus `FUN_0064da40` and point `FUN_0064db70` for patterns 1 / 3); the
   bodies of the three clears were not read here. d2d: not ported.
+- **Point clear, `FUN_0064db70`** (ECX room, EBX x, EAX bits, stack y): the clear twin of the
+  point above. The same lookup chain — `FUN_00463740` picks the cell, `FUN_0061a010` reads the
+  grid — the index `(y - y0) * w - x0 + x`, then the low word of `~bits` is ANDed into
+  `word[index]` of the array at +0x20. A null cell or grid stops with EAX 0; a null word array
+  stops with EAX on the grid record; the write path returns the word address. Callers (xref run
+  2026-12-17, three sites in two functions): the shape-1 arm of `FUN_0064eba0` at 0x64ebc4 and
+  the pattern clear `FUN_0064ec10` at 0x64ec56 / 0x64ecad. **Verified**:
+  `tools/emu/grid_clear_point_bits.py --mutation-check`.
 - **Restamp a path's bits, `FUN_00648c30`** (path, new bits): the path is
   the unit's +0x2c record: room +0x1c, x +2, y +6 (words), the owner
   at +0x30 (its first dword is the unit type), shapes +0x44 and +0x48, the
@@ -1108,8 +1183,8 @@ EAX); read the asm for them.
   (one subtile), any other `FUN_0064d060` (the rect box above). Callers
   `FUN_00620a70`, `FUN_00649400` (unit type 2, size from `FUN_00620510` /
   `FUN_006205a0`, oracle: `tools/emu/units_small.py check_unit_size_y`, units.md), `FUN_00649f70`. d2d: reads the same, cited from the decompile, no oracle run, as
-  `set_footprint` (gamedata.hpp:1051), which cites it; `FUN_0064caf0` was
-  not read here.
+  `set_footprint` (gamedata.hpp:1051), which cites it; `FUN_0064caf0`
+  is read in its own section below.
 - **Stamp a unit, `FUN_00649400`** (unit): by the unit's type (first
   dword). Types 0 and 1 (player, monster): `FUN_0064ea90(room, x, y,
   pattern, bits)` with the room of `FUN_00620bb0`, x / y the path's
@@ -1168,7 +1243,7 @@ EAX); read the asm for them.
   one whose owner type is 0 line 0x861; the memset path type is 0, so these
   are not reachable here. Callers `FUN_00460bf0`, `FUN_004ae8d0`,
   `FUN_004cd0a0`, `FUN_00554850`, `FUN_00554a30`. d2d: reads the same, cited from the decompile, no oracle run, on what
-  collision.md and monsters.hpp:909 already cite (player mask 0x1c09, steps
+  collision.md and monsters.hpp:676 already cite (player mask 0x1c09, steps
   0x49, type 7); monster steps 0xe, +0x92 = 0x46 and the missile row are
   not ported, no disagreement found.
 
@@ -1198,7 +1273,7 @@ Cited from the decompile and `tools/emu/disasm.py` (no oracle run); re-check wit
   the node as 4610c0 left it (it can swap in the Attack node, `FUN_006439f0`) and, when
   that id differs from the old one, slot[1] = -1 (the item guid is dropped). Returns 1.
   d2d: agrees with skills.md "Attack's entry kept in the slot when it fell back"
-  (`strike.cpp:300`, `Fight::ask`); the guid dropped when the id changes is not stated
+  (`strike.cpp:317`, `Fight::ask`); the guid dropped when the id changes is not stated
   there, and d2d's side of it (`attack_charge`) was not compared.
 - **`FUN_004647d0`** (unit in ECX; callers `FUN_00453910`, `FUN_0045d4b0`, `FUN_0045d9b0`,
   `FUN_0045db20` and `FUN_00461250` command 7): unit `+0xc4 &= ~0x10000`, stored; then
@@ -1280,8 +1355,9 @@ Cited from the decompile and `tools/emu/disasm.py` (no oracle run); re-check wit
 
   The modes are set by `FUN_00480e70(unit, mode)` (command 0x13's through `FUN_00480d20`). A command 0, 1, 0x15..0x18 whose walk or
   ask fails ends at `FUN_00460830(unit, neutral mode, 1)` and returns 0; the rest return 1.
+  `tools/emu/client_walk_fail_neutral.py` now runs that ending call (client-walk-fail-neutral.md, 2026-12-17).
   Commands 0x17 / 0x18 are the same two walks as 1 / 0 but set mode 3 (RN). d2d: agrees with what collision.md:242-304,
-  `strike.cpp:300` and `world/tick.cpp:441` already read (commands 0, 1, 2, 8, 0x15, 0x16, the
+  `strike.cpp:317` and `world/tick.cpp:441` already read (commands 0, 1, 2, 8, 0x15, 0x16, the
   neutral at a failed walk); d2d has no single command switch (not ported as a function).
   Modes 0x12 / 0x13 / 0x14 and the 0xa-0x11 gap, and what the record fields `a`, `b`, `c`
   mean for 6, 0x12-0x14, are read from the code only, no packet traced here.
@@ -1369,6 +1445,14 @@ Cited from the decompile and `tools/emu/disasm.py` (no oracle run); re-check wit
   ported as a function; the per-type dispatch is `World`'s own per-unit
   tick (`world/tick.cpp`), no disagreement found on the player arm
   (`FUN_00463390` below).
+- **Player path turning.** Run `tools/emu/facing.py 400 --player` and compare
+  its output with `tools/emu/facing.py 400`. With path flags clear, the
+  type-0 player and type-1 monster produce the same current and goal
+  directions for 400 cases of 12 frames each, including mid-turn aim changes.
+  For a player starting at direction 0, aiming at direction 16 leaves the
+  current direction at 0. The next four calls to `FUN_00648640` yield
+  4, 8, 12 and 16. The oracle calls the path routines directly and does not
+  exercise action-specific callers or the client tick.
 - **`FUN_00463390`** (fastcall ECX unit; the only caller is `FUN_00480810`): the client's
   per-frame step for a player, driven by a table of 12-byte rows indexed by the unit's mode
   (`+0x10`): `[0x711e00 + mode*12]` (a class: 1 = a walk-like mode, 2 = a mode with a
@@ -1394,13 +1478,13 @@ Cited from the decompile and `tools/emu/disasm.py` (no oracle run); re-check wit
 - **`FUN_004807c0`** (fastcall ECX unit, 67 bytes; only caller `FUN_00463390`
   above, class 1 and class-2-over): `FUN_00480420(unit)` first (the stale
   path-target clear, already traced above). Then two state checks, both
-  `FUN_00639df0(unit, state)` (already verified, `ai.cpp:1222`): state 0xd
+  `FUN_00639df0(unit, state)` (already verified, `ai.cpp:1224`): state 0xd
   set calls `FUN_004e3ab0(unit)`, state 0x16 set calls `FUN_004e2d40(unit)`
   — both read a queued skill's Skills.txt range fields (0x15e / 0x15f) and
   the current node, and end in `FUN_004cd540` (not read here; their own
   effect, a quest or sound trigger tied to standing still with a skill
   queued, is not traced). Last, `FUN_00650840(unit, FUN_0044db10())`
-  (already verified, `ai.cpp:357` — the real per-frame path-motion step,
+  (already verified, `ai.cpp:359` — the real per-frame path-motion step,
   `DAT_007a04c4` the second argument) runs the walk; `FUN_004807c0` answers
   true ("over") exactly when that step answers 0 (no more steps queued
   this frame). d2d: not ported as a function; `FUN_00650840`'s own port
@@ -1421,8 +1505,9 @@ unit, no stack arguments, in the order `FUN_00480810` calls them:
   monster's per-frame step. A null unit, a non-monster (`*unit != 1`), a unit
   with state 1 active (`FUN_00639df0(unit, 1)`) unless `FUN_00464820()` is
   zero, or a mode (`+0x10`) of 0x10 or over, each return with nothing done.
-  Otherwise `piVar2 = FUN_004af400()` (no visible argument; a global, not a
-  per-unit table row) gates the rest: a null result returns. `FUN_004af4c0()`
+  Otherwise `piVar2 = FUN_004af400(unit)` — the mode-row pick traced below,
+  which reads the unit from EDI — gates the rest: a null result returns.
+  `FUN_004af4c0()`
   runs next, then, only when `*piVar2 == 1`, `local_8 = FUN_004807c0(unit)`
   (the frame-step helper `FUN_00480810`'s own write-up names, shared with
   the player's class-1/2 step) is called and its result kept.
@@ -1439,7 +1524,13 @@ unit, no stack arguments, in the order `FUN_00480810` calls them:
   (`d2d_monsters_unit_distance`) and some further gates
   (`FUN_0045c390() < 10`, a path present) — plays something through
   `FUN_00649ef0` with two values from `FUN_0045ae20`/`FUN_0045adf0`,
-  `0`. After that: `FUN_004b1280()` and a second switch on `piVar2[2]`
+  `0`. Read in full (0x4b1464..0x4b150a): MonStats +0xd & 2 (`interact`,
+  the mask byte at 0x6ce26c), MonStats2 flag 13 (`critter`) clear, mode 1,
+  unit flag 0x200 clear, the local player within 7 by `FUN_00641530`, then
+  rand(100) < 10 on the unit's seed (+0x20) and a path: it aims the path at
+  the local player (x, y, flag 0: `FUN_006485f0`'s goal and step), which
+  `FUN_00648640` below turns a step a frame. `tools/emu/npc_look.py` runs it
+  (3 000 cases, 7 mutations); d2d: `npc_patrol`'s look (`test_face_turn`). After that: `FUN_004b1280()` and a second switch on `piVar2[2]`
   (1: keep the earlier `FUN_004807c0` result, 2/3: this new result, 4: 1
   only when both are non-zero and `FUN_006217c0(unit)` is also non-zero),
   then `FUN_004af2e0()`, `FUN_004ade60()`, `FUN_00648640(path)` when there's
@@ -1452,16 +1543,40 @@ unit, no stack arguments, in the order `FUN_00480810` calls them:
   elsewhere: `object_sounds.hpp`, `fight/setup.cpp`, `world/tick.cpp`,
   `world.hpp`; `FUN_004bdff0` below ends the same way, the shared
   object/unique-boss "ambient sound" tail; the missile and item steps
-  below do not call either). **Not traced**: `FUN_004af400`'s own
-  global and what `piVar2[0]`/`piVar2[1]`/`piVar2[2]` mean beyond the two
-  switches read here; `FUN_00649ef0`'s own effect; the MonStats flag 2 /
+  below do not call either). **Not traced**: what `piVar2[1]` means here (the
+  parallel player rows use their +0x4 to step an animation counter, line 1444
+  above); `FUN_00649ef0`'s own effect; the MonStats flag 2 /
   flag 9 (`FUN_004638a0`) semantics (also unresolved at line 1054 above).
   d2d: not ported as a function; no disagreement found, nothing here was
   compared against a d2d equivalent.
+- **`FUN_004af400`** (191 bytes, `004af400`..`004af4be`, plain `RET`, one unit
+  in EDI; traced 2026-12-14): the monster mode row pick —
+  `monster_mode_row`. A null unit or one whose type is not 1 returns 0, and so
+  does a mode (`+0x10`) at or past 0x10. Two class/mode pairs bypass the
+  lookup: classes 0xf3 and 0x14d in mode 0xb return 0x725328, and classes
+  0x21f, 0x220 and 0x23a in mode 0xa return 0x725334 (single static rows). A
+  failed MonStats2 lookup returns 0 as well. Otherwise the unit's class (`+4`)
+  goes to `FUN_00451fe0` (the MonStats→MonStats2 row fetch, see "A per-mode MonStats2 flag test: `FUN_004afbc0`" below):
+  a row whose eight-byte field at `+0x104` carries the mode's bit — byte
+  `mode>>3`, bit `mode&7`, tested against the power-of-two masks at `0x6ce268`
+  (the same table `monstats2_mode_flag_test` and the Fog reads use) selects
+  the row table at `0x7252e0`; without the bit, the table at `0x725220`. Both
+  tables hold 16 stride-12 rows, one per mode. Mode 0 adds one more path: with
+  the flag bit clear, a unit that `monster_base_is_78` (0x63e8d0, named in
+  frontier-ring.md) answers for takes the `0x7252e0` base as well. The rows
+  carry the three dword fields line 1444 above reads off the player's parallel
+  table at `0x711e00` (row[0] gates the `FUN_004807c0` call, row[2] selects
+  the "over" handling the two switches here read), and combat.md:925 names row
+  3 of the second table a get-hit row. The oracle is
+  `tools/emu/monster_mode_row.py` (fake MonStats/MonStats2 tables behind
+  game.exe's own pointer at 0x744304, as act5_search.py does); `cd tools/emu &&
+  .venv/bin/python monster_mode_row.py --exe /path/to/game.exe --mutation-check`
+  prints the case and caught-mutation totals (run 2026-12-15). d2d: not ported as a function; the
+  caller has no d2d equivalent found either.
 - **`FUN_004bdff0`** (fastcall ECX unit; 0x30 bytes, `004bdff0`..`004be01c`,
   plain `RET`): the object's per-frame step. `FUN_004bcbb0(unit)` runs
   first — the object's own cof/frame-rate advance, already fully ported
-  (`apps/d2d/ingame.cpp:169,175`, `apps/d2d/world_view.cpp:39`,
+  (`apps/d2d/render/ingame.cpp:169,175`, `apps/d2d/render/world_view.cpp:39`,
   `components/game/gamedata/gamedata.hpp:119`, `components/game/world/tick.cpp:53`).
   Then it reads the object's Objects.txt ClientFn (`+0x1b4`, objects.md:574
   already names this field and its dispatch) off the object's row (unit
@@ -1478,9 +1593,10 @@ unit, no stack arguments, in the order `FUN_00480810` calls them:
   plain `RET`): the missile's per-frame step. A null unit, an out-of-range
   or missing Missiles.txt row (`unit+4`, the same `PTR_DAT_00744304+0xb64`
   table at `0x1a4` per row missiles.md already reads throughout) end in a
-  tail call to `FUN_004cd390(unit)` (a cleanup/removal-sound step: gated on
-  the row's `+0x12` and unit `+0xc4` bit 0x15, calls `FUN_00621150`,
-  `FUN_00465f00`/`FUN_00465ee0`; not traced further here). With a row:
+  tail call to `FUN_004cd390(unit)` (the shared despawn cleanup: the row's `+0x12`
+  word gates the queued-sound lookup and its drop, the held light is restarted
+  either way through `FUN_00621150`/`FUN_00474470`, and bit 0x15 of unit `+0xc4`
+  only picks table A or B for the unlink; traced by tools/emu/unit_despawn_cleanup.py). With a row:
   `FUN_004cd1c0()` runs first when the row's `+0x131` byte is set (reads
   unaffected `EBX` directly rather than a passed argument — a sound-chance
   check against the row's `+0x130` byte and the unit's own seed state,
@@ -1520,7 +1636,7 @@ unit, no stack arguments, in the order `FUN_00480810` calls them:
     overlay block, skipping the 0x46 check mode 3 has.
   - the shared overlay block: `FUN_00470390(unit, 0x46, kind=6, 8, 0, 0, 8,
     0)` (`GFX_AddOverlayToUnit`, already ported at
-    `components/rules/overlays.hpp`; its own comment there notes kind 6 is
+    `components/rules/ui/overlays.hpp`; its own comment there notes kind 6 is
     the only kind that "waits" rather than looping). Overlay.txt row 0x46's
     name was not read here. Then return.
   d2d: the overlay call itself is already ported (`overlays.hpp`); the
@@ -1706,7 +1822,7 @@ modifier list) — `structs.tsv`'s `monster_data` rows at `0x28`
   disassembly — it hands back a pointer into the struct, not a
   dereferenced value, the same shape `ai-control.md:8`'s `FUN_0058f000`
   uses for control `+0x38`). Its two callers, `FUN_0046ce40` and
-  `FUN_0046d110` (both already ported, `apps/d2d/town/ambient.cpp:195` and
+  `FUN_0046d110` (both already ported, `apps/d2d/session/ambient.cpp:195` and
   `:173`, `critters.md:47`-`48`), are outside the UNIT module; what either
   does with the returned address is not traced here.
 - **`FUN_004ae0a0`** (0x40 bytes, `004ae0a0`..`004ae0e0`, fastcall ECX
@@ -1834,7 +1950,7 @@ out-of-range falls through to a bare `RET`. In call order:
   `missiles.md:905`, `stubs.md:18`); the exact argument plumbing between
   the three calls was not fully resolved from the disassembly here.
   `0x19d` only, a non-null result also runs `FUN_00621ce0(result, unit)`
-  (already ported, `components/game/ai.cpp:1460`/`:2075`,
+  (already ported, `components/game/ai.cpp:1462`/`:2075`,
   `monster-ai.md:426`).
 - `0x1f1`, `0x1f2`, `499`, `500` (four codes, one shared body): tail-calls
   `FUN_004ae400` (untouched, 0xef bytes, not read in this commit).
@@ -1964,7 +2080,7 @@ switches on the code:
 
 - `0x14d`, `0xf2`/`0x2c0` (shared tail) and `0x21f` each call the
   already-identified `FUN_00470390` (`GFX_AddOverlayToUnit`, ported
-  `components/rules/overlays.hpp`, first cited line 1416 above) on the
+  `components/rules/ui/overlays.hpp`, first cited line 1416 above) on the
   new unit with a different overlay id and kind each time (`0xba`/kind
   2; `0x7a`/kind 3; `0x113`/kind 3).
 - `0x154`..`0x157` (a 4-entry jump table) each call `FUN_004da000(unit)`
@@ -2058,6 +2174,14 @@ equivalent was checked against this re-register check.
 Re-check: `python3 tools/ghidra/fn.py 00465f20 00463940 00465e80
 00463a50`; disassemble `00465f20`..`00465fc1` to confirm the
 EAX-implicit unit argument and the `FUN_00463940` register setup.
+
+Verified by `tools/emu/unit_reregister_check.py` against stock 1.14d:
+the seven callees (`FUN_00463a50`, `FUN_00463940`, `FUN_00465e80`,
+`FUN_00465870`, the assert at `0x408090`, `AppError` at `0x408a60`,
+`exit` at `0x681e09`) are hooked and `FUN_00465f20` runs under Unicorn;
+the answer and the callee trace match a model built from the inputs
+alone, over 12 fixed cases plus random ones, and the mutation check
+catches planted faults. XrefsTo lists the three callers named above.
 ### Toggling a skill's render effect on a mode gate: `FUN_004d8520` / `FUN_004d85c0` (batch 11)
 
 Two near-identical UNIT/PlrSkills.cpp functions, each with its own 5-byte
@@ -2067,9 +2191,9 @@ body). Both are fastcall **ECX** the unit, **EDX** a value (confirmed in
 disassembly: `MOV EDI,ECX` / `MOV EBX,EDX` at entry), plain `RET`, no stack
 args:
 
-- **`FUN_004d8520`** (0x83 bytes, `004d8520`..`004d85a3`) and its thunk
+- **`FUN_004d8520`** (0x83 bytes, `004d8520`..`004d85a2`) and its thunk
   **`FUN_004d85b0`** (5 bytes, `004d85b0`..`004d85b5`).
-- **`FUN_004d85c0`** (0x83 bytes, `004d85c0`..`004d8643`) and its thunk
+- **`FUN_004d85c0`** (0x83 bytes, `004d85c0`..`004d8642`) and its thunk
   **`FUN_004d8650`** (5 bytes, `004d8650`..`004d8655`).
 
 Both call `d2d_unit_skill_list` (`00620250`, `names.tsv:995`) for the
@@ -2091,7 +2215,7 @@ same `.\UNIT\PlrSkills.cpp` for both). The row's own `+0x2e` short field
 then picks one of two calls, each with the unit and the original EDX value
 forwarded and a literal third argument: `0x43` ('C') gates on
 `skill_get_flags` (`FUN_006446a0`, `names.tsv:1299`) bit 0 before calling
-**`FUN_004c9060`**; `0x4c` ('L') calls **`FUN_004c9990`** unconditionally.
+**`FUN_004c9990`**; `0x4c` ('L') calls **`FUN_004c9060`** unconditionally.
 The literal third argument is the only other difference between the pair:
 `FUN_004d8520` passes 1, `FUN_004d85c0` passes 0.
 
@@ -2102,7 +2226,7 @@ identity beyond "a type byte with values 'C'/'L' seen here". d2d: not
 ported as a function; nothing here has a d2d counterpart to disagree with.
 
 Re-check: `python3 tools/ghidra/fn.py 004d8520 004d85b0 004d85c0 004d8650
-004d84c0`; disassemble `004d8520`..`004d85a3`, `004d85c0`..`004d8643` and
+004d84c0`; disassemble `004d8520`..`004d85a2`, `004d85c0`..`004d8642` and
 `004d84c0`..`004d8512` to confirm the ECX=unit/EDX=value fastcall, the
 5-byte `JMP` thunks, and the implicit-EAX=unit convention on
 `FUN_004d84c0`.
@@ -2156,7 +2280,7 @@ confirmed in disassembly by the `RET 0x4` and a fallback path that reads
 the unit straight from `[EBP+8]` rather than any register. It loops over
 every States.txt-shaped row (count at `0x744304+0xc4`, rows at `+0xbc`,
 stride 0x3c) that's active on the unit (`FUN_00639df0`, already verified,
-`ai.cpp:993`), keeping the one whose own `+0x20` byte (a priority) is
+`ai.cpp:995`), keeping the one whose own `+0x20` byte (a priority) is
 strictly the highest seen. With a winner: its `+0x21` byte becomes the
 unit's `+0x6c` field — unless that byte is the ASCII char `h` (0x68) and
 the unit is the local player (`FUN_00463dd0`, already verified) and
@@ -2227,12 +2351,12 @@ ECX/EDX register arguments here.
 
 ### A lighter event-list dispatch, no removal bookkeeping: `FUN_004dc210` (batch 11)
 
-`FUN_004dc210` (0x52 bytes, `004dc210`..`004dc262`, `RET 0x8`): fastcall
+`FUN_004dc210` (0x52 bytes, `004dc210`..`004dc261`, `RET 0x8`): fastcall
 **ECX** a match value, **EDX** the unit, two stack words forwarded
 unchanged into whatever handler matches (confirmed in disassembly: `MOV
 EDI,EDX` / `MOV EBX,ECX` at entry). With a null unit it returns 0. It
 walks the unit's own event list (`+0x90`, already in `structs.tsv`, the
-same list the already-`d2d verified` `FUN_005c0c30` — `ai.hpp:590` —
+same list the already-`d2d verified` `FUN_005c0c30` — `ai.hpp:589` —
 walks): for each node whose own `+0` field equals the ECX match value, it
 calls the node's own callback (node `+0x14`, a function pointer) with
 **ECX** the original match value, **EDX** the unit, and the two stack
@@ -2257,11 +2381,15 @@ Not traced: what event type 0 means to a caller elsewhere, and whether any
 unit ever registers a handler for it (no handler-registration call was
 read here). d2d: not ported as a function; `FUN_005c0c30`'s own raise
 behaviour is the part of this system with a d2d equivalent
-(`components/game/ai.hpp:590`); no disagreement found with how
+(`components/game/ai.hpp:589`); no disagreement found with how
 `FUN_004d2d70` uses this lighter dispatch.
 
+Named `unit_event_dispatch` (names.tsv); XrefsTo measured 1 call site, at
+`004d2eff` in `FUN_004d2d70` (2026-12-17). **Verified**:
+`tools/emu/unit_event_dispatch.py --mutation-check`.
+
 Re-check: `python3 tools/ghidra/fn.py 004dc210 005c0c30 004d2d70`;
-disassemble `004dc210`..`004dc262` to confirm the ECX=match/EDX=unit
+disassemble `004dc210`..`004dc261` to confirm the ECX=match/EDX=unit
 fastcall and that the indirect call passes the callback its own ECX/EDX.
 
 ### The client's own pierce check: `FUN_004cd310` (batch 10)
@@ -2319,8 +2447,9 @@ unit's own type (`*ECX`) is neither 0 nor 1 (player or NPC), it is
 replaced with `FUN_004639d0()` — **the owner unit**, the same accessor
 `gfx.md:189` already names — and a null result also returns 0. The next
 two stack words (`param_5`/`param_6`, an x/y offset) are both required
-non-zero, or `FUN_004c52e0(unit, &param_5, &param_6)` must fill them (not
-traced further; a default offset the caller didn't supply). With the
+non-zero, or `FUN_004c52e0(unit, &param_5, &param_6)` must fill them (a
+default offset the caller didn't supply; `unit_target_point` traced it on
+2026-12-14 — see skills-frontier.md's "target point" rows). With the
 offset resolved it zeroes a 0x5c-byte block and fills the same indices the
 already-documented client-missile-spawn blocks use (`missiles.md:880`
 "Client missile spawn" family): `[0]` flag **0x521**, `[1]` the unit,
@@ -2330,9 +2459,10 @@ two stack words, `[0xb]`/`[0xc]` the last two stack words, and `[9]` the
 seventh stack word or **0x1e** (30) when it's 0 — a field not seen in any
 of the zeroed-block callers `missiles.md:880`-`995` already documents.
 `FUN_004cd540` (**make missile**, cited throughout `missiles.md`) does the
-actual spawn; its result is returned directly, untagged. Not traced:
-`FUN_004c52e0`'s own default-offset logic, and index `[9]`'s meaning
-(no caller here uses a non-zero seventh stack word).
+actual spawn; its result is returned directly, untagged. `FUN_004c52e0`'s
+default-offset logic was traced on 2026-12-14 (`unit_target_point`, see
+skills-frontier.md); still not traced: index `[9]`'s meaning (no caller here
+uses a non-zero seventh stack word).
 
 Its many callers (12 call sites, mostly `UNIT/?` and `UNIT/Monster.cpp`
 code not otherwise identified here) pass a constant row id and offset, or
@@ -2353,7 +2483,7 @@ convention and the `RET 0x1c` cleanup.
 
 Three UNIT functions clustered right after the client missile spawn
 helper above, all three called only from the already-`d2d verified`
-`FUN_004d5310` (**andycontrol0**, `shake.hpp:63`, `unit-sounds.md:479`) or
+`FUN_004d5310` (**andycontrol0**, `shake.hpp:60`, `unit-sounds.md:479`) or
 its untraced sibling `FUN_004d4f20` — both of which read a Missiles.txt
 row's own `+0x1e`/`+0x20`/`+0x58`/`+0x5c` fields the same way
 `FUN_004cc950`'s write-up (batch 9) already describes for `andycontrol0`.
@@ -2451,21 +2581,27 @@ four arguments) this binary uses throughout, confirmed against raw
 disassembly, not just the decompiler's guess (which shows it as an
 unnamed `in_EAX`):
 
-- **`FUN_004cab30`** (0x27 bytes, `004cab30`..`004cab57`, plain `RET`, no
+- **`FUN_004cab30`** (0x27 bytes, `004cab30`..`004cab56`, plain `RET`, no
   stack args): a null unit (EAX) is fatal (`FUN_00408090(0xcbb)` message,
   `FUN_00408a60`, `FUN_00681e09(-1)`, no return); otherwise returns the
-  dword at unit `+0x7c` — `structs.tsv`'s `sound_time` row.
+  dword at unit `+0x7c` — `structs.tsv`'s `sound_time` row. Measured
+  2026-12-16 and verified by `tools/emu/sound_time_get.py`
+  (sound_time_get.md).
 - **`FUN_004cab60`** (0x30 bytes, `004cab60`..`004cab90`, `RET 0x4`): same
   null-unit fatal check (message id `0xcc6`); otherwise writes its one
   stack argument to unit `+0x7c` (`sound_time`'s setter).
-- **`FUN_004cab90`** (0x2a bytes, `004cab90`..`004cabba`, plain `RET`):
+- **`FUN_004cab90`** (0x2a bytes, `004cab90`..`004cabb9`, plain `RET`):
   same fatal check (id `0xcd1`); returns the dword at unit `+0x80`
-  (`neutral_time`).
-- **`FUN_004cac30`** (0x33 bytes, `004cac30`..`004cac63`, `RET 0x4`): same
+  (`neutral_time`). Measured 2026-12-16 and verified by
+  `tools/emu/neutral_time_get.py` (neutral_time_get.md).
+- **`FUN_004cac30`** (0x33 bytes, `004cac30`..`004cac62`, `RET 0x4`): same
   fatal check (id `0xcf2`); writes its stack argument to unit `+0x84`
-  (`step_time`'s setter). `structs.tsv` has no row yet for `neutral_time`'s
-  setter or `step_time`'s getter; neither was found at this address range
-  (not traced further).
+  (`step_time`'s setter). `structs.tsv` has no row yet for `step_time`'s
+  getter. Measured 2026-12-16 and verified by `tools/emu/step_time_set.py`
+  (step_time_set.md). `neutral_time`'s setter is `FUN_004cabc0`
+  (`0x4cabc0`..`0x4cabe3`, `RET 0x4`, fatal id `0xcdc`): the unit in EAX, the
+  one stack word to unit `+0x80`; measured 2026-12-14 and verified by
+  `tools/emu/neutral_time_set.py` (neutral_time_set.md).
 
 d2d: not ported as a function; no disagreement found, nothing here was
 compared against a d2d equivalent — the already-verified caller
@@ -2473,7 +2609,7 @@ compared against a d2d equivalent — the already-verified caller
 `gamedata.hpp:729`) is the one with a d2d port.
 
 Re-check: `python3 tools/ghidra/fn.py 004cab30 004cab60 004cab90
-004cac30`; disassemble `004cab30`..`004cac63` to confirm the
+004cac30`; disassemble `004cab30`..`004cac62` to confirm the
 EAX-implicit, no-ECX calling convention above.
 
 ### The unit's own list of playing sounds: `FUN_004ca900` / `FUN_004caa10` (batch 8)
@@ -2504,8 +2640,9 @@ convention (confirmed in disassembly):
   exhausted list returns 0. So `FUN_004ca900(unit, soundIndex)` answers
   "is a sound in this category already playing on this unit", returning
   the matching node data (not traced further) or 0.
-- **`FUN_004caa10`** (0x5c bytes, `004caa10`..`004caa6c`, plain `RET`;
-  ECX the unit only, no EDX): same null-unit fatal check (id `0xc2c`) as
+- **`FUN_004caa10`** (`unit_sound_nodes_stop`, 0x5c bytes,
+  `004caa10`..`004caa6c`, plain `RET`; ECX the unit only, no EDX): same
+  null-unit fatal check (id `0xc2c`) as
   `FUN_004ca900`. With a unit it walks the same `+0x78` node list; for
   each node, `FUN_004b9ca0` resolves it the same way, then
   `FUN_004818f0(resolved)` reads the Sounds.txt-shaped row's `+0x3e` byte
@@ -2517,7 +2654,9 @@ convention (confirmed in disassembly):
   traced. `structs.tsv` has no row yet for unit `+0x78`; from
   this pair it is the head of the unit's own linked list of active-sound
   nodes, distinct from the `+0x7c`/`+0x80`/`+0x84` cooldown scalars
-  above — added here as `sound_nodes`.
+  above — added here as `sound_nodes`. The walk, the gate branch and the
+  stop call are verified by `tools/emu/unit_sound_nodes_stop.py`, which hooks
+  the three callees and compares the ordered resolve/gate/stop log.
 
 Not traced: `FUN_004b9ca0`'s and `FUN_004ba790`'s own global sound-node
 format (`DAT_007c5458`'s `+4`/`+8` fields beyond "an id" and "a resolved
@@ -2536,7 +2675,7 @@ to confirm the ECX/EDX argument order above.
 `FUN_004cace0` (0x74 bytes, `004cace0`..`004cad54`, plain `RET`, no stack
 args) sits right after the sound cluster above and is the only caller's
 dependency of `FUN_004cadb0` (already `d2d verified`:
-`fight.hpp:469`, `sound_ids.hpp:118,122`, `unit-sounds.md:252,256`), which
+`fight.hpp:469`, `sound_ids.hpp:110,122`, `unit-sounds.md:252,256`), which
 calls it in a loop over near rooms when its own room lookup misses. Its
 three arguments are register-passed in the same EAX/EDX/ECX order as the
 getters above (confirmed in disassembly): **EAX** a y subtile, **EDX** the
@@ -2574,18 +2713,18 @@ and a value under 0xe (14) returns the dword at `DAT_00727ed8 + (EDX &
 0xf) * 8`; 0xe or above is fatal too (message `0xb60`). `0x727ed8` is the
 8-byte `{sound, frames}` table "The swing, FUN_004cb6a0" already names
 (`unit-sounds.md:51`, ported whole as `kSwing` in
-`components/rules/sound_ids.hpp:52`) — this function returns only the
+`components/rules/sound/sound_ids.hpp:49`) — this function returns only the
 `sound` half of the pair, given the hit class directly rather than
 computing it. Its three callers (`FUN_004c6140` Skills.cpp's skill-start
 dispatcher, ported; `FUN_004c7d50`, `FUN_004c8ed0`, `FUN_004f4c20`, all
 `SKILLS` module) each call `FUN_00623c20` (the weapon's hit class,
-`sound_ids.hpp:51`) immediately before, then feed this function's result
+`sound_ids.cpp:18`) immediately before, then feed this function's result
 as the sound id into `FUN_004b9a00` (queue a Sounds.txt row,
 `unit-sounds.md:17`) — the `weaponsnd` swing play `unit-sounds.md:138`
 already describes as reading "the 0x727ed8 table".
 
 d2d: the `0x727ed8` table itself is already ported as `kSwing`
-(`sound_ids.hpp:52`); this accessor (an index into the table's `sound`
+(`sound_ids.hpp:49`); this accessor (an index into the table's `sound`
 field alone, with a redundant unit-null check) has no separate d2d
 function and nothing here disagrees with `kSwing`'s contents.
 
@@ -2597,7 +2736,7 @@ Re-check: `python3 tools/ghidra/fn.py 004ca4c0 004c6140`; disassemble
 Two UNIT functions a short distance after batch 8's sound-node pair,
 both gated on `FUN_004ca320` (**GetSndUnitType**, `unit-sounds.md:38`)
 returning 1 (monster) and then `d2d_uniques_boss_sound(unit)`
-(`components/rules/uniques.hpp:196`, already ported) returning a non-null
+(`components/rules/monsters/uniques.cpp:112`, already ported) returning a non-null
 MonSounds.txt row pointer (0x94-byte stride, confirmed via that function's
 own tail calls `FUN_00656f90`/`FUN_00656fc0`, which compute `row * 0x94 +
 DAT_0096c6b4`):
@@ -2627,7 +2766,9 @@ DAT_0096c6b4`):
   EAX-implicit) to the current tick and updates `DAT_007c88bc` to it too.
   So this is "play the boss unique's ambient sound, throttled to once
   every 4+ ticks globally", with `FUN_004cb190` above as its stop
-  counterpart.
+  counterpart. Verified against stock game.exe by
+  `tools/emu/boss_unique_ambient_sound.py` on 2026-12-14 (names.tsv
+  `boss_unique_ambient_sound`).
 
 Not traced: the MonSounds.txt row's own field layout beyond the `0x94`
 stride and the five fields read here (`+0x44`, `+0x48`, `+0x4c`, `+0x50`,
@@ -2660,7 +2801,7 @@ above also make):
   `unit-sounds.md:38`) as an objects.txt id, bound-checked under 0x23d
   (else fatal, id `0x1213`); if `DAT_007295f8[id]` (the per-object sound
   record "Objects (0x7295f8)" names, `unit-sounds.md:369`, dumped whole
-  as `kObjectSounds` in `components/rules/object_sounds.hpp`) is set, call
+  as `kObjectSounds` in `components/rules/sound/object_sounds.hpp`) is set, call
   `FUN_004822b0(record->modes[i], EDX)` for all eight of its `modes`
   entries.
 
@@ -2703,7 +2844,7 @@ on the branch that needs it, at `+0x96`, a signed 16-bit field):
   default: 1.
 
 Its only caller, `FUN_004d5310` (`andycontrol0`, client function 29,
-already `d2d verified`: `components/rules/shake.hpp:63`,
+already `d2d verified`: `components/rules/world/shake.hpp:60`,
 `unit-sounds.md:570`, with a committed oracle,
 `tools/emu/shake.py`/`tests/quake_control_cases.inc`), passes the
 MissileTypeTxt-shaped record it already holds (stride `0x1a4`,
@@ -2777,6 +2918,13 @@ d2d: the server rules these mirror are ported (`Fight::boss_events`, see
 below); the client dispatch table itself is not (d2d renders its own
 effects). No disagreement found.
 
+`tools/emu/monster_mod_slot_call.py` runs `FUN_004add90` in stock game.exe with
+the table filled by recorder stubs and checks the ordered calls (index, ECX,
+EDX and the pushed flag), EAX and the stack against the reading above.
+`cd tools/emu && .venv/bin/python monster_mod_slot_call.py --exe
+/path/to/game.exe --mutation-check` prints the case and caught-mutation totals
+(run 2026-12-15).
+
 Not traced: the other table entries; when slots 0, 1 and 3 run in play;
 what gating, if any, limits slot 2 on a dead unit per tick.
 
@@ -2828,6 +2976,12 @@ ECX unit / EDX mod id / stack unique flag, `RET 4`. Each calls
 when the unit is null **or** its mode (`+0x10`) is 0 (dead), on frame 4.
 Missile makers: `FUN_004cdb40` / `FUN_004cdba0` (ECX unit, EDX missile id,
 stack x, y, skill, level); the difference between the two was not traced.
+The default-point wrapper `FUN_004c5420` (`missile_make_default_point`): ECX the unit, EDX
+the missile id, stack the skill and the level (`RET 0x8`); it fills x and y with
+`unit_target_point` (`FUN_004c52e0`), answers 0 when that answer or either offset is zero and
+otherwise returns the maker's answer untagged. Sixteen call sites in fourteen functions
+(XrefsTo 2026-12-17), among them `d2d_throne_entry_check`, `d2d_skill_client_start` and
+`d2d_client_skill_missile_short`. **Verified**: `tools/emu/missile_make_default_point.py --mutation-check`.
 
 - **`FUN_004ad0c0`** (mod 31, 0xd7 bytes): five missile id `0x52` at
   `(x, y)`, `(x+1, y+1)`, `(x+1, y-1)`, `(x-1, y+1)`, `(x-1, y-1)`, skill
@@ -2855,7 +3009,7 @@ stack x, y, skill, level); the difference between the two was not traced.
   makes missile 0x1ab (`suicidefireexplode`) at level 1, value 2 or more
   makes 0x1ac (`suicideiceexplode`) at level 1, and also, whatever the value
   (0 or less included), missile 0x1aa (`suicidecorpseexplode`) is made at
-  its spot. The server (`monsters.md`, `deaths.cpp:234`) picks only one of
+  its spot. The server (`monsters.md`, `deaths.cpp:238`) picks only one of
   the three; the client adds the corpse one in addition. A visual-only
   difference between halves, nothing for d2d to change.
 
@@ -3021,16 +3175,27 @@ Re-check: `python3 tools/ghidra/fn.py 004adce0 004add80 004ae3c0`; disassemble
   Ghidra's `CheckCatapultFiringPosition` is a lead; the class numbers
   are as read.
 - **`FUN_004aed30`** (0x97 bytes, `004aed30`..`004aedc6`, fastcall ECX
-  unit, plain `RET`): null returns. In order: `FUN_0046ec10` (ECX the
+  unit, plain `RET`; named `client_unit_free` in names.tsv): null returns.
+  In order: `FUN_0046ec10` (ECX the
   unit), `FUN_00466cb0(unit, 1)`, free the inventory (`FUN_0063ac40` on
   `+0x60`, then `+0x60 = 0`); when the global act pointer `0x7a0634` is set:
   `FUN_00649f50`, `FUN_0064c370` (path collision and room removal) and
   `FUN_00464930(unit)`; free the path (`FUN_00648460(0, +0x2c)`, `+0x2c =
   0`); swap the light map (`FUN_00643a00(unit, 0)`) and free a returned
-  one with `FUN_004743d0`; for a monster with monster data whose `+0x2c`
-  pointer is set, free that block (`FUN_0040b3c0` with the string at
+  one with `FUN_004743d0`; last, when the type word at `+0` is 1 and the
+  monster data pointer at `+0x14` holds a nonzero dword at its own `+0x2c`,
+  report that block (`FUN_0040b3c0` with the string at
   `0x6da5c8`, `".\UNIT\Monster.cpp"`, line `0x66`) and zero it. Single
   caller `FUN_00465870` (`FreeAny`) at `00465903`.
+  `Disasm 0x4aed30..0x4aedc6` on 2026-12-14 confirmed the order above,
+  including the type-word test that the first pass of this note left out;
+  `XrefsTo 0x4aed30` on 2026-12-14 lists the one call and `DumpBytes
+  0x6da5c8` reads `.\UNIT\Monster.cpp`. `tools/emu/client_unit_free.py`
+  stubs every callee, controls the act pointer and the unit words, and its
+  `--mutation-check` catches five defects (`act_gate_inverted`,
+  `inv_word_kept`, `sound_free_unconditional`, `err_line_off_by_one`,
+  `path_args_swapped`; run 2026-12-14: `cd tools/emu && .venv/bin/python
+  client_unit_free.py --exe /path/to/game.exe --mutation-check`).
 
 d2d: not ported; d2d has no client unit pool.
 
@@ -3092,8 +3257,12 @@ only throttled caller).
 
 Not traced: which MonStats2 column `+0x11d` is, stat 0x8c's row in
 ItemStatCost, missile 0x12's row. d2d: no equivalent (`git grep` finds no
-blood-trail code); not ported. Cited, not oracle-checked: the function
-needs rooms, collision and the missile allocator.
+blood-trail code); not ported. **Verified**: `tools/emu/blood_trail.py` runs
+`004af890` for real, with the eight calls it makes hooked (the stat 0x8c read,
+the path-velocity test, the direction byte, the room, the two path
+coordinates, the collision-mask test and the missile spawn), the unit, its
+path and a fake excel block owned by the oracle; the planted model defects are
+each caught by a mismatch.
 
 Re-check: `python3 tools/ghidra/fn.py 004af890`; disassemble `004af890`..
 `004afb5b`; read 32 bytes at `006da610` and `006da5f0`.
@@ -3132,6 +3301,17 @@ reverse-playing animation) but no collision swap on dive/surface was
 checked. Not traced: which flag bits `0xe` at `+0xc4` are (the decompile
 names them valid-target / can-be-attacked / targetable), the particle
 setters' fields.
+
+Checked against stock 1.14d (2026-12-18) in two layers. The oracle
+`tools/emu/monster_burrow_swap.py` runs `004afce0` for real with the thirteen
+callees hooked and a fake unit, path, room and particle owned by the rig; it
+observes the ordered calls and the unit's flags word, but not cell reads. The
+disassembly shows the cell is read once per grid pair, so twice per branch,
+with the y read before the x read both times; the static-path read of types 2,
+4 and 5 has no null check (`004afd1b`, `004afd45`, `004afe60`, `004afec9`,
+`004afef3`), where the `FUN_00648900` / `FUN_006488c0` route does; and the
+surfacing branch reaches `FUN_004da690` straight away, with the `FUN_004da000`
+allocation belonging to the dive only (`004afde8` versus `004aff2c`).
 
 Re-check: `python3 tools/ghidra/fn.py 004afce0 004aff60`; disassemble
 `004afce0`..`004aff58` and the two call sites.
@@ -3174,8 +3354,13 @@ x/y holding that room's despawned units, items and monsters.
   the room's level → act and its coordinates, walks the act's list while
   `room.xStart <= node.x` (so the list is sorted by x descending: an
   inference from the exit condition) and on an exact x and y match unlinks
-  the node, returns its unit and item chains, and frees the node (line
-  0xb6). No match leaves both null.
+  the node and returns its unit and item chains. The disassembly then calls
+  the memory free wrapper (line 0xb6) with the matched node still in **EDX**
+  and the pool pointer at game+0x1c — the pool `FUN_00541d20` allocates its
+  nodes from — in **ECX**; the wrapper saves EDX and hands its address to
+  the freer at `0x409ab0`, the same convention `FUN_00543080` uses to free
+  each record and node. No match leaves both null.
+  Verified by `inactive_node_remove_by_room.py` (2026-12-16).
 - `FUN_00541ac0` (`RestoreInactiveItemList`; **EBX** game, stack room,
   **EAX** chain, `RET 4`): per record, restores the item unless its
   despawn timer is nonzero and already passed (`timer != 0 && frame >
@@ -3188,9 +3373,14 @@ x/y holding that room's despawned units, items and monsters.
   otherwise looks up the inactive node for (act, x, y) and returns 1 for a
   monster record of that class with type-flag bit 4; else 0. The act comes
   from the *argument* room's level, not the found room.
-- `FUN_00543080` (`FreeAllInactiveLists`; fastcall ECX game): for each of
-  the 5 acts frees every node's unit chain (line 0x29a), item chain
-  (0x2a4), monster list (`FreeInactiveMonsterList`) and the node (0x2ab).
+- `FUN_00543080` (`FreeAllInactiveLists`; fastcall ECX game): for the list
+  of each of the 5 acts frees the item chain at node +0x10 (records linked
+  through +0x30, line 0x29a), then the unit chain at node +8 (linked
+  through +0, line 0x2a4), then runs `FreeInactiveMonsterList`
+  (`FUN_00541cd0`, the node in EAX, its list at node +0xc) and finally frees
+  the node itself (line 0x2ab). Each free goes through the free wrapper
+  `0x40b480` with the pool at game+0x1c in ECX and the target in EDX.
+  Verified by `inactive_unit_lists_free.py` (2026-12-16).
 
 Not traced: the record layouts beyond the offsets the decompile uses, the
 callers of `FUN_005429b0`.
@@ -3220,7 +3410,11 @@ callers of `FUN_005429b0`.
   unit / type >= 6 raise 0x3ac / 0x3ad. A player first clears its
   interaction; players, monsters, objects and missiles remove their path
   collision; all types then leave the room (skipped when the flag is set)
-  and the clients are notified.
+  and the clients are notified. Verified against the disassembly
+  (`unlink_unit_from_room`, tools/emu/unlink_unit_from_room.py): type 0 runs
+  `FUN_00555500` before `FUN_00649f50`, types 1..3 run the collision removal
+  alone via the four-entry jump table at `0x5555ec`, types 4 and 5 skip both,
+  and the flag word gates only `FUN_0064c370` before `unit_hash_unlink`.
 
 Not traced: the event kinds' consumers, `FUN_00553c70`'s callers' reasons.
 
@@ -3268,27 +3462,59 @@ Not traced: the callers' item flag meanings, which NPC each class id is.
   subindex = a MonType id) and, for each entry whose subindex is
   equivalent to the target's type by the same matrix bit as above (row =
   target's type), adds its value to the damage struct's `dwEnDmgPct`.
-- `FUN_0057d8a0` (**EBX** attacker, **EDI** defender, stack to-hit pointer,
-  stack AC pointer): (1) stat 0x73 (`item_ignoretargetac`) nonzero and the
-  defender a monster that is not monster-type 10, not a boss and not a
-  merc: AC = 0. (2) stat `item_fractionaltargetac` percent `p > 0`: halved
-  (integer) against players, bosses, monster-type 2 and mercs, forced
-  to 0 if below 1, capped at 100, then AC -= `D2ApplyPercent(AC, p, 100)`.
-  (3) `item_demon_tohit` added to the to-hit if the defender is a demon;
-  `item_undead_tohit` likewise for undead. The three stat ids other than
-  0x73 are the decompile's names; their numbers were not read.
+- `FUN_0057d8a0` (**EBX** attacker, **EDI** defender, the stack the attack
+  rating's address then the defense's, `RET 8`; stats read with
+  `FUN_00625500(attacker, id, 0)`), in this order:
+  1. stat 0x73 (115, `item_ignoretargetac`) nonzero (`0057d8ad`, so a
+     negative value counts too) and the defender a monster (type 1) that
+     is not a champion, unique or superunique (`FUN_005a0180(defender,
+     10)`: monster data `+0x16 & 10`; a champion carries 1 | 4 | 8, a unique
+     1 | 8, a superunique 2, per `crush_divisor`'s note in units.hpp), not
+     a MonStats boss (`FUN_0063e9f0(0, defender)`: `+0xc & 0x40`) and not a
+     hireling class (`FUN_0063ee90`: 0x10f, 0x152, 0x167, 0x230, 0x231):
+     defense = 0.
+  2. stat 0x74 (116, `item_fractionaltargetac`) `p > 0` (`JLE` at
+     `0057d8f7`): halved toward zero (`CDQ; SUB; SAR`, `0057d92e`) against a
+     player (type 0) and against a monster that is a boss, a superunique
+     (`FUN_005a0180(defender, 2)`) or a hireling; then 0 when not above 0
+     (`SETLE`, `0057d939`), at most 100; defense -= `FUN_00483360(defense,
+     p, 100)` (the MulDiv), a 32-bit `SUB`.
+  3. stat 0x7b (123, `item_demon_tohit`) nonzero and the defender a demon
+     (`FUN_0063e940`: MonStats `+0xd & 0x20`): added to the attack rating
+     (`ADD [EAX], ESI`, `0057d97f`, wrapping).
+  4. stat 0x7c (124, `item_undead_tohit`) nonzero and the defender undead
+     (`FUN_0063e990`: `+0xd & 8` or `& 0x10`): added the same way.
+  The four ids are ItemStatCost.txt's rows 115, 116, 123, 124 (read in
+  1.14d's MPQ); Properties.txt `ignore-ac`, `reduce-ac`, `att-demon` and
+  `att-undead` give them, on uniques, set items, runewords and affixes.
+  `FUN_0057d9b0` (the to-hit roll) calls it only for a player attacker,
+  after the rating (`FUN_00622560`) and the defense (`FUN_006223f0` plus
+  stat 0x21 or 0x20) and before the rating's % (119, the mastery's, the
+  skill's and stat 0xb3 by MonType through `FUN_0057a830`), so the demon
+  and undead points take that %.
 - Callers: `FUN_0057a830` ← `0057d9b0`, `005a89a0`; `FUN_0057d8a0` ←
   `0057d9b0`; `FUN_0057b6a0` ← `0057b7d0`.
 
-d2d: `git grep` finds no `ignoretargetac`, `fractionaltargetac`,
-`demon_tohit` or `undead_tohit` in `components/` or `apps/`, so item
-ignore-target-AC / to-hit-vs-demon items have no d2d rule; **not checked
-whether d2d reads those stats under another name**. Not traced: monster
-type codes 2 and 10, the 0xb4 stat's row.
+d2d: `rules::target_defense` (components/rules/combat/combat.cpp) is
+`FUN_0057d8a0`, in its 32-bit math, with stats 115, 116, 123 and 124 on the
+Fighter; `rules::player_to_hit` runs it before the rating's % for each
+player to-hit roll (`player_blow`, a missile's `to_hit` roll in
+`Fight`'s missile hit). `Monster::target` fills the Target's boss,
+superunique and hireling. A hireling attacker (type 1) takes the other
+branch of `FUN_0057d9b0`, so `Fight::merc_fighter` zeroes the four stats
+its gear sums give it (tests/game/test_merc_hits.cpp). Oracle `tools/emu/target_ac.py` (20000 cases, all
+of `FUN_0057d8a0` reached), fixture `tests/target_ac_cases.inc`.
+Stats 0xb3 / 0xb4 (179 `attack_vs_montype`, 180 `damage_vs_montype`, the
+`FUN_0057a830` / `FUN_0057b6a0` terms) come only from Properties.txt
+`att-mon%` / `dmg-mon%`, which no row of UniqueItems, SetItems, Sets,
+Runes, MagicPrefix, MagicSuffix, Automagic, Gems or QualityItems uses, so
+stock data never sets them; d2d leaves both out.
 
-Re-check: `python3 tools/ghidra/fn.py 0057a830 0057b6a0 0057d8a0`; disassemble
-`0057b6a0`..`0057b710` (target in EAX, `MonType` at `+0x1c`) and
-`0057d8a0`..`0057d8c0` (stat 0x73 on EBX).
+Re-check: `python3 tools/ghidra/fn.py 0057a830 0057b6a0 0057d8a0 0057d9b0`;
+disassemble `0057b6a0`..`0057b710` (target in EAX, `MonType` at `+0x1c`) and
+`0057d8a0`..`0057d9a2`; `cd tools/emu && uv run python target_ac.py gen 20000
+1 > c.tsv && uv run python target_ac.py game c.tsv > g.txt &&
+../../build/tests/test_target_ac g.txt | diff g.txt -`.
 
 ### Client player and unit helpers: `FUN_00460d50`, `FUN_00460de0`, `FUN_00461010`, `FUN_004611f0`, `FUN_004619e0`, `FUN_00461ac0`, `FUN_00462370`, `FUN_00463810`, `FUN_00463180`, `FUN_00464420`, `FUN_004644e0`, `FUN_00464600`, `FUN_00465420`, `FUN_00465bf0`, `FUN_00465f20` (batch 24)
 
@@ -3376,7 +3602,10 @@ is null.
   modes 1, 2, 3, 5, 6 and above 0x13 return 1; mode 0xd returns 0 for
   class 3, 0xe for class 6; modes 0xf and 0x10 return 0 for classes 4, 5
   and 6; mode 0x12 returns `FUN_004645b0(skill)`'s result. Callers:
-  `0x4629a0`, `0x462a20`, `0x462ba0`, `0x462c20`.
+  `0x4629a0`, `0x462a20`, `0x462ba0`, `0x462c20`: each drops the click (no
+  `FUN_004625b0`) on 0. Run for real: `tools/emu/press_gate.py` (every mode
+  0..0x15 x class x hand item x unit type, SQ's seqinput against frames);
+  d2d: `rules::press_goes`.
 - `FUN_00465420` (fastcall ECX x, EDX y, plain RET; the client room finder):
   returns null when both are 0. With `pPlayerUnit` non-null: takes the
   player's room (`0x620bb0`) and `FUN_00463740(room, x, y)`; a non-null result
@@ -3429,11 +3658,10 @@ Re-check: disassemble `00461a70`..`00461aa2` (ESI/EDI set at `0x461a90`..`0x461a
 The three functions read a byte of the 0x23c-byte Skills row (`id * 0x23c + [tables + 0xb98]`, count at `[tables + 0xba0]`, `tables` = `[0x744304]`) against a mask loaded from the dword array at `0x6ce268`. `read_memory` at `0x6ce268` gives the dwords 1, 2, 4, 8, so `0x6ce268` = 1, `0x6ce26c` = 2, `0x6ce270` = 4.
 
 - `FUN_00462560` (**EAX** skill node, plain `RET`): 0 for a null node; skill id from `FUN_00643ce0(node, "UNIT\Player.cpp", 0x75a)`; row byte `+5` and mask 1 (`0x6ce268`). Out-of-range id leaves the row pointer 0 and the following `TEST [EAX+5]` dereferences null (no row null check; `0x462594`..`0x46259c`). Only caller `FUN_004625b0`.
-- `FUN_00464ec0` (**ECX** unit, **EDX** params pointer, plain `RET`): 0 if either is null, or if the unit's type is nonzero and `params[0]` is not 1. Takes the left skill (`FUN_00620190`) and the right skill (`FUN_006201d0`); each gets its id through `FUN_00643ce0(..., "UNIT\CUnit.cpp", 0xb4a / 0xb55)` and its row through `FUN_0045c4b0`; the flag is row byte `+7` & mask 2 (`0x6ce26c`). If either hand has it, returns `FUN_00479150(params[3]) == unit[+0xc]` (the id owner of that roster entry equals the unit's id); else 0.
-- `FUN_00464f70` (same registers): same guards but the unit-type test is "nonzero type and `params[0]` not 0 and not 1 gives 0". Row byte `+7` & mask 4 (`0x6ce270`), the skill row is bounds-checked inline here (`0x464fbc`..`0x464fc8`). If neither hand has the flag, 0. Target id = `params[3]`; when `params[0] == 1` it is replaced by `FUN_00479150(params[3])` and 0xffffffff gives 0 (`0x465035`..). Returns the result of the call after `0x46503f` (not read past that point; the decompiler names it a same-party roster check, a lead).
-- Names of the two Skills columns at `+7` bit 1 and bit 2: not traced.
+- `FUN_00464ec0` (**ECX** local unit, **EDX** target unit, plain `RET`): 0 if either is null, or if the local unit is non-player and the target is not a monster. Takes the local unit's left skill (`FUN_00620190`) and right skill (`FUN_006201d0`); each gets its id through `FUN_00643ce0(..., "UNIT\CUnit.cpp", 0xb4a / 0xb55)` and its row through `FUN_0045c4b0`; the flag is row byte `+7` & mask 2 (`TargetPet`). If either hand has it, returns `FUN_00479150(target id) == local id`; a player target has no owner mapping and fails.
+- `FUN_00464f70` (same registers): 0 when the local unit is non-player and the target is neither player nor monster. Row byte `+7` & mask 4 is `TargetAlly`; the skill row is bounds-checked inline (`0x464fbc`..`0x464fc8`). If neither hand has it, 0. A monster target's id is replaced by `FUN_00479150(target id)`, with `0xffffffff` rejected; a player target keeps its id. `FUN_0047a520(local id, target/owner id)` looks up both roster records and returns 1 exactly when their party words at `+0x22` are equal and not `0xffff`.
 
-d2d: no match for these addresses in `components/` or `apps/`. Not traced: the end of `FUN_00464f70` past `0x46503f`; callers of the two cursor-exception functions beyond `cursor-units.md`.
+d2d: `client::skill_cursor_exception` and `add_near_players` apply the owner and party passes in `ClientSession::near_pick`; see cursor-units.md. `tools/emu/player_cursor_exceptions.py` runs both functions with synthetic Skills rows and rosters.
 
 Re-check: disassemble `00462560`..`004625a9` and `00464ec0`..`0046503f`; `read_memory 006ce268 16`.
 
@@ -3450,9 +3678,9 @@ Re-check: disassemble `00464d20`..`00464d89` and `00464d90`..`00464e0f`.
 
 **ECX** unit, **EDX** overlay id, stack duration, `RET 4`. A null unit does nothing. Calls `FUN_00470390` with (type, duration, ...) = (1, duration) when the duration is positive, else (2, 0); ECX/EDX are not reloaded, so the unit and overlay id pass through. Then overlay id 0x97 calls `FUN_004b9a00(unit, sound 0x18c)` and id 0x98 calls it with 0x18d (the decompiler's overlay names steallife / stealmana are leads; the ids and sound numbers are from the disassembly at `0x464e7c`..`0x464eab`). Caller `FUN_004aff60`; opcode 0x11 handler is listed in `net-packets.md`.
 
-d2d: no match in `components/` or `apps/`. Not traced: `FUN_004b9a00`'s argument meanings and the overlay table rows 0x97 and 0x98.
+d2d: no match in `components/` or `apps/`. `FUN_004b9a00` queues a Sounds.txt row (sound ECX, unit EDX, delay on; unit-sounds.md:21), so 0x18c / 0x18d are Sounds.txt rows; the overlay table rows 0x97 and 0x98 stay untraced. **Verified**: `tools/emu/unit_overlay_play.py --mutation-check` (2026-12-17, 13 planted defects caught); XrefsTo measured five call sites, the five in `FUN_004aff60`.
 
-Re-check: disassemble `00464e50`..`00464eb3`.
+Re-check: disassemble `00464e50`..`00464eb5`.
 
 ### Preset-unit spawners and object creation: `FUN_004667f0`, `FUN_00466820`, `FUN_00466300` (batch 23)
 
@@ -3467,6 +3695,12 @@ Re-check: disassemble `004667f0`..`0046681f`, `00466820`..`0046686e`, `00466300`
 ### Click inside an object's sprite rectangle: `FUN_00463fe0` (batch 23)
 
 **EAX** unit, **EDI** Objects row, **EBX** click x, stack click y, `RET 4`. The unit's map x and y come from the static path (`+0x2c` then `+0xc` / `+0x10`) for unit types 2, 4 and 5 (`0x463feb`..`0x464000`), otherwise `FUN_006488c0` / `FUN_00648900` on the dynamic path (0 when the path is null). `FUN_00643260` turns the pair into screen coordinates. The row's `+0x1a0` and `+0x1a4` are added as left and top, `+0x1a8` and `+0x1ac` are width and height; returns 1 when `left <= x <= left + width` and `top <= y <= top + height` (inclusive).
+
+`tools/emu/click_inside_sprite_rect.py` hooks `path_get_x`, `path_get_y` and the screen transform, seeds a
+unit, its path and an Objects row, and compares the call log, the answer, the seven registers and the
+words the function leaves with a model written from the disassembly; each planted defect diverges on one
+fixed case (25 of them on 2026-12-15).
+Run: `cd tools/emu && .venv/bin/python click_inside_sprite_rect.py --exe ../../../deps/bin/game.exe --mutation-check`
 
 d2d: no match in `components/` or `apps/`. Not traced: column names of Objects at those four offsets, callers.
 
@@ -3537,20 +3771,42 @@ argument (a unit). Returns 1 then.
 Read from memory: `0x711f50` is 7, and the table `0x711f34` holds seven
 dwords: `0`, `0x464210`, `0x464220`, `0x464230`, `0x464280`, `0x4642a0`,
 `0x464290`. So index 0 is unused (a zero byte already returns 0), indices
-1..6 are the six select procs at those addresses. Their bodies were not
-read. Ghidra's name is `SKILL_ExecuteSelectProc`; the Skills.txt column
-behind `+0x15` was not matched to a header here.
+1..6 are the six select procs at those addresses. The Skills.txt loader
+`FUN_00613f80` names byte `+0x15` `SelectProc`. The callbacks, in table
+order, are:
+
+- 1 (`0x464210`) calls `FUN_00645680`: a type-1 unit in mode `0xc`, with no
+  `FUN_0063a770` hidden/dead state and MonStats2 `corpseSel` (bit 7).
+- 2 (`0x464220`) calls `FUN_00645510(unit, 0)`: proc 1 plus nonzero MonStats
+  `Velocity` (`+0x32`).
+- 3 (`0x464230`) first calls proc 2, then requires `FUN_004b11f0`: the
+  MonStats row has a walking mode and SwitchAI, is not a MonStats `boss`,
+  and monster-data `+0x16` has neither bit 2 nor bit 8 (no champion,
+  unique, or superunique).
+- 4 (`0x464280`) and 6 (`0x464290`) require proc 1 plus MonStats2 `soft`
+  (bit 12, through `FUN_00621f60`).
+- 5 (`0x4642a0`) is the same as proc 1.
+
+The stock Skills table uses nonzero procs on rows 70, 74, 80, 83, 95, 131,
+142, 150 and 351. The player corpse skills use proc 2 for Raise Skeleton /
+Skeletal Mage, proc 1 for Corpse / Poison Explosion, and proc 3 for Revive.
 
 Callers: `FUN_00464310` (`SKILL_CheckActiveSkillSelectProc`, cited) twice,
 at `00464337` and `0046435f`; it passes the skill id from `FUN_00643ce0`
 in EAX and its own unit on the stack.
 
-d2d: `git grep` finds no select-proc table in `components/` or `apps/`; how
-d2d decides a skill may be selected was not compared. Not traced: the six
-procs and the column name.
+d2d: `client::corpse_cursor_takes` reads each hand's `Skill::select_proc`
+(Skills.txt `SelectProc`) and applies the traced gates in
+`ClientSession::near_pick`, procs 4 and 6 with their MonStats2 `soft`
+(`MonType::soft`). With no proc passing,
+`FUN_00466870` falls back to unit flag bit 1 (targetable), which a corpse lacks,
+so the corpse isn't taken. `tools/emu/skill_select_proc.py` runs `FUN_00464310`,
+`FUN_004642b0` and all six callbacks on synthetic records (73 cases, four
+mutation checks).
 
-Re-check: `python3 tools/ghidra/fn.py 004642b0`; disassemble
-`004642b0`..`00464303` and read dwords at `0x711f34` and `0x711f50`.
+Re-check: `python3 tools/ghidra/fn.py 004642b0 00645510 00645590 006455e0
+00645630 00645680`; disassemble `00464210`..`004642af`, and run
+`tools/emu/txt_fields.py SelectProc --all`.
 
 ### The client unit lists: idle message, placing, allegiance, tick: `FUN_00463b80`, `FUN_00463bc0`, `FUN_00463c00`, `FUN_00463cc0` (batch 22)
 
@@ -3592,6 +3848,11 @@ These four lie in `UNIT\Player.cpp`'s address range, client side.
   (ECX the client unit; critters.md "Thinking"), an object (type 2)
   `FUN_004bdee0`. The callback runs on the **client** twin, not on the
   list's unit. Caller: `FUN_00465aa0`, which passes the list.
+  `tools/emu/unit_table_dispatch.py` hooks the three callees and the internal-error
+  trio, seeds a head array and the client chains, and compares the call log, the
+  halt and the registers with a model written from the disassembly; each planted
+  defect diverges on one fixed case (24 of them on 2026-12-15).
+  Run: `cd tools/emu && .venv/bin/python unit_table_dispatch.py --exe ../../../deps/bin/game.exe --mutation-check`
 
 d2d: no client/server twin tables exist in d2d (one shared world), so none
 of these are ported by name; `git grep` for allied-count or
@@ -3690,7 +3951,7 @@ switch: the table address `0x724de0` is entry `(0x724de0 - 0x724d78) / 4 =
 `FUN_00644340(FUN_006439f0(unit, 0xb8), 4)` (skill by id, then mode 4,
 which that function accepts only up to 0x20). A monster without the unique
 bit does not get the client-side `0xb8` skill from this handler, whatever the
-mod list says. `components/game/ai.cpp:687` already names skill `0xb8` as
+mod list says. `components/game/ai.cpp:689` already names skill `0xb8` as
 MonTeleport.
 
 d2d: renders its own effects, so the client skill row is not mirrored; the
@@ -3853,8 +4114,15 @@ disassemble `004d1826`..`004d187a`, `004d1be4`..`004d1d58` (the loop) and
   `FUN_00464930` (the decompiler: FreeLightMap, not read); else a tail
   jump to `FUN_004d30c0`.
 
-d2d: not ported; d2d does not run client missile callbacks. Fire Wall's
-look is d2d's own.
+d2d: slot 5 is `rules::ground_fire_frame` (world_view draws every client
+do 5 row with it): the data frame is the frames left at birth less the
+ticks gone, and the step after the pick is FUN_004d30c0's: with LoopAnim
+(+0x137) and SubLoop (+0x180) and more than AnimLen (+0x178) - SubStop + 1
+frames left, `FUN_00621330(unit, SubStart, SubStop)` adds the rate (+0x4c)
+and takes SubStop - SubStart off at SubStop; else `FUN_00621310` wraps at
+the length (+0x48). The jump's seed (+0x20) is not traced: d2d draws from
+the flame's spot and birth. `tests/test_ground_fire_frame.cpp`. The other
+slots are not ported; d2d does not run those client callbacks.
 
 Not traced: `FUN_004ce140` (the poison cloud scatter) and what
 `FUN_004d30c0`'s second client frame (`+0x44`) means beyond `missiles.md`;
@@ -3965,7 +4233,7 @@ line (an item-flag test, `items.md` / `act1-end.md` use it with 0x10 and
   `recalc` is non-zero, it calls `FUN_006277f0(owner, item)` (detach the
   item's stat list from the owner). If `update` is non-zero it then calls
   `FUN_006275b0(owner)`. Callers: `00462f60`, `00466cb0`.
-- **`FUN_004c1290`** (0x51 bytes, `004c1290`..`004c12e1`): **ESI** the owner,
+- **`FUN_004c1290`** (0x51 bytes, `004c1290`..`004c12e0`): **ESI** the owner,
   **EDI** the item, one stack argument, `RET 4`. If either is null or the
   owner's `+0x60` inventory is null, nothing. Else it calls
   `FUN_0063d2b0(inventory, item)` (wield bookkeeping removal), for a player
@@ -3973,8 +4241,12 @@ line (an item-flag test, `items.md` / `act1-end.md` use it with 0x10 and
   `FUN_006277f0(owner, item)` unconditionally, and finishes with
   `FUN_0046f280(owner, stack argument)` (clear layer flags: 20 / 16 / 8
   slots by unit type, nothing when the second argument is 16 or more).
-  Callers: `004c1350`, `004c2270`.
-- **`FUN_004c18b0`** (0x56 bytes, `004c18b0`..`004c1906`, plain `RET`):
+  Callers: `004c1350` (`equipment_check`) and `004c2270` (XrefsTo measured
+  2 call sites, 2026-12-17). Named `detach_item_from_owner` (names.tsv):
+  the null owner and null item guards return with EAX at the caller's value
+  while the null head guard returns the 0 it loaded into EAX first.
+  **Verified**: `tools/emu/detach_item_from_owner.py --mutation-check`.
+- **`FUN_004c18b0`** (0x56 bytes, `004c18b0`..`004c1905`, plain `RET`):
   **EAX** an item unit. A local volume dword starts at 0xc and its address
   goes to **EDI** for `FUN_004c16d0` (called with the unit in **ESI**, body
   not read here), whose return is the sound id. It queues
@@ -3982,7 +4254,10 @@ line (an item-flag test, `items.md` / `act1-end.md` use it with 0x10 and
   unit, three stack words). If the id from `FUN_004c16d0` is above 0 it
   queues `FUN_004b9a00(id, unit, volume, 0, 0)`; a non-zero return (a
   channel) is then given `FUN_004b9b50(channel, 0xb4)` (**ECX** channel,
-  **EDX** 0xb4). Callers: `004c1910`, `004c25b0`.
+  **EDX** 0xb4). Callers: `004c1910`, `004c25b0`. The name is
+  `queue_item_sound` (names.tsv); XrefsTo measured the two call sites
+  `004c1990` and `004c2638` (2026-12-17). **Verified**:
+  `tools/emu/queue_item_sound.py --mutation-check`.
 
 d2d: `git grep` finds none of the three addresses in `components/` or
 `apps/`. Not traced: `FUN_004c16d0` (how the id and volume are picked),
@@ -4002,12 +4277,16 @@ push of a line constant, `FUN_00408090`, `FUN_00408a60("", ...)` and the exit
 - **`FUN_004ca990`** (0x30 bytes, `004ca990`..`004ca9c0`): **ECX** unit, plain
   `RET`, line `0xc63`. Returns the dword at `[[unit+0x78]]` (the first sound
   node's first field), or 0 when the list is empty. Caller: `004d39c0`.
-- **`FUN_004ca9c0`** (0x48 bytes, `004ca9c0`..`004caa08`): **ECX** unit,
+- **`FUN_004ca9c0`** (0x48 bytes, `004ca9c0`..`004caa07`): **ECX** unit,
   **EDX** a flag, line `0xc2c` (the same constant the next function,
   `FUN_004caa10`, uses). Walks the list at unit `+0x78`; for each node it
   reads the key at `+0` and the next pointer at `+4` before the call, then
   calls `FUN_004ba790(key, unit, flag)` (**ECX** key, **EDX** unit, flag on
-  the stack), so a call that unlinks the node is safe. Caller: `00465870`.
+  the stack), so a call that unlinks the node is safe. Both paths return EAX 0
+  and the function stores nothing. Named `unit_sound_stop_flagged`. Caller:
+  `FUN_00465870`, four call sites `0x46589e` (flag 0), `0x4658e2`, `0x46590f`
+  and `0x46594f` (flag 1; XrefsTo 2026-12-17). **Verified**:
+  `tools/emu/unit_sound_stop_flagged.py --mutation-check`.
 - **`FUN_004caaa0`** (0x30 bytes): **EAX** unit, stack byte, `RET 4`, line
   `0xc9a`; stores the byte at unit `+0x70`.
 - **`FUN_004cab00`** (0x30 bytes): **EAX** unit, stack dword, `RET 4`, line
@@ -4094,6 +4373,26 @@ Re-check: `python3 tools/ghidra/fn.py 004dc270 004dc2b0 0055b780 0055b790`;
 disassemble `0055b790`..`0055b7d8` (the callback address is the immediate
 at `0055b79e`).
 
+### `FUN_004dc270` (`player_list_head_new`) allocates and zeroes a client list head
+
+Verified from the disassembly of `004dc270..004dc2aa`: the batch-25 bullet
+above holds, with its calls confirmed in order — `FUN_0040b380(4, 0x6db9a4,
+0x25, 0)` (the allocator's own `RET 0x8` takes the line and the extra), a null
+answer reports line `0x27` through `d2d_assert_caller_address` plus
+`FUN_00408a60(&DAT_006cc837, ...)` and exits with -1, and the fresh head is
+stored 0 and returned in EAX. The sibling free (`FUN_004dc2b0`) remains
+unverified.
+
+`tools/emu/player_list_head_new.py` hooks the allocator, the report and the
+exit and scripts the answer: a good one returns a pointer into the STUB region
+pre-filled with a sentinel (so a skipped zero shows up in the head's first
+dword), a null one walks the fatal tail. Observations are the allocation's size,
+file string, line and extra, the report's line and text, exit's code, then EAX
+and the stored dword; two fixed cases walk both answers and five planted defects
+diverge on one fixed case each.
+
+Run: `cd tools/emu && .venv/bin/python player_list_head_new.py --exe ../../../deps/bin/game.exe --mutation-check`
+
 ### Four state-table callbacks: `FUN_004d8960`, `FUN_004d9090`, `FUN_004d9360` and a tier helper `FUN_004d8a30` (batch 25)
 
 The first three are entries of the state set-callback table at `0x72a690`
@@ -4147,7 +4446,10 @@ sets bit `0x4` of the `+0xc8` flag word. It then calls `0055f590(item,
 1)`. Last it calls `0063cc70(unit +0x60, item)`, adding the item to the
 unit's update list. Callers: `FUN_00579430` at `005794dd` (EDX = the NPC's
 own inventory, `[ESI+0x60]`) and at `005794fe` (EDX = the proxy inventory
-from `00536c50`).
+from `00536c50`). The name is `npc_item_list_repair` (names.tsv); XrefsTo
+measured the two call sites `005794dd` and `005794fe`, both in
+`FUN_00579430` (2026-12-17). **Verified**:
+`tools/emu/npc_item_list_repair.py --mutation-check`.
 
 d2d: no function carries this address. Not traced: what `0055f590` returns
 and whether it tolerates a null item (the `JZ` at `00576c53` skips only the
@@ -4264,7 +4566,9 @@ Re-check: disassemble `005773d0`..`00577462`.
 `00625820(item, &out)` (Ghidra: owner lookup) and, when that returns nonzero,
 `006277f0(unit, item)` followed by `00627910(unit, item, out)`. So it
 re-applies each item's stat list to the unit. "ProcessGambleResult" is a
-guess with no support in the body.
+guess with no support in the body. Verified by
+`tools/emu/unit_reapply_item_stat_lists.py`, which pins the walk order, the
+type gate, the layer word and the detach/reattach pairs.
 
 d2d: no function carries this address (`npc-menu.md` notes it as not ported).
 Not traced: the stat-list semantics of the three callees.
@@ -4310,6 +4614,14 @@ Net-packets maps this to client packet `0x32`.
 
 d2d: no function carries this address. Not traced: what code 9 shows on the
 client.
+
+Traced as `npc_buy_relay` (2026-12-14): tools/emu/npc_buy_relay.py verifies it
+against stock game.exe with the callees hooked — a null game runs the assert /
+report block and ends it at `FUN_00681e09` (exit -1); the success branch hands the six
+stack words to `FUN_00577830` (lookup result first, then the five original
+words) and propagates its return; the failure branch reads stat `0xe` from the
+player, takes the client via `FUN_005531c0(player, 0x6e15f0)` with line `0x94c`
+on the stack and returns 1 after the packet send.
 
 Re-check: disassemble `00577f30`..`00577fd5`.
 
@@ -4418,6 +4730,11 @@ present, runs it there.
 
 d2d: no function carries this address (store logic is in `rules.hpp`). Not
 traced: the meaning of the mode values and of the `+7` byte's name.
+
+The oracle `tools/emu/npc_trade_repair.py` runs game.exe's own code with the seven
+callees hooked as recorders; it checks the branch path (null npc or record, the three
+special classes, the restock branch, mode 0 against a proxy) and that record `+0x40`
+receives the npc's guid.
 
 Re-check: disassemble `00579430`..`0057950a`.
 ### Client missile hit callbacks that scan or fan out: `FUN_004cf150`, `FUN_004d04d0`, `FUN_004d05e0` (batch 27)
@@ -4597,7 +4914,7 @@ dead code; a pointer-table use was not searched.
   signature calls the third argument `pDamage`; the disassembly shows ESI is
   the record (`ADD [ESI+0xc], EAX` at `0057b64e`). d2d's live
   demon bonus is the missile one (`FUN_005ad2f0`, `damage.demon_pct`,
-  components/rules/combat.hpp:708); the item stat 0x79 term here is not
+  components/rules/combat/combat.cpp:432); the item stat 0x79 term here is not
   in d2d, and since the function has no caller the live game may not use it
   either (the live function, `FUN_0057b7d0`, was not re-read in this pass).
 - **`FUN_0057c3e0`** (`0057c3e0`..`0057c41a`, **ECX** monster unit, one
@@ -4735,6 +5052,18 @@ right before it). Callers: set `0056d89b`, `0056d8bb`, `0056d90d`; get
 absence of a unit-type test means a non-monster unit would have its
 `unit+0x14 + 0x40` written; the callers were not checked for that.
 
+`tools/emu/necro_pet_id_set.py` verifies the setter on synthetic units and
+data blocks: a null unit is recorded asserting line `0xa32` with the empty
+string at `DAT_006cc837`, then exiting with `-1`; a valid call stores EDX at
+`+0x40` while EAX comes back pointing at the block `unit+0x14` names. Its
+mutation check plants five defects (a store at `+0x44`, a 16-bit-truncated
+value, the pointer read from `unit+0x18`, the unit returned instead of the
+data block, and the getter's line number) and requires divergence on at least
+one fixed case. The getter itself is traced at necro-pet-id-get.md with
+tools/emu/necro_pet_id_get.py (added 2026-12-17): a null unit asserts line
+`0xa3c`, the diagnostic gets the empty string and its call site, exit(-1);
+otherwise EAX returns the dword at `[[unit+0x14]+0x40]`, not that address.
+
 d2d: a `git grep` for the necro-pet and sparkly names in `components/` and
 `apps/` finds nothing. No disagreement found.
 
@@ -4856,7 +5185,10 @@ Re-check: `python3 tools/ghidra/fn.py 0055b350 0055b3a0 0055b3f0 0055b440
 - **`FUN_0055b620`** (`0055b620`..`0055b64e`, **EDX** the new player, plain
   `RET`): null unit asserts line `0x14f`; otherwise `FUN_005538d0(game, 0x55b540,
   unit)` with ECX still the game. Sole caller: `0052d5e1`
-  (`UpdateClients` in the db). ECX is not tested.
+  (`UpdateClients` in the db). ECX is not tested. Traced with
+  tools/emu/joiner_relations_broadcast.py (joiner-relations-broadcast.md,
+  added 2026-12-17): the oracle pins the three forwarded words, EAX as the
+  iterator's answer and the fatal path's line, text, site and exit code.
 - **`FUN_0055b650`** (`0055b650`..`0055b6b4`, **ECX** game, **EDX**
   player, plain `RET`): walks the player's list; for each node whose `+0xc`
   field is exactly 2 (the pending-invite value), looks the player up
@@ -4887,9 +5219,10 @@ then the item itself is freed through `FUN_00555600`. With a non-null ECX the ne
 there and the list is untouched; otherwise the record is pushed at the head of the node's item list
 (`node+8`, record `+0` = old head).
 
-Callers: only the tail of `FUN_00542e10` (`00542e30`'s item branch, game-calls.tsv). d2d: no port (no
-inactive-unit list in d2d; `git grep` of `components/` `apps/` finds none). Not traced: the byte layout
-`FUN_006313e0` writes, the `FUN_00558a10` formula, and which caller passes a non-null ECX (none found).
+Callers: only the tail of `FUN_00542e10` (`00542e30`'s item branch, game-calls.tsv). d2d: the record's
+deadline only, as an item's fresh deadline when its room is released (`World::ground_expiry_frame`;
+items-lifecycle.md "Ground items' time", which also has the `FUN_00558a10` formula); no inactive-unit list.
+Not traced: the byte layout `FUN_006313e0` writes, and which caller passes a non-null ECX (none found).
 
 Re-check: `python3 tools/ghidra/fn.py 00541b10`; disassemble `00541b19`..`00541c4c`.
 
@@ -4904,6 +5237,11 @@ list is sorted by x in descending order, and nodes with equal x but another y ar
 `create == 0` it returns the exact node or 0 (`NEG/SBB/AND`, `00541d68`..`00541d6f`); with `create != 0` and no
 exact hit it zeroes the three sub-lists, links the new node before the stop node and either behind the
 previous node or as the new act head, and returns it.
+
+`tools/emu/inactive_node_find_or_add.py` hooks the pool allocator, seeds a game block, its act head and a
+chain of nodes, and compares the call log, the words written, the answer and the registers with a model
+written from the disassembly; each planted defect diverges on one fixed case (24 of them on 2026-12-15).
+Run: `cd tools/emu && .venv/bin/python inactive_node_find_or_add.py --exe ../../../deps/bin/game.exe --mutation-check`
 
 `FUN_00541de0` (`00541de0`..`00541e19`, **ESI** room, stack `(game, create)`, `RET 8`, no result used): reads
 the room coordinates (`FUN_00619730`; x start at `[EBP-0x20]` goes to EBX, y start at `[EBP-0x1c]`), the level
@@ -4940,7 +5278,9 @@ Server side, `00542ac0`..`00542b3b`, **ECX** game, **EDX** act, plain `RET`. For
 walks the item chain (`node+8`, record `+0` next) and frees each record whose despawn word at `+4` is non-zero and
 **less than** the game frame `game+0xa8` (`CMP [EBX+0xa8], EAX; JLE` skips otherwise, `00542af9`), unlinking it from
 the chain first and freeing it with line `0x723`. A zero timer is skipped. Caller: `FUN_0052d310`
-(game-calls.tsv). d2d: no port. Not traced: the frame at which `FUN_0052d310` calls it (cadence).
+(game-calls.tsv), which runs it (after `FUN_00558b90`) for acts `0..4` whenever `game+0xa8 % 0x5dc == 0`
+(every 1,500 frames; `tools/emu/server_loop_helpers.py`). d2d: `rules::asleep_due`, the test for an item
+kept while its room is gone (items-lifecycle.md "Ground items' time"; `tools/emu/ground_expiry.py` fn 4).
 
 Re-check: `python3 tools/ghidra/fn.py 00542ac0`; disassemble `00542af0`..`00542b25`.
 
@@ -5000,6 +5340,15 @@ boss number (`+0x3c`) are written (`005422fa`..`0054231c`), so for this fresh re
 live there. `FUN_00541e20` tests the same condition after the flags are set, so a boss-6 unique's command
 arguments are restored but not saved by this path.
 
+| Function | What |
+|---|---|
+| `FUN_00541e20` | (ESI unit, EBX record, stack game; `ret 4`): the restore half of the park, traced with the save in prose above. |
+| `FUN_00541fe0` | (EAX unit, EDI record, EBX game; plain `ret`): the save half. The class record of `unit+4` comes from the table at `[0x744304]` (`+0xa78` base, `+0xa80` count, `0x1a8` per record), and a class outside it leaves the record pointer at 0, which the next read faults on. Unit flag bit 0x1a sets record `+0x4c` to `[0x7314c0]` and ORs `[0x7314c4]` into `+0x50`; bit 0x11 writes the same word again and ORs `[0x7314c8]`. The class record's monstats byte `+0xd` against `[0x6ce26c]`, `[0x6ce268]`, `[0x6ce270]` (in that order) fetches AI command 10 (`FUN_0058efa0(game, unit, 10, 0)`); its `+0xc` copies into `+0x4c` and `+0x10` into `+0x50` only when `+0xc` is not 0, and the map-AI field (`FUN_0058f000(unit)`, then `FUN_00666120` with EDI+0x24) moves whenever its first dword is not 0. Classes `0x10b` and `0xf3`, or `+0x18 & 0x800` with the word at `+0x3c` equal to 6, fetch command 10 once more and copy both arguments with no zero test. A unit of type 1 reads the class record's word at `+2` as its base id (the class itself when the record is 0); base `0x44` takes `FUN_0058ec50(unit, 3)` and base `0x21f` takes `FUN_0058ec50(unit, 1)` into `+0x4c`. Classes `0x138` and `0x137` take the monster-data byte at `+0xe` (the pointer at `unit+0x14`, 0 without one) into `+0x4c`, the last store of the run. |
+| `FUN_005421a0` | (EAX unit, stack game; `ret 4`): the caller that allocates the `0x5c` record and parks it; see the prose above. |
+
+Verified by `tools/emu/park_record_ai_save.py --mutation-check` (the save half; the class table, the two flag words and the three monstats masks are written with case values).
+
+
 `FUN_00541e20` (`00541e20`..`00541fd3`): **ESI** unit, **EBX** record, stack `game`, `RET 4`, caller
 `FUN_005424f0`. Mirror of the save: the same monstats-mask test creates command 10 with `+0xc`/`+0x10` from the
 record's `+0x4c`/`+0x50` (and `+0x14 = 0`) and hands the record's map-AI list back (`FUN_0058f000`,
@@ -5009,7 +5358,8 @@ and `0x21f` call `FUN_0058ec00(unit, 3 or 1, +0x4c)`; class `0x138` writes the b
 `0x4000000` and bit `2` sets `0x20000` again.
 
 d2d: no port (it keeps no inactive-monster list). Not traced: the `FUN_005a0180` mask meanings (decompile names are
-leads), the AI command id `10` meaning, `FUN_00544f20`'s effect, and the `FUN_005424f0` caller context.
+leads), the AI command id `10` meaning, and the `FUN_005424f0` caller context. Traced since: `FUN_00544f20`'s effect
+is quests-act3.md's carrier-release gate (verified by `tools/emu/quest_bound_carrier_release.py`).
 
 Re-check: `python3 tools/ghidra/fn.py 005421a0 00541fe0 00541e20`; disassemble `005422e5`..`0054231c` for the call order.
 
@@ -5044,3 +5394,48 @@ select the signs of fixed five-cell x and y offsets. This
 is not a random coordinate selection. The created unit type and final two
 spawn arguments are fixed at 0 and 1. The row field at `+2` and the table's
 gameplay role are not identified here.
+
+### The collision-grid cell stamp used by missiles and surfacing: `FUN_0064cb90` (batch 31)
+
+`tools/emu/room_collision_grid_word_or.py` verifies this function against
+game.exe with both lookups hooked. It takes four stack dwords (`RET 0x10`):
+the room record a0, x in a1, y in a2 and a flag word in a3 (only its low
+word reaches memory). `FUN_00463740(room, x, y)` picks the cell record for
+that point; `room_collision_grid_get` (`FUN_0061a010`) returns the grid at
+the cell's `+0x20`. From the grid fields at `+0`, `+4` and `+8` the index is
+`(y - [g+4]) * [g+8] - [g+0] + x` in 32-bit wrap, and a3's low word is ORed
+into that 16-bit cell of the array at `[g+0x20]`. No bounds check runs: a
+bad index writes wherever it lands. A null from any lookup stops the
+function; so does a null base at `[g+0x20]`, and `FUN_00463740`'s own guard
+returns 0 for a null room record, which takes the same stopping path.
+
+Callers (XrefsTo): `d2d_missile_do_stamp_then_strike` (`005ae504`, OR of
+0x40 on the missile's subtile) and two sites in `FUN_004afce0` on surfacing
+(`004afe9e` ORs 0x1000, `004aff07` ORs 0x100), both reading x/y from the
+unit type as collision.md documents for that function. The clear twin at
+`0064cbe0` (NOT then AND) is out of scope for this oracle; the sibling
+bit-setters `FUN_0064d060`..`FUN_0064de30` are described in
+unnamed-frontier.md.
+
+Re-check: `python3 tools/ghidra/fn.py 0064cb90`; disassemble
+`0064cb90`..`0064cbd7`; oracle with
+`cd tools/emu && .venv/bin/python room_collision_grid_word_or.py --exe /path/to/game.exe --mutation-check`.
+
+### The one-subtile stamp `FUN_0064caf0` (batch 31)
+
+`tools/emu/collision_cell_word_or.py` verifies this function against game.exe with both lookups
+hooked. It is the register-convention sibling of `FUN_0064cb90`: ECX the room record (inherited from
+the caller), EDI the x, EAX the y and one stack dword (`ret 0x4`) the mask, of which only the low
+word reaches memory. The point lookup gets the same three inputs as the twin — the function pushes
+its y and puts x in EDX for `FUN_00463740(room, x, y)` — and `room_collision_grid_get`
+(`FUN_0061a010`) returns that cell's grid. The index is `(y - [g+4]) * [g+8] - [g+0] + x` in 32-bit
+wrap and the mask word is ORed into word `index` of the array at `[g+0x20]`, with no bounds check: a
+negative index writes below the array. A zero from the point lookup, a zero grid, or a null base
+stops the function; the first two leave EAX 0 and the null base leaves EAX on the grid record, while
+the write path leaves EAX on the cell address.
+
+Its caller `FUN_0064de30` (`grid_set_footprint_bits`) takes this branch for a 1 x 1 footprint and
+`FUN_0064d060` for any other size (see "An object's footprint" above).
+
+Re-check: disassemble `0064caf0`..`0064cb2e`; oracle with
+`cd tools/emu && .venv/bin/python collision_cell_word_or.py --exe /path/to/game.exe --mutation-check`.

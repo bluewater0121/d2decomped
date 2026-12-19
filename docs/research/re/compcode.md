@@ -136,6 +136,119 @@ tokens the real tables hold is not checked; the fatal exit is intercepted;
 a null token-line record (index past the table) would fault in game.exe and
 is not run.
 
+### The resolver: `FUN_0064f060` (batch 20)
+
+`FUN_0064f060(unit, type, class, mode, inventory, &index)` (0x318 bytes,
+`0064f060`..`0064f378`, `ret 0x18`) answers a weapon-class token dword and
+stores the weapon-class ID in the index cell through `&index`. The stock
+thirteen-entry token table maps `"1hs "` to 2
+(`tools/emu/weapon_class_from_token.py`). Verified by
+`tools/emu/weapon_class_resolve.py` (2026-12-18): its twelve callees are
+hooked and logged, and the rig owns the unit, the inventory, two item blocks,
+a MonStats2 row, the MonStats rows behind a fake table at `0x744304` and the
+index cell, which starts at a sentinel. Its `FUN_0064f020` hook answers
+fixed pointers (0x1107 for `"1hs "`), so the oracle checks that the resolver
+propagates the hook result, not the stock token mapping.
+
+- **Type 0, the player.** The component scan reads the inventory's slots 4 and
+  5 through `FUN_0063bde0` and keeps an item that passes `FUN_0062a4e0`; a
+  usable slot-4 item that is not item type 4 answers 0 and leaves the index
+  cell alone, and `FUN_00628660` gives the component byte of the item kept.
+  The MonStats row is `class * 0xc4 + [[0x744304]+0xbc4]` while the class sits
+  inside `[[0x744304]+0xbc8]`, and its `+0x4c` answers when the mode is 0 or
+  0x11, no item is kept, or the component is outside 5 and 6. The class-4 and
+  class-6 blocks run after that gate: both classes refetch slots 4 and 5 with
+  `FUN_0063bde0` and keep each item through `FUN_0062a4e0`. Class 4 requires
+  both items to pass `FUN_00629bb0(item, 0x2d)`, maps the item returned by
+  `FUN_0063bef0(inventory)` when nonzero (otherwise slot 4, after calling
+  `FUN_0063d1d0(inventory, slot4)`) with `FUN_00629fe0`, stores that first
+  mapping in the inventory argument slot `[EBP+0x18]`, and maps the other item
+  of that pair (slot 5 when the first was slot 4, else slot 4); it answers
+  `1js ` for mappings (2, 3), `1jt ` for (3, 3), `1st ` for (3, 2) and
+  `1ss ` otherwise. Class 6 requires the same two `FUN_00629bb0(item, 0x2d)`
+  passes and answers `ht2 `. If either check fails (or the class is other than
+  4 or 6), the fallback at 0x64f312 calls `FUN_0063d340([EBP+8], [EBP+0x18])` —
+  the inventory pointer, because the class-4 path reaches the fallback only
+  before it stores a mapping, while a successful pair stores the mapping and
+  returns its token — and answers the token from `FUN_00628530` when it
+  returns 2, else from `FUN_00628500`, each through `FUN_0064f020`. A class
+  that put the row at 0 still reads its `+0x4c`, so it faults in game.exe.
+- **Type 1, the monster.** `FUN_00451fe0(class)` is a MonStats2 row (plain
+  `RET`, ECX the class); a null row answers `hth `. Modes 0 and 0xc test
+  row `+0x6` against the byte at `0x6ce268` (shipped as 1) and take `hth ` when
+  the bit is clear; otherwise row `+0x10` answers.
+- **Type 2** answers `hth `; any other type writes 0 into the index cell and
+  answers 0.
+- The token lookup `FUN_0064f020` is `weapon_class_from_token` (names.tsv),
+  one stack word over the thirteen-entry table at `0x6eb748`.
+
+Re-check: `python3 tools/ghidra/fn.py 0064f060`; disassemble
+`0064f060`..`0064f378`.
+
+## Disguise: `FUN_00645270`, `FUN_00645190`
+
+The state transform above. **`FUN_00645270(unit, &type, &class, &mode, 2
+unread)`** (stdcall, `ret 0x18`) changes nothing for a null unit or one
+without `+0xc8` bit 3. It walks the disguise list (data tables `+0x17c`, a
+short count at `+0x180`) in order and asks `FUN_00639df0(unit, state)` for
+each. The first held state that is a row (id < `+0xc4`) with States.txt
+gfxtype (`+0x2d`) 1 or 2 decides; a held state of another gfxtype doesn't
+stop the walk:
+
+- gfxtype 1: type 1 (a monster), class = gfxclass (`+0x2e`, signed); a
+  player's mode becomes `FUN_00645190(mode, gfxclass)`.
+- gfxtype 2: type 0 (a player), class = gfxclass; a monster's mode becomes
+  `0x6eb308[mode]`, except gfxclass 6 (the Assassin) in A1 (4), which is
+  KK (12).
+
+Either keeps a unit that is already that type in its own mode.
+
+**The list.** `FUN_00618100` (States.txt's load) builds it with
+`FUN_00611dc0(0x96bdac, 0x96bdb0, 0x10)`: every row whose flags at `+0x10`
+have bit 16. The column descriptor at `0x6183d5` names that bit `disguise`.
+In 1.14d's States.txt: dopplezon, valkyrie (gfxtype 2, class 0),
+shadowwarrior (2, 6), wolf (1, MonStats 430 `40`), bear (1, 431 `TG`),
+monsterset (1, 135) and delerium (1, 212). **The flag.** `FUN_00625a70` (a
+state on or off) sets `+0xc8` bit 3 when a state with row byte `+0x12` bit 0
+(that same bit 16) goes on. It clears the bit when one goes off and
+`FUN_0063a7b0(unit, 0x10)` finds no other, so the bit means "holds a
+disguise state".
+
+**`FUN_00645190(player_mode, class)`** (stdcall, 2 args; the mode returns in
+EAX at `0x645240`, which Ghidra's `void` misses) starts at `0x6eb348[mode]`,
+the PlrMode's MonMode twin:
+
+| PlrMode | DT NU WL RN GH TN TW A1 A2 BL SC TH KK S1 S2 S3 S4 DD SQ KB (20) |
+|---|---|
+| MonMode | 0 1 2 15 3 1 2 4 5 6 7 4 11 8 9 10 11 12 14 13 (1) |
+
+It then tests the class's MonStats2 row (MonStats `+0x18` short, rows of
+0x1a8 at `+0xa78`, count `+0xa80`; MonStats2 rows of 0x134 at `+0xa90`, count
+`+0xa98`) for that mode's bit at `+0xf0`: byte `mode >> 3`, mask
+`0x6ce268[mode & 7]`. MonStats2's mDT..mRN are bits 0..15 in MonMode
+order (the loader's descriptors `0x657a09..0x657a55`: mKB 13, mSQ 14,
+mRN 15). A miss, or a class without a row, steps along the jump table at
+`0x645248` (index bytes `0x645260`): A2 and SC go to A1, BL to GH, S2..S4
+to S1, RN to WL, and anything else to NU. NU returns unchecked. DT
+(`mode - 1` below the unsigned range test at `0x645204`) goes to NU too.
+The wolf and the bear have neither DT, DD, S2 nor SQ: a Werewolf's death
+shows NU, its S2 shows S1.
+
+`0x6eb308`, a MonMode's PlrMode twin: DT NU WL GH A1 A2 BL SC S1 S2 S3 S4 DD
+KB xx RN → 0 1 2 4 7 8 9 10 13 14 15 16 17 19 18 3.
+
+d2d: `rules::disguise_look` / `disguise_monster_mode` /
+`disguise_player_mode` (components/rules/monsters/disguise.hpp), checked by
+`tools/emu/disguise_look.py` (both bodies native, every instruction
+reached). `GameData::disguise_of` asks it for a player's held states
+(`GameData::disguise_rows`, `Npc::modes` now all 16 bits;
+tests/game/test_disguise_body.cpp on the game's tables), and
+`Scene::disguise_anim` draws the hero and the other players in a gfxtype
+1 state as that monster. Not done: the disguised player's mode lengths and rates
+still come from its class's AnimData (game.exe's come through the same
+look), and a monster in a gfxtype 2 state (a Shadow) still draws as its own
+MonStats graphic.
+
 ## The look from what's worn
 
 The header's 16 bytes follow from the worn items (body locations 1 head,
@@ -149,7 +262,11 @@ necromancer's head, 16 none; the token table and the per-item writer are in
   circlets aren't drawn (0xff);
 - body armour: TR LG RA LA S1 S2 = 1 (lit) + its Torso, Legs, rArm, lArm,
   rSPad, lSPad tier (0..2);
-- nothing worn: TR LG RA LA S1 S2 lit, the rest 0xff.
+- nothing worn: the sprite uses lit for TR LG RA LA S1 S2. The save
+  writer initializes all appearance bytes to 0xff at `LAB_0056923a`
+  before `FUN_0063e510` overlays equipped pieces. A bare body in a save
+  therefore keeps 0xff on those layers. Older d2d saves can store lit
+  explicitly and both forms render as lit.
 
 Checked against all 20 real saves (test_d2s). d2d rebuilds the look each
 tick (`GameData::look_of`), so equipping changes it.

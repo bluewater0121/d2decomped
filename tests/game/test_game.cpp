@@ -7,8 +7,11 @@
 // test_game_rules has the checks that need no data, test_game_tables the tables'.
 
 #include <ai.hpp>
+#include <ai/units.hpp>
+#include <case_input.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
+#include <colour_text.hpp>
 #include <combat.hpp>
 #include <cues.hpp>
 #include <d2s.hpp>
@@ -18,12 +21,18 @@
 #include <fight.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <hire.hpp>
 #include <inventory.hpp>
+#include <item_gen.hpp>
+#include <item_price.hpp>
 #include <item_text.hpp>
+#include <level.hpp>
 #include <level_ids.hpp>
 #include <monster_ids.hpp>
 #include <monsters.hpp>
 #include <montypes.hpp>
+#include <npc.hpp>
+#include <npc_talkers.hpp>
 #include <object_ids.hpp>
 #include <protocol.hpp>
 #include <quests.hpp>
@@ -34,7 +43,10 @@
 #include <skill_text.hpp>
 #include <skills.hpp>
 #include <sound_ids.hpp>
+#include <spawning.hpp>
 #include <uniques.hpp>
+#include <vendor.hpp>
+#include <wear.hpp>
 #include <world.hpp>
 
 #include <algorithm>
@@ -50,6 +62,7 @@
 #include <format>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <string>
@@ -74,7 +87,8 @@ int main(int argc, char** argv) try {
     // monster's life, the cases of tools/emu/life_apply.py (game.exe's own
     // FUN_0057c6c0 / FUN_0057c1e0 / FUN_0057a980), one line each, to diff.
     if (argc > 3 && std::string_view(argv[1]) == "--life-apply") {
-        std::uint32_t state = std::uint32_t(std::atoi(argv[2]));
+        std::uint32_t state = d2d::test::arg_in<std::uint32_t>(argv[2]);
+        const int cases = d2d::test::arg_in(argv[3], 0, d2d::test::kMaxCases);
         if (state == 0) state = 1;
         const auto next = [&state] { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state; };
         d2d::rules::Rng rng{ 3 };
@@ -105,7 +119,7 @@ int main(int argc, char** argv) try {
             for (const int roll : { 0x100000 - 1, 0x100000, 0x100000 + 1, 0x100000 + 99, 0x100000 + 100, 0x100000 + 101, 0x200000, 0x7fff00, 0, -1, -256, 0x7fffffff })
                 run("M", 0x7fffff >> 8, res, 0, { { 'h', roll } });
         }
-        for (int i = 0; i < std::atoi(argv[3]); ++i) {
+        for (int i = 0; i < cases; ++i) {
             const int max_hp = 1 + int(next() % 300);
             const std::uint32_t bucket = next() % 100;
             int res;
@@ -263,14 +277,15 @@ int main(int argc, char** argv) try {
     // `--skill-tips N [difficulty]`: every SkillDesc line at levels 1..N with
     // no unit, as tools/emu/skill_tips.py prints game.exe's (FUN_004edea0).
     if (argc > 2 && std::string_view(argv[1]) == "--skill-tips") {
-        data->difficulty = argc > 3 ? std::atoi(argv[3]) : 0;
+        data->difficulty = argc > 3 ? d2d::test::arg_in(argv[3], 0, 2) : 0;
+        const int top_level = d2d::test::arg_in(argv[2], 1, 255);   // a skill level
         d2d::rules::CalcEnv env;
         env.clvl = 0;
         const auto line_env = skill_text::with_missiles(*data, env);
         for (const auto& skill : data->skills.rows) {
             if (skill.id < 0 || skill.desc.empty()) continue;
             for (std::size_t line = 0; line < skill.desc_lines.size(); ++line)
-                for (int level = 1; level <= std::atoi(argv[2]); ++level) {
+                for (int level = 1; level <= top_level; ++level) {
                     skill_text::Builder out{ *data, {}, {} };
                     const bool wrote = skill_text::desc_line(out, data->skills, skill, line_env, level, skill.desc_lines[line], 0);
                     std::ranges::replace(out.text, '\n', '|');
@@ -488,6 +503,27 @@ int main(int argc, char** argv) try {
         const int diablo_class = data->monsters.types[diablo_row->second].hit_class;
         assert(diablo_class != 0 && foes[0].hits == 1 && foes[0].hit_class == diablo_class);
     }
+    {
+        // A foe's thorns on a melee striker: the record's 0x4021 (FUN_005bf670) raises
+        // event 4 in FUN_0057cee0 with no get-hit, so the striker's struck_event is set.
+        const auto zombie_row = data->monsters.by_id.find("zombie1");
+        assert(zombie_row != data->monsters.by_id.end());
+        d2d::rules::Rng thorns_rng{ 3 };
+        Level here{};
+        here.id = d2d::rules::level_ids::kBloodMoor;
+        std::vector<Monster> pack{ make_monster(*data, int(zombie_row->second), 10.f, 10.f, thorns_rng, 0) };
+        auto& zombie = pack[0];
+        zombie.stats.hit_points = zombie.hit_points = 100000;
+        set_mode(*data, zombie, "A1", 0);
+        std::array<Foe, 1> foes{};
+        foes[0].x = 11.f; foes[0].y = 10.f;
+        foes[0].fighter.thorns = 5;
+        const Crowd crowd;
+        std::vector<Missile> missiles;
+        for (std::uint32_t frame = 1; frame <= 1000 && foes[0].hits == 0; ++frame)
+            monster_update(*data, here, zombie, foes, thorns_rng, frame * 40, 0.04f, crowd, missiles, pack);
+        assert(foes[0].hits >= 1 && zombie.hit_points < 100000 && zombie.struck_event);
+    }
 
     {
         // The Golden Bird binds to the first qualifying boss made in Act 3,
@@ -509,7 +545,7 @@ int main(int argc, char** argv) try {
         assert(bird_world.golden_bird.bound == -1 && bird_world.golden_bird.armed && bird_world.fight.made_bosses.empty());
         bird_world.hosted_quests = false;
         bird_world.fight.add_monster(boss, &act2);             // the earlier boss is in another act
-        const int first_act3 = bird_world.fight.next_id;
+        const int first_act3 = bird_world.fight.spawning.next_monster_id;
         bird_world.fight.add_monster(boss, &act3);             // made in a nearby level
         bird_world.fight.add_monster(boss, &act3);             // later Act 3 boss cannot replace it
         bird_world.act3_bind_new_bosses();
@@ -666,7 +702,7 @@ int main(int argc, char** argv) try {
         const std::uint32_t hit_ms = 26 * kTickMs;
         auto& hero = *world.actor;
         const auto life = hero.character.stats.values[d2d::d2s::kLife];
-        const auto items = hero.character.items;
+        const std::vector<d2d::d2s::Item> items = hero.character.items;   // kept to put back
         const auto count = [&](int sound, std::uint32_t when_ms) {
             return std::ranges::count_if(world.cues.due, [&](const Cues::Cue& cue) { return cue.sound == sound && cue.when_ms == when_ms; });
         };
@@ -703,7 +739,7 @@ int main(int argc, char** argv) try {
         knocked[0].hit_class = arrow;
         knocked[0].melee_by.push_back(world.fight.monsters.back().id);
         knocked[0].damage = knocked[0].physical = 1;
-        for (const auto& [step_x, step_y] : { std::pair{ 1.f, 0.f }, { -1.f, 0.f }, { 0.f, 1.f }, { 0.f, -1.f } })
+        for (const auto& [step_x, step_y] : { std::pair{ 1.f, 0.f }, std::pair{ -1.f, 0.f }, std::pair{ 0.f, 1.f }, std::pair{ 0.f, -1.f } })
             if (!world.level->unit_blocked(hero.player.x + step_x, hero.player.y + step_y, hero.player.shape)) {
                 knocked[0].knocked_from = std::pair{ hero.player.x - step_x, hero.player.y - step_y };
                 break;
@@ -752,7 +788,7 @@ int main(int argc, char** argv) try {
         auto& hero = *world.actor;
         const auto life = hero.character.stats.values[d2d::d2s::kLife];
         const auto pool = std::tuple{ hero.absorb_pool, hero.absorb_frac, hero.absorb_skill };
-        const auto states = hero.self_states;
+        const std::vector<Fight::Hero::SelfState> states = hero.self_states;   // kept to put back
         const std::uint32_t when_ms = 40 * kTickMs;
         const std::int64_t start = std::int64_t(50) << 8;
         auto hit = [&](int whole, int frac) {
@@ -820,7 +856,7 @@ int main(int argc, char** argv) try {
     }
     {   // A merc under one whole point of life is dead, as the player and a monster are (hurt, 0057c86c): 3 hp takes 1.39, then 0.47, then 0.16
         auto& hero = *world.actor;
-        const auto saved = hero.merc;
+        const std::optional<Monster> saved = hero.merc;   // kept to put back
         const std::uint32_t when_ms = 44 * kTickMs;
         Monster merc;
         merc.hit_points = 3;
@@ -837,8 +873,10 @@ int main(int argc, char** argv) try {
         assert(hero.merc->hit_points == 2 && hero.merc->life_frac == 100 && hero.merc->mode != "DT");
         hit(0, 120);                                                                  // 1.61 - 0.47 = 1.14 hp: alive
         assert(hero.merc->hit_points == 2 && hero.merc->life_frac == 220 && hero.merc->mode != "DT");
+        assert(hero.merc->death_seq == 0);
         hit(0, 40);                                                                   // 0.98 hp: under one whole point, dead
         assert(hero.merc->hit_points <= 0 && hero.merc->mode == "DT");
+        assert(hero.merc->death_seq > 0);                                             // DT's start: on its room's ring (FUN_005a6ff0)
         hero.merc = saved;
         world.cues.due.clear();
         std::printf("OK: a merc under one whole point of life is dead\n");
@@ -922,6 +960,29 @@ int main(int argc, char** argv) try {
         const auto voice = data->sound_index.find(std::format("{}_impossible_1", kClassNames[std::size_t(std::clamp(hands.actor->character.character_class, 0, 6))]));
         assert(voice != data->sound_index.end() && std::ranges::count(hands.cues.due, voice->second, &Cues::Cue::sound) == 1);
         std::printf("OK: a two-hander into a full hand puts the shield in the inventory; no room: impossible\n");
+        // A set piece put on from the bag (d2d's EquipFromBag, a body slot's item on) redoes the worn
+        // pieces' lists as ToBody does (FUN_0055dbc0's last loop: refresh_set_lists).
+        const auto& sets = data->rules.sets;
+        const auto row_of = [&](std::string_view code) {
+            return int(std::ranges::find_if(sets, [&](const d2d::rules::Special& row) { return row.code == code && row.index.starts_with("Sigon"); }) - sets.begin());
+        };
+        const int visor = row_of("ghm"), shelter = row_of("gth");
+        if (visor < int(sets.size()) && shelter < int(sets.size()) && sets[std::size_t(visor)].add_func != 0) {
+            items.clear();
+            hands.actor->held.reset();
+            give("ghm", d2d::d2s::item_location::kEquipped, 0, 0, 0, d2d::d2s::body_location::kHead, 9301);
+            give("gth", d2d::d2s::item_location::kStored, d2d::d2s::item_panel::kInventory, 0, 0, 0, 9302);
+            for (auto& piece : items) piece.quality = 5;
+            items[0].set_id = visor; items[1].set_id = shelter;
+            hands.actor->character.stats.values[d2d::d2s::kLevel] = 40;
+            hands.actor->character.stats.values[d2d::d2s::kStr] = 200;
+            const d2d::game::Order equip{ hands.actor->id, d2d::game::cmd::EquipFromBag{ 9302 } };   // through the tick's command loop, as a click
+            hands.tick({ &equip, 1 }, 28 * kTickMs, 27 * kTickMs);
+            const auto equipped = std::ranges::find(items, 9302, &d2d::d2s::Item::id);
+            assert(equipped != items.end() && equipped->location == d2d::d2s::item_location::kEquipped);
+            assert(std::ranges::find(items, 9301, &d2d::d2s::Item::id)->set_on != 0);
+            std::printf("OK: a set piece put on from the bag redoes the worn pieces' lists\n");
+        }
     }
     {   // A vendor's stock and Kashya's hire list last the game, not one opening.
         const auto& npcs = world.level->npcs;
@@ -943,6 +1004,33 @@ int main(int argc, char** argv) try {
         world.apply(d2d::game::cmd::OpenHire{ kashya }, 27 * kTickMs);
         assert(!offers.empty() && world.hire_offers(0).size() == offers.size() && world.hire_offers(0).front().seed == offers.front().seed);
         std::printf("OK: Charsi's stock and Kashya's offers outlast their windows\n");
+        // C->S 0x32 names the stock item by its unit id on any tab (FUN_00577830 -> FUN_00552f60): each stock item has
+        // one; a bought item moves with it, an id not in the store is refused. 0x36 names the entry (FUN_005770e0).
+        world.apply(d2d::game::cmd::OpenTrade{ charsi }, 27 * kTickMs);
+        auto& store = world.actor->store;
+        std::vector<int> stock_ids;
+        for (const auto& tab : store.tabs) for (const auto& item : tab) { assert(item.id >= 0); stock_ids.push_back(item.id); }
+        std::ranges::sort(stock_ids);
+        assert(std::ranges::adjacent_find(stock_ids) == stock_ids.end());
+        const auto last_tab = std::ranges::find_if(store.tabs.rbegin(), store.tabs.rend(), [](const auto& tab) { return !tab.empty(); });
+        assert(last_tab != store.tabs.rend());
+        const int wanted = std::ranges::find_if(*last_tab, [&](const auto& item) { return !d2d::rules::store_perm(store, item.code); })->id;
+        store.tab = 0;
+        world.actor->character.stats.values[d2d::d2s::kGold] = 1'000'000;
+        world.apply(d2d::game::cmd::Buy{ wanted }, 27 * kTickMs);
+        assert(std::ranges::find(world.actor->character.items, wanted, &d2d::d2s::Item::id) != world.actor->character.items.end());
+        for (const auto& tab : world.actor->store.tabs) assert(std::ranges::find(tab, wanted, &d2d::d2s::Item::id) == tab.end());
+        world.actor->events.clear();
+        world.apply(d2d::game::cmd::Buy{ wanted }, 27 * kTickMs);
+        assert(std::ranges::any_of(world.actor->events, [](const auto& event) { return std::holds_alternative<d2d::game::ev::TradeResult>(event); }));
+        world.apply(d2d::game::cmd::CloseTrade{}, 27 * kTickMs);
+        world.apply(d2d::game::cmd::OpenHire{ kashya }, 27 * kTickMs);
+        const auto listed = world.hire_offers(0);
+        assert(listed.size() >= 2);
+        world.apply(d2d::game::cmd::Hire{ listed[1].name }, 27 * kTickMs);
+        const auto after = world.hire_offers(0);
+        assert(std::ranges::find(after, listed[1].name, &d2d::rules::MercOffer::name) == after.end());
+        std::printf("OK: a buy names the stock item by its unit id, a hire the entry by its name\n");
     }
     {   // Leaving town restocks the vendors that a trade stocked (FUN_00537340
         // -> FUN_00537230 -> FUN_00536d10); the stock is kept until then. A
@@ -980,7 +1068,7 @@ int main(int argc, char** argv) try {
         for (const auto& act_levels : data->waypoint_levels)
             for (const auto& row : act_levels) if (row.level == d2d::rules::level_ids::kColdPlains) vendors.set_waypoint(row.waypoint);
         vendors.apply(d2d::game::cmd::OpenTrade{ charsi, false }, 27 * kTickMs);
-        const auto open = vendors.actor->store.tabs;
+        const std::array<std::vector<d2d::d2s::Item>, 4> open = vendors.actor->store.tabs;   // the list before the restock
         vendors.apply(d2d::game::cmd::Waypoint{ int(stone - camp->npcs.begin()), d2d::rules::level_ids::kColdPlains }, 27 * kTickMs);
         assert(vendors.level == data->level(d2d::rules::level_ids::kColdPlains));
         vendors.arrive(camp, camp->start.first, camp->start.second, "a test");
@@ -991,6 +1079,90 @@ int main(int argc, char** argv) try {
         for (const auto& tab : open) for (const auto& item : tab) before.push_back(item.code + std::to_string(item.id));
         assert(reopened != before);
         std::printf("OK: leaving town restocks the vendors; each talk with Gheed rolls a new list\n");
+    }
+    {   // FUN_00572f20 frees the closer's gamble list (FUN_00537190) only when
+        // the vendor's talker list is then empty: while another player is still
+        // on Gheed's list (rules::NpcTalkers), the list stays and comes back at
+        // the next talk.
+        World gamblers(&*data, -1, -1);
+        gamblers.enter(character);
+        const auto& npcs = gamblers.level->npcs;
+        const int gheed = int(std::ranges::find(npcs, d2d::rules::monster_ids::kGheed, &Npc::hc_idx) - npcs.begin());
+        assert(std::size_t(gheed) < npcs.size());
+        auto& talker = gamblers.add_player();
+        const auto gamble_list = [&] {
+            gamblers.apply(d2d::game::cmd::OpenTrade{ gheed, true }, 27 * kTickMs);
+            std::vector<std::string> out;
+            for (const auto& tab : gamblers.actor->store.tabs) for (const auto& item : tab) out.push_back(item.code + std::to_string(item.id));
+            gamblers.apply(d2d::game::cmd::CloseTrade{}, 27 * kTickMs);
+            return out;
+        };
+        const auto talk_to_gheed = [&](bool joins) {
+            auto& talkers = gamblers.npc_talkers[{ gamblers.level->id, gheed }];
+            if (joins) {
+                const bool joined = talkers.add(talker.id, {}) == d2d::rules::Join::added && talkers.mark(talker.id);
+                assert(joined);
+            } else {
+                const bool ended = talkers.end(talker.id).reset;
+                assert(ended);
+            }
+        };
+        talk_to_gheed(true);
+        const auto kept = gamble_list();
+        assert(!kept.empty() && gamble_list() == kept);
+        talk_to_gheed(false);
+        assert(gamble_list() == kept);                                   // the kept list once more, freed at this close
+        assert(gamble_list() != kept);
+        // With split levels the last two leaving one by one (go_alone) free it too.
+        talk_to_gheed(true);
+        const auto split_kept = gamble_list();
+        assert(gamble_list() == split_kept && !gamblers.kept_gambles.empty());
+        const Level* gamble_town = gamblers.level;
+        const auto* gamble_moor = data->level(d2d::rules::level_ids::kBloodMoor);
+        gamblers.split_levels = true;
+        for (auto& player : gamblers.players) {
+            player->on_level = gamble_town;
+            gamblers.act_as(*player);
+            gamblers.go_alone(gamble_moor, float(gamble_moor->ds1.width()) / 2, float(gamble_moor->ds1.height()) / 2, "test");
+        }
+        assert(gamblers.kept_gambles.empty());
+        std::printf("OK: a gamble list outlasts its talk while another player talks to Gheed\n");
+    }
+    {   // Each NPC heeds its own talkers (monster data +0x30, rules::NpcTalkers; the
+        // visitor's FUN_00572dc0): two players talking to two NPCs make both stand
+        // (FUN_00548b00's hold, AI control +0x14 = 40), and a list kept for another
+        // level lists no one here.
+        World pair(&*data, -1, -1);
+        pair.enter(character);
+        const auto& second = pair.add_player();
+        std::vector<int> walkers;
+        for (std::size_t i = 0; i < pair.level->npcs.size() && walkers.size() < 3; ++i)
+            if (const auto& npc = pair.level->npcs[i]; npc.town_ai != TownAi::none && !npc.path.empty()) walkers.push_back(int(i));
+        assert(walkers.size() == 3);
+        const int town = pair.level->id;
+        const bool joined = pair.npc_talkers[{ town, walkers[0] }].add(pair.lead().id, {}) == d2d::rules::Join::added
+            && pair.npc_talkers[{ town, walkers[1] }].add(second.id, {}) == d2d::rules::Join::added
+            && pair.npc_talkers[{ town + 1, walkers[2] }].add(second.id, {}) == d2d::rules::Join::added;
+        assert(joined);
+        pair.tick({}, 30 * kTickMs, 29 * kTickMs);
+        const auto& first_npc = pair.npc_states[std::size_t(walkers[0])].brain;
+        const auto& second_npc = pair.npc_states[std::size_t(walkers[1])].brain;
+        assert(first_npc.listed && second_npc.listed && first_npc.held == 40 && second_npc.held == 40);
+        assert(!pair.npc_states[std::size_t(walkers[2])].brain.listed);
+        pair.drop_talker(second.id);                                     // leaving: off every list
+        assert(pair.npc_talkers.size() == 1 && pair.npc_talkers.begin()->second.has(pair.lead().id));
+        // A talk started that the client never showed (no Chat{npc}: a partner's
+        // window the screen couldn't take) ends with its Chat{-1}; the other's stays.
+        const bool started = pair.npc_talkers[{ town, walkers[1] }].add(second.id, {}) == d2d::rules::Join::added;
+        assert(started && second.talking[0] < 0);
+        pair.tick(std::vector<Order>{ Order{ second.id, cmd::Chat{ -1 } } }, 31 * kTickMs, 30 * kTickMs);
+        assert(pair.npc_talkers.size() == 1 && pair.npc_talkers.begin()->second.has(pair.lead().id));
+        // The party leaving together (arrive, one screen) takes every talk with it.
+        const auto* talk_moor = data->level(d2d::rules::level_ids::kBloodMoor);
+        pair.act_as(pair.lead());
+        pair.arrive(talk_moor, float(talk_moor->ds1.width()) / 2, float(talk_moor->ds1.height()) / 2, "a test");
+        assert(pair.npc_talkers.empty());
+        std::printf("OK: two players talking to two NPCs make both stand; another level's talkers don't; unshown talks and trips end\n");
     }
     {   // gold find (FUN_005589a0): the coins times (100 + stat 79) / 100
         auto seed = world.fight.spawning.game;
@@ -1051,7 +1223,7 @@ int main(int argc, char** argv) try {
         // or not, and costs a charge, no mana (FUN_0056bfe0 -> FUN_0056bec0);
         // at 0 the entry's gone and the item turned away.
         auto& caster = *world.actor;
-        const auto saved_items = caster.character.items;
+        const std::vector<d2d::d2s::Item> saved_items = caster.character.items;   // kept to put back
         const auto mana = caster.character.stats.values[d2d::d2s::kMana];
         d2d::d2s::Item ring;
         ring.code = "rin"; ring.location = loc::kEquipped; ring.slot = body::kRightRing; ring.id = 9002;
@@ -1099,7 +1271,7 @@ int main(int argc, char** argv) try {
         namespace loc = d2d::d2s::item_location;
         namespace body = d2d::d2s::body_location;
         auto& thrower = *world.actor;
-        const auto saved_items = thrower.character.items;
+        const std::vector<d2d::d2s::Item> saved_items = thrower.character.items;   // kept to put back
         const int skill = throw_id->second;
         std::erase_if(thrower.character.items, [](const d2d::d2s::Item& item) { return item.location == loc::kEquipped && (item.slot == body::kRightArm || item.slot == body::kLeftArm); });
         assert(skill_base_level(*data, thrower.character, skill) == 1 && skill_refused(*data, thrower.character, skill));
@@ -1186,8 +1358,11 @@ int main(int argc, char** argv) try {
             // Spectral Hit's element is chosen after the roll: it's on for the swing.
             swinger.boss = d2d::rules::Boss::unique; swinger.mods = { d2d::rules::umod::spectralhit };
             set_mode(*data, swinger, "S1", throw_ms);
-            attack_starts(*data, swinger, "S1", world.fight.rng);
+            auto spectral = swinger.seed;
+            spectral.next();                                     // its element's pick on the unit's own seed (FUN_005a3040)
+            attack_starts(*data, swinger, "S1");
             assert(swinger.swing_stats().elements[2].type >= 0 && swinger.swing_stats().elements[2].mode == "S1");
+            assert(swinger.seed.low == spectral.low && swinger.seed.high == spectral.high);
         }
         // The weapon switch keeps the current skill when the other set's
         // can't be used (FUN_005616a0 -> FUN_00620190: the skill list's +8).
@@ -1206,7 +1381,7 @@ int main(int argc, char** argv) try {
         // Taking a corpse (FUN_00562f30): a bow doesn't go on beside a
         // worn shield (FUN_0055f2d0) but into the inventory; a free hand takes it.
         {
-            const auto kept_items = world.actor->character.items;
+            const std::vector<d2d::d2s::Item> kept_items = world.actor->character.items;   // kept to put back
             const auto kept_str = world.actor->character.stats.values[d2d::d2s::kStr], kept_dex = world.actor->character.stats.values[d2d::d2s::kDex];
             auto& items = world.actor->character.items;
             std::erase_if(items, [](const d2d::d2s::Item& item) { return item.location == d2d::d2s::item_location::kEquipped; });
@@ -1237,10 +1412,10 @@ int main(int argc, char** argv) try {
         const auto* jab = data->skills.get(10);
         assert(jab && jab->clt_do_func == 16 && jab->do_sound_a == data->sound_index.at("weapon_1ht_1") && jab->do_sound_b == data->sound_index.at("weapon_2ht_1"));
         const int barbarian = hero.character.character_class;
-        const auto look = hero.character.appearance;
+        const std::optional<std::array<std::uint8_t, 32>> look = hero.character.appearance;   // kept to put back
         hero.character.character_class = d2d::d2s::kAmazon;      // her starting javelin: 1ht, which has Jab's sequence
         hero.character.appearance.reset();
-        const auto kept_items = hero.character.items;             // without a spear Jab swings Attack (FUN_004610c0)
+        const std::vector<d2d::d2s::Item> kept_items = hero.character.items;   // kept to put back; without a spear Jab swings Attack (FUN_004610c0)
         std::erase_if(hero.character.items, [](const d2d::d2s::Item& item) { return item.location == d2d::d2s::item_location::kEquipped && item.slot == d2d::d2s::body_location::kRightArm; });
         hero.character.items.push_back({ .code = "jav", .location = d2d::d2s::item_location::kEquipped, .slot = d2d::d2s::body_location::kRightArm, .identified = true, .quantity = 5 });
         auto levels = std::move(fight.skill_level);
@@ -1276,13 +1451,15 @@ int main(int argc, char** argv) try {
     }
     // A monster's Jab: ai.cpp counts its MonSeq's event-3 rows (only Duriel's
     // has them), monster_sounds plays dosound b once each, none once dead.
+    // Its sequence is the one in Jab's MonStats slot (seq_durieljab: 2 rows).
     {
         const auto* jab = data->skills.get(10);
         const int row = int(data->mon_bin[std::size_t(d2d::rules::monster_ids::kDuriel)]);
         const auto& duriel_type = data->monsters.types[std::size_t(row)];
-        const auto named = std::ranges::find_if(duriel_type.sk_mode, [&](const std::string& mode) { return data->mon_seqs.contains(mode); });
-        assert(named != duriel_type.sk_mode.end());
-        const auto sound_rows = std::ranges::count(data->mon_seqs.at(*named), 3, &GameData::MonSeqFrame::event);
+        const auto is_jab = [&](const std::string& name) { const auto found = data->skills.by_name.find(name); return found != data->skills.by_name.end() && found->second == 10; };
+        const auto jab_slot = std::size_t(std::ranges::find_if(duriel_type.skill, is_jab) - duriel_type.skill.begin());
+        assert(jab_slot < duriel_type.skill.size() && data->mon_seqs.contains(duriel_type.sk_mode[jab_slot]));
+        const auto sound_rows = std::ranges::count(data->mon_seqs.at(duriel_type.sk_mode[jab_slot]), 3, &GameData::MonSeqFrame::event);
         assert(sound_rows > 0);
         d2d::rules::Rng spawn_rng{ 7 };
         auto duriel = make_monster(*data, row, hero.player.x + 2, hero.player.y, spawn_rng, 0);
@@ -1312,8 +1489,8 @@ int main(int argc, char** argv) try {
     // A saved character keeps its life and mana on entering a game, exactly
     // (game.exe's FUN_0056b180 -> FUN_0056af80), and starts with full stamina.
     {
-        const auto before = hero.character;
-        auto saved = before;
+        const Character before = hero.character;   // kept to put back
+        Character saved = before;
         using namespace d2d::d2s;
         saved.stats.values[kMaxLife] = 91 * 256; saved.stats.values[kLife] = 89 * 256 + 138;   // 89.54
         saved.stats.values[kMaxMana] = 4992;      saved.stats.values[kMana] = 4992;             // 19.5 of 19.5
@@ -1332,7 +1509,7 @@ int main(int argc, char** argv) try {
     // A monster's curse on the player is a self state's aurastats: Weaken's
     // damagepercent -33 (par5) comes off the damage %, Amplify Damage's -100 off DR.
     fight.update_fighters(26 * kTickMs);
-    const auto uncursed = hero.player_combat;
+    const d2d::rules::Fighter uncursed = hero.player_combat;   // kept to compare with the cursed one
     hero.curses[0] = { 72, 1, 1000 * kTickMs };
     fight.update_fighters(26 * kTickMs);
     assert(hero.player_combat.phys_pct == uncursed.phys_pct - 33);
@@ -1477,6 +1654,16 @@ int main(int argc, char** argv) try {
     for (std::uint32_t tick = 800; tick < 800 + 60 && world.cain_walk.npc >= 0; ++tick) world.tick({}, tick * kTickMs, (tick - 1) * kTickMs);
     assert(world.cain_walk.npc < 0 && world.cain_walk.stage == 3 && world.cain_walk.spot_x == spot_x + 403 && world.cain_walk.spot_y == spot_y + 403 && !world.cain_portal.level);
     std::printf("OK: a spot with no room moves on 3 and opens no portal\n");
+    // A second Cain unit, the spot noted already (FUN_005944b0 returns 0): FUN_005944f0, then stat 6 = 0 and mode 0xc
+    // (DD) at his spot (FUN_005e77a0), undone to NU by the same think's idle (FUN_005de080): he stands, lifeless, and
+    // walks on from the noted spot (tools/emu/quest_cain_first_think.py).
+    world.npc_states[cain_index].hidden = false;
+    world.npc_states[cain_index].mode = {};
+    world.cain_walk = { .npc = int(cain_index) };
+    world.tick({}, 900 * kTickMs, 899 * kTickMs);
+    assert(world.cain_walk.npc == int(cain_index) && world.cain_walk.lifeless && world.cain_walk.stage == 1);
+    assert(world.npc_states[cain_index].mode != "DD" && !world.npc_states[cain_index].hidden);
+    std::printf("OK: a second Cain with the spot noted loses his life and stands again\n");
 
     // Hover text (FUN_0048dd90), top line first, for a level 1 Amazon:
     // a plain short sword and cap.
@@ -1497,7 +1684,7 @@ int main(int argc, char** argv) try {
         // +50% defense: the number blue after "Defense: ".
         cap.props.push_back({ .stat = 16, .value = 50 });
         const auto cap_lines = item_lines(*data, cap, 1, &amazon);
-        assert(cap_lines[1].text == "Defense: 4" && cap_lines[1].split == 9 && cap_lines[1].tail == kTxtBlue);
+        assert(cap_lines[1].text == "Defense: " + d2d::tbl::colour_code(kTextBlue) + "4" && cap_lines[1].colour == kTextWhite);
         std::printf("OK: hover text of a short sword and a cap\n");
         // Holy Shield (FUN_00485be0 / FUN_00485d40): skill 0x75's dm56 on a
         // shield's block, and its MinDam..MaxDam on smite. Boots stay put.
@@ -1523,7 +1710,7 @@ int main(int argc, char** argv) try {
         paladin.holy_shield = 6;
         const auto block_up = line_starting(paladin, "Chance to Block:");
         const auto smite_up = line_starting(paladin, "Smite Damage:");
-        const auto base = data->rules.item_base.at("buc");
+        const auto& base = data->rules.item_base.at("buc");
         const int column = base.block + data->class_gains[std::size_t(d2d::d2s::kPaladin)].block;
         const int capped = std::min(column + added_block, 75);
         assert(block_plain.ends_with(std::to_string(std::min(column, 75)) + "%"));
@@ -1557,6 +1744,7 @@ int main(int argc, char** argv) try {
     assert(shrine != moor->npcs.end());
     const auto shrine_index = int(shrine - moor->npcs.begin());
     world.level = moor;
+    world.fight.enter(moor);                                     // out of the camp's own list, as a level change does
     world.swap_npcs(tristram);
     auto& stats = world.actor->character.stats.values;
     stats[d2d::d2s::kStamina] = 0;
@@ -1622,7 +1810,7 @@ int main(int argc, char** argv) try {
         turned.type = int(zombie - data->monsters.types.begin());   // a real one: a tick reads its MonStats row
         turned.id = 0x7ffff0;
         turned.hit_points = 100;
-        turned.cry = converted;
+        turned.states = { converted };
         turned.align = 2;
         turned.unit.x = attacker.player.x + 2;
         turned.unit.y = attacker.player.y;
@@ -1642,12 +1830,12 @@ int main(int argc, char** argv) try {
             assert(received.monsters.size() == 1 && received.monsters[0].align == 2 && received.monsters[0].ally_not_interact(*data, world.level->id));
             assert(received.sounds.size() == 1 && received.sounds[0].unit == 0x100000007ull && received.sounds[0].hush);
         }
-        world.fight.monsters[std::size_t(index)].cry = {};    // the same monster, hostile: attacked
+        world.fight.monsters[std::size_t(index)].states.clear();    // the same monster, hostile: attacked
         world.fight.monsters[std::size_t(index)].align = 0;
         world.tick(attack, (4502 + 2) * kTickMs, (4502 + 1) * kTickMs);
         assert(attacker.attack_mon == index && attacker.pmode < 0);   // still walking up to it
         // Converted while the button is held: the walk-up drops it, no swing.
-        world.fight.monsters[std::size_t(index)].cry = converted;   // as Conversion's hit sets both
+        world.fight.monsters[std::size_t(index)].states = { converted };   // as Conversion's hit sets both
         world.fight.monsters[std::size_t(index)].align = 2;
         world.tick({}, (4502 + 3) * kTickMs, (4502 + 2) * kTickMs);
         assert(attacker.attack_mon == -1 && attacker.pmode < 0);
@@ -1680,6 +1868,20 @@ int main(int argc, char** argv) try {
         const int base_lo = plain.elo >> meteor_fire.hitshift, base_hi = plain.ehi >> meteor_fire.hitshift;
         assert(plain.elo > 0 && synergy.elo == (base_lo + base_lo * 60 / 100) << meteor_fire.hitshift && synergy.ehi == (base_hi + base_hi * 60 / 100) << meteor_fire.hitshift);
         std::printf("OK: Meteor's fire takes Inferno's synergy in the fight\n");
+        // Its physical too: MinDamage / MaxDamage with brackets and DmgSymPerCalc (FUN_0064b860 -> FUN_0064af20 / FUN_0064aff0).
+        assert(plain.phys_lo == missile_phys(*data, meteor_fire, none, meteor, 10, false)
+               && plain.phys_hi == std::max(missile_phys(*data, meteor_fire, none, meteor, 10, true), plain.phys_lo));
+        // A row with physical columns 2..4, no brackets, Meteor's fire's synergy (60 % at Inferno 20) as its DmgSymPerCalc:
+        // (2 + 1) << 8 and (4 + 2) << 8 with it, 2 << 8 and 4 << 8 without.
+        auto physical_row = meteor_fire;
+        physical_row.min = 2;
+        physical_row.max = 4;
+        physical_row.min_lev = {};
+        physical_row.max_lev = {};
+        physical_row.hitshift = 8;
+        physical_row.dmg_sym = meteor_fire.edmg_sym;
+        const auto bare = world.fight.row_damage(physical_row, 10, none, meteor), boosted = world.fight.row_damage(physical_row, 10, twenty, meteor);
+        assert(bare.phys_lo == 512 && bare.phys_hi == 1024 && boosted.phys_lo == 768 && boosted.phys_hi == 1536);
 
         // Meteor's centre (14) and Immolation Arrow (9) leave fire burning its own row (no fixed
         // damage) for Param3 + (lvl - 1) x Param4 / SHitCalc1 frames (FUN_0059fa30's flag 0x8000).
@@ -1713,9 +1915,9 @@ int main(int argc, char** argv) try {
         std::printf("OK: Molten Boulder's fire lasts its radius, Armageddon's control lays one fire\n");
     }
 
-    // A chest's trap fires at its event 4, 35 frames after it opened
-    // (FUN_00582510 -> FUN_005817a0); in act 1 a lightning trap (1) is a
-    // firebolt (2).
+    // A chest's trap springs at its event 4, 35 frames after it opened
+    // (FUN_00582510 -> FUN_005817a0); its trap monster's first think, two
+    // frames on, fires; in act 1 a lightning trap (1) is a firebolt (2).
     const auto missiles_named = [&](std::string_view name) {
         return std::ranges::count_if(world.fight.missiles, [&](const auto& missile) { return missile.info && missile.info->name == name; });
     };
@@ -1724,8 +1926,10 @@ int main(int argc, char** argv) try {
     world.tick({}, (4600 + 34) * kTickMs, (4600 + 33) * kTickMs);
     assert(world.fight.missiles.empty() && world.traps.size() == 1);
     world.tick({}, (4600 + 35) * kTickMs, (4600 + 34) * kTickMs);
+    assert(world.fight.missiles.empty() && world.traps.size() == 1);    // the think, pending
+    world.tick({}, (4600 + 37) * kTickMs, (4600 + 36) * kTickMs);
     assert(world.traps.empty() && missiles_named("trapfirebolt") == 1 && missiles_named("chainlightning") == 0);
-    std::printf("OK: a chest's trap springs 35 frames on, lightning a firebolt in act 1\n");
+    std::printf("OK: a chest's trap springs 35 frames on and fires 2 later, lightning a firebolt in act 1\n");
 
     // The Moldy Tome (FUN_00594e70): its message 127 for the player
     // (S->C 0x27); heard back (cmd::QuestMessage), the Forgotten Tower starts.
@@ -1965,17 +2169,18 @@ int main(int argc, char** argv) try {
             assert(!coop.fight.land(prey_index, { .hit = false }, true, now_ms, -4));
             assert(coop.fight.monsters[prey_index].struck_by == -4);
             // And on the player's melee blow (the strike's and Dragon
-            // Flight's kick), through damage reduction %, then flat: the
+            // Flight's kick), through flat DR then % DR in 256ths (FUN_0057c1e0): the
             // whole hero's, a weapon's DR too, even for a kick (pf_kick has
             // the weapon's stats off; FUN_0057c1e0 reads the unit's).
             const auto combat = coop.fight.actor->player_combat, kick = coop.fight.actor->pf_kick;
             coop.fight.actor->player_combat.dr_pct = 20; coop.fight.actor->player_combat.dr_flat = 3;
             coop.fight.actor->pf_kick.dr_pct = 0; coop.fight.actor->pf_kick.dr_flat = 0;
             const auto hurt = coop.fight.actor->self_hurt;
+            const auto want_thorns = std::int64_t(d2d::rules::reduce_fine(40 << 8, 20, 3));
             coop.fight.player_thorns(prey_index, { .hit = false });
             assert(coop.fight.actor->self_hurt == hurt);
             coop.fight.player_thorns(prey_index, { .hit = true });
-            assert(coop.fight.actor->self_hurt == hurt + (std::int64_t(40 * 80 / 100 - 3) << 8));
+            assert(coop.fight.actor->self_hurt == hurt + want_thorns);
             coop.fight.actor->self_hurt = hurt;
             // Dragon Flight through Fight::spot: beside the prey, the kick, and on
             // a landed kick the thorns through the whole hero's DR. The kick rolls
@@ -1992,7 +2197,7 @@ int main(int argc, char** argv) try {
                 const auto before = coop.fight.actor->self_hurt;
                 coop.fight.spot(*flight, now_ms, { .level = 1, .target = int(prey_index) });
                 const auto taken = coop.fight.actor->self_hurt - before;
-                assert(taken == 0 || taken == (std::int64_t(40 * 80 / 100 - 3) << 8));
+                assert(taken == 0 || taken == want_thorns);
                 landed += taken != 0;
             }
             assert(landed > 0);

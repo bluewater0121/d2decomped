@@ -34,7 +34,10 @@ characters. Companion to [[char-create-table]] and [[frontend-menu-table]]
 - Characters with index outside `[offset, offset + visible)` are hidden.
 - Other registered records: `0xa2` OK, `0xa3` EXIT, `0xa4..0xa6` bottom
   row TallButtons (tbl `0x2a50`, `0x58cc` CREATE, `0x1498` DELETE),
-  `0x9c` = 466×42 text box at (85, 78) — the header line.
+  `0x9c` = 466×42 text box at (85, 78) — the header line (bytes at
+  `0x70aa50`: margins 0, font pair `0x7089ac` = Font42, flags 0x22,
+  centred, no wrap). `FUN_004390a0` (the selection's redraw) clears it
+  and adds the selected character's name, colour 0 (`0x4391f9`).
 
 ## Scrolling
 
@@ -43,7 +46,7 @@ characters. Companion to [[char-create-table]] and [[frontend-menu-table]]
   `0x7797cc` = `ui\FrontEnd\joingamescrollbars.dc6` (6 frames, 12×14:
   f0/f2 up normal/pressed, f1/f3 down normal/pressed, f4 thumb, f5 blank).
   Change callback wired by `FUN_004fc6e0(0xa7, 0x439df0)`; enabled via
-  `FUN_004fc5e0` only when `total - visible > 0`.
+  `FUN_004fc5e0` (`textlist_set_scroll_range`, textlist-set-scroll-range.md) only when `total - visible > 0`.
 - `0x439df0` (on change): `offset += 2 * (pos - last_pos)`, clamp to
   `[0, total - 1]`, redraw. **One scrollbar step = one row = 2 characters.**
 - `0x439e60(n)`: `pos += n` then set — the wheel / key nudge entry.
@@ -52,16 +55,39 @@ characters. Companion to [[char-create-table]] and [[frontend-menu-table]]
   `0x439da0` down (if `visible + offset < total`), also dragging the
   selection along.
 
+`0x439e60` = `char_select_scrollbar_nudge` (names.tsv): it reads
+`DAT_00779c84`, adds its one stack argument to the position reported by
+`FUN_004fc620` (scrollbar_pos) with a 32-bit wrap, and hands the sum to
+`FUN_004fc660` (scrollbar_set_pos, which clamps to the range); it returns
+whatever the setter leaves in EAX. The three calls in `FUN_00439e90` push ±1
+after the new offset went into `DAT_00779dc8` (`PUSH 0x1` at 0x439f19 and
+0x439f3d, `PUSH -0x1` at 0x439f99). Run by
+`tools/emu/char_select_scrollbar_nudge.py` --mutation-check, 2026-12-16: both
+accessors hooked with scripted replies, the widget global's neighborhood
+seeded with decoy dwords, and the call log, EAX and memory compared against a
+model; 8 mutants, each caught by the fixed cases. d2d: the keyboard port at
+`apps/d2d/main.cpp:1705` moves `csu.scroll` directly.
+
 ## Slot contents (`FUN_004380f0`, list built by `FUN_00438ad0`)
 
 - Kind-4 records are text boxes. The dispatcher (`FUN_004f93c0`) passes
   x/y in ECX/EDX (fastcall) and pushes: `+0x14` left margin, `+0x18` top
   margin, `+0x2c` flags (2 centre, 0x10 right, 4 = has scrollbar). Slot
   boxes `0x84+i`: 200x92, **left margin 76, top margin 3**, flags 0x20.
-- Lines, top to bottom: `[title ]name` in red (hardcore) / gold, then
-  `"Level" (string 0xfd9) N ClassName` in white, then string 22731
-  "EXPANSION CHARACTER" in green if status & 0x20, then string 10927 in
-  gold if the ladder byte is set; Battle.net adds an expiry line.
+- Record `0x84` (bytes at `0x70a5d0`): kind 4, (37, bottom 178),
+  200x92, margins 76 / 3, click `0x43a9d0`, font pair `0x7089c4`
+  (Font16), flags 0x20: left-aligned at x + 76 (`FUN_004fbf30`), and no
+  wrap (`FUN_004fc9b0`), which matters: 200 - 2 x 76 leaves 48 px. With
+  Font16's height 10 and the English spacing 4, the rows' baselines are
+  the slot top + 13, then every 14 px.
+- Rows, top to bottom, one `FUN_004fcff0` / `FUN_004fc9b0` each: the
+  title alone (`0x4382b2`; untitled, `FUN_00505640` returns `""`, not
+  NULL, so the row is added empty and the name is always second), then
+  the name (`0x438352`; on Battle.net `" {%s}"` adds the account), both
+  colour 1 (hardcore) / 4; `"Level" (string 0xfd9) N ClassName`, colour
+  0; string
+  0x58cb "EXPANSION CHARACTER", colour 2, if status & 0x20; string 0x2aaf,
+  colour 4, if the ladder byte is set; Battle.net adds an expiry line.
 - Title: `FUN_005068a0(class, progression, hc, lod)` → tier (classic
   <4/<8/<12, LoD <5/<10/<15; hardcore +3), `FUN_00505640` → hard-coded
   "Sir/Dame … King/Queen", "Slayer … Patriarch/Matriarch … Guardian".
@@ -76,7 +102,18 @@ characters. Companion to [[char-create-table]] and [[frontend-menu-table]]
   ghost is `monsters\RH\COF\RHTNHTH.cof`: one TR layer (lit), 16
   frames, one direction. `FUN_005066c0` stores the tint bytes minus one
   (compcode.md "Tints").
-- Order: newest first — inserted by last-played time, descending.
+- Folder scan (`FUN_00438f70`): `*.d2s`, copying the name only up to its
+  first dot; the resulting name must be 2..15 bytes, must not start `_`,
+  and must not end `-`. `FUN_0043c8a0` reads the save header. The scanner
+  passes the `WIN32_FIND_DATAA` last-write `FILETIME` low and high words to
+  `FUN_00438ad0`.
+- Order (`FUN_00438ad0`): in expansion mode, newest file `FILETIME` first,
+  compared as an unsigned high word and then unsigned low word. Equal times
+  retain the folder enumeration order. The saved header's `last played`
+  field is not used for this ordering.
+
+The scan and forwarding are rerun by `tools/emu/save_folder_scan.py` with
+the Win32 folder calls and the two downstream functions hooked.
 
 ## Scrollbar geometry (`FUN_005084f0` / draw `FUN_00508370`)
 
@@ -147,6 +184,21 @@ clears `0x779dd8`, then reads the mode `DAT_007795ec` (written by
   adds a line (`FUN_0043a460(.., .., 1, 0xc)`, `0x70cc04` = the count).
   Then `FUN_00438f70` scans the save folder.
 - Every mode then runs `FUN_00439210` and the drawer `FUN_00438560`.
+
+The line builder, `FUN_0043a460(name, line, kind, type)` (`RET 0x10`,
+giving 1): a 0x350-byte block from the debug allocator (`.\Src\CharSel.cpp`
+line 0xbaf), the first wide string narrowed into it at +0 with a 0x100 byte
+capacity (`FUN_005263e0`), the second copied wide at +0x100 (`wide_copy`),
+the face bytes at +0x300 cleared with +0x301 set to 1, the tint bytes at
++0x310 filled with 0xff, the portrait composite `FUN_005066c0(type, 5,
++0x300, +0x310)` kept at +0x338 with `kind` at +0x334, layer 0
+(`FUN_005051a0`), frame 0 (`composite_set_frame`) and mode 5
+(`composite_set_mode`), then the block appended to the list threaded through
++0x34c behind `0x779dbc`, `0x779dc4` bumped and `FUN_00438560` run. The
+four call sites push `(name, line, 1, 0xc)` twice and `(name, line, 2,
+0x12)` twice, the second pair from `char_select_count_line`
+(`FUN_0043a610`) and `FUN_0043aab0`. `tools/emu/char_select_line_add.py`
+runs the builder on random cases.
 
 The save folder scan, `FUN_00438f70`:
 

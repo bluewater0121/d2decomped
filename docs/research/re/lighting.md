@@ -1,7 +1,7 @@
 # Lighting and time of day — game.exe 1.14d
 
-d2d: `components/rules/light.hpp` (`Day`, `LightGrid`, test_light),
-`frame_light` (town.hpp) and `Lighting` / `blit_dt1_tile_lit` (tile_blit.hpp).
+d2d: `components/rules/world/light.hpp` (`Day`, `LightGrid`, test_light),
+`frame_light` (session.hpp) and `Lighting` / `blit_dt1_tile_lit` (tile_blit.hpp).
 
 ## The day (ENVIRONMENT\Env.cpp)
 
@@ -70,6 +70,27 @@ The environment struct is 0x38 bytes. `FUN_0061be40` makes it, and
 - **Ambient sound:** day while the phase index is 1..3 (`FUN_004e42e0`
   via `FUN_0061c220`), so 0° to 180°; else night.
 
+### The colour blend (`FUN_0061bce0`)
+
+The ambient bytes +0x18..+0x1a come from blending between two day-cycle
+keyframes: `0x744438` when the stack word is 3, else `0x7443f0` when the flag
+at environment +0x30 is zero and `0x744480` when it is not; light_step_set
+names the same records. Each entry is
+12 bytes — a time-like dword and RGB at +8..+0xa. With n = phase [0], j wraps
+to 0 when n + 1 reaches 6; from times ti/tj, scale s and the base time B the
+blend runs on `D/V` with D = B − (ti × s) and V = ((tj × s) − (ti × s)), both
+wrapped to int32. Each channel is its entry byte plus `trunc(diff × W + 0.5)`,
+where diff is the keyframe's byte difference per channel and W a single shared
+quotient; V of 0 truncates each channel indefinite (0x80000000). An index past
+5 would read beyond the table; the oracle keeps its cases below that.
+
+Two details cost time to find. The decompiler shows the flag test as EBX[0xc]
+while the instruction reads [EBX+0x30], and objdump plus Ghidra label the D8 C1
+sequence a multiply while it adds (probed through stored results: it is FADD).
+The oracle `tools/emu/phase_colour_blend.py` models this; it runs one
+emulator per case because state from an earlier call in the same process shifts
+the +0x1a byte by one that FNINIT before each call does not clear.
+
 ### Environment accessors
 
 `FUN_0061aa60(game)` returns the environment record at game `+4` and asserts
@@ -126,8 +147,13 @@ The environment lookup was hooked; no d2d parity claim is made.
   0 (LAB_004757a7). Then the frame rate, 0x7a04a8, the frames of the last 3 s over 3
   (`FUN_0044cce0`): 9 or less 0, 10 to 12 gives 1, 13 to 15 keeps a level of 1 or more
   (LAB_004757ba) or gives 1, more keeps the option's. A change waits 2000 ms from the
-  last (LAB_004757da). Read from the code, no oracle. d2d has the row (`gamemenu.cpp`), which
-  changes nothing here, and no drop by frame rate.
+  last (LAB_004757da). The count is the game loop's (`FUN_0044efa0`: a frame drawn adds one
+  to 0x7a04ac; a game's start sets 0x7a04a8 to 25). Medium and High differ only in 0x72a348,
+  which this reads only under Low. Read from the code, no oracle. d2d: `rules::LightQuality`,
+  fed by ClientSession::draw with the row and the frames it draws (test_light).
+- **At quality 0** (`FUN_004748d0`'s head, after a radius outside 1..255 returns): another
+  player's type 0 light (owner +4 not the player's unit) of 16 eighths or more is 16, every
+  type 1 light 8, type 3 not stamped (`rules::light_radius8`).
 - **Sampling:** `FUN_00475aa0(x, y)` reads the entry at (x >> 3, y >> 3),
   clamped to 0..47.
 
@@ -156,8 +182,15 @@ and the day's:
   setfunc 2 (`FUN_004d87e0`, from the state's table at 0x72a690), which only
   `cloak_of_shadows` (state 153) has: in 5, hold 3/5 of the skill's auralen,
   back 2/5, so level 1's 200 frames are about 5 s black then 3 s back. And
-  event 1 in level 4 (0x46aee0, sent by `FUN_00593710` as the Cairn Stones
-  open): in 40, hold 220, back 40, from missile `cairnstones` (288).
+  event 1 in level 4 (`LAB_0046aee0`, sent by `FUN_00593710` as the Cairn
+  Stones open): the current client player (`FUN_00463de0`) and its room
+  (`FUN_00620bb0`) must exist. `FUN_0065a620(room, 2, 0x11)` walks the room's
+  near list for StoneAlpha; none ends the handler. Its x and y from
+  `FUN_0045adf0` / `FUN_0045ae20` go to `FUN_004cdb40` as client missile
+  request 0x120, flags 1. Then the dip is in 40, hold 220, back 40, from
+  missile `cairnstones` (288). `tools/emu/cairn_event.py` runs this entry and
+  those boundaries for real; `test_cairn_client_event` freezes its six
+  gate, position, row and lifetime cases against `rules::cairn_client_event`.
 - **The dip, frame by frame** (`FUN_0046ad10`, from `FUN_0046beb0` while
   0x7a742c is set): the fill with no event (`FUN_00474550` flag 0: the
   level's light, else the day's) times the cosine (the table at 0x707800)
@@ -180,16 +213,23 @@ and the day's:
 `tools/emu/level_ambient.py` runs events 12 and 13 and Cloak's dip with Levels.txt's
 values; the Den's flash and the Cairn Stones' event 1 aren't run. d2d fills
 from the level's light (`frame_light`), ahead of it the Den's case and
-Diablo's release (`Town::event_ambient`, `rules::release_light`: the View's
+Diablo's release (`ClientSession::event_ambient`, `rules::release_light`: the View's
 `diablo_red`, or a joined game's 0x89 12 / 13); its colour is dropped, as
-every light's. The dip (`rules::AmbientDip`, `Town::dip_tick` each client
+every light's. The dip (`rules::AmbientDip`, `ClientSession::dip_tick` each client
 frame) starts from Cloak of Shadows' state on the player or a Shadow
 (`Fight::cloaks`, `World::cloak_dips`: every player gets it, as each client
 sees the state set), and from the Cairn Stones opening (`World::cain_operate`,
 `rules::cairn_dip` from Missiles.txt's row: a player in Stony Field with a
 StoneAlpha, object 17, in the rooms near theirs, as game.exe's client tests at
-0x46aefc with `FUN_0065a620(room, 2, 0x11)`; `test_cairn_dip`). A joined game's state 153 (0xa8 / 0xaa)
-and event 1 don't start one.
+0x46aefc with `FUN_0065a620(room, 2, 0x11)`; `test_cairn_dip`). A joined game's
+S->C 0x89 event 1 starts it the same way (`LAB_0046aee0`: the client player's room,
+that test, then `FUN_0046ae50(Param1, Range - 2 x Param1, Param1, 4, 1)`;
+`ClientSession`'s net step). A joined game's state 153 starts one too: S->C 0xa8 and
+0xaa run each state's setfunc as it's read (`FUN_004d9e60`), and
+`FUN_004d87e0` takes the state's stat list's skill (0x15e) and level
+(0x15f), none for a skill past Skills.txt, its auralencalc at that level
+(`FUN_00646ca0`) and the level of the unit's room (`FUN_0061a1b0`)
+(`rules::state_cloak_dip`, `NetGame::cloak_casts`; `test_ambient_dip`).
 
 The fill runs over the whole grid for the player's room, then for each other
 room in its near list (`FUN_00619790`, `FUN_00619730`) over the cells under
@@ -263,14 +303,27 @@ there; Act 5 is outside todo.md.
   3dfx 4, opengl 5, d3d 6, rave 7. So neither software mode gets here. They
   fill 6 × 6 vertices of 12 bytes, the raised-roof rule the same: a non-zero
   height gives each +0xc and the environment's RGB. `FUN_004de260` adds
-  `FUN_004f6760`, which asserts driver 4 or more and perspective on. d2d copies
-  the software path, so it isn't affected. The driver has its own test
+  `FUN_004f6760`, which asserts driver 4 or more and perspective on. For
+  `FUN_004de190` (the floor/roof vertex fill for a 0x100 material) each projected
+  vertex's +4 slot picks up a signed offset from `DAT_0071146c` — negated when EAX
+  is 1, positive when 2 — and with the corner flag set only the four corners go;
+  traced by tools/emu/vertex_grid_project.py (names vertex_grid_project). d2d
+  copies the software path, so it isn't affected. The driver has its own test
   (`FUN_00405c30`: 3dfx 4, window 1, d3d 6, else 3), so opengl, rave or d3d
   with window send this table to a software driver. A default setup doesn't: the config starts
   zeroed, D2.ini's VIDEO keys default to 0 (switches.md), and the registry's `Render` is
   only written (`FUN_006b2f60`, its one reference LAB_006b2fe6, RegSetValueExA). It
   takes `-opengl`, `-rave` or `-d3d` with `-w`, by switch or D2.ini key. What the driver does
-  with the table wasn't followed. Read from the code, no oracle.
+  with the table wasn't followed. `FUN_004ddfd0` itself was traced on
+  2026-12-14 (`Disasm` of its 160 bytes; `XrefsTo` lists one caller,
+  `FUN_004de410` at `0x4de567`): EAX a mode that adds or subtracts the
+  environment offset `(g + (g < 0 ? 3 : 0)) >> 2` of `[0x71146c]` from its
+  first stack word, then fills the 6 × 6 grid of 12-byte cells — every one
+  when the third stack word is 0, only the four corners otherwise — each
+  holding `FF FF FF FF`, `((j - i) << 4)` plus that word at `+4` and
+  `word3 + (i + j) * 8` at `+8` (`tools/emu/lighting_vertex_grid.py`; its
+  `--mutation-check` catches five defects). What the driver does with the
+  table after that wasn't followed.
 - **Walls** (`FUN_004df1c0`) and **lower walls** (`FUN_004dedf0`, from
   `FUN_004df480`) take 0x6db9d8[direction] lights (6 for DT1 directions 1..9) at spots
   from the tile's cell origin (its subtile, not where it's drawn), by
@@ -290,6 +343,7 @@ there; Act 5 is outside todo.md.
   The driver (0x72f6d0 +0x9c / +0xa0: 0x5131b0 / 0x5130a0) draws each
   32-pixel block with its corner lights through the game's callbacks
   (0x72da60).
+- **`FUN_004dedb0`**(stdcall, `ret 8`): reads the index from `[EAX]`, stores `0x6db9d8[index]` into the first stack argument's target and returns `index*0x30 + base`, base being `0x72a9e8` when the second stack argument is zero and `0x72abc8` otherwise (the same behind/in-front pair as above). The scanner and `Ghidra XrefsTo` find no callers: dead code. d2d: **not ported**.
 - **A wall block** (`FUN_004f8120`): flat at the left light >> 3 when
   its corners differ by under 10 in all (`FUN_004f8050`; level 31
   unlit, `FUN_004f7ea0`), else the ramp from left >> 3 to right >> 3
@@ -325,6 +379,11 @@ from the code, no oracle.
 
 - **Options:** Video Options "Blended Shadows" (registry, default on;
   `FUN_004f5200` sets 0x72da5c) and "Light Quality" (the grid's shadows).
+  Nothing reads 0x72da5c: the binary holds its address four times, the
+  store, a getter at 0x4f51f0 that nothing calls, and a toggle at 0x4f54d0
+  reached only through the uncalled thunk 0x4776a0 (a byte scan for the
+  address, for 0x72da48..0x72da58 as bases, and for calls and pointers to
+  the three). The option changes nothing; shadows are always blended.
 - **The alpha tables:** PL2 +0x3500, three 256 × 256 tables (D2WinPalette
   copies them to 0x7ee468.. and hands the driver pointers in that order,
   `FUN_004fb010`). Table k mixes T[a][b] = a · (1 − w) + b · w with
@@ -332,15 +391,14 @@ from the code, no oracle.
 - **Tile shadows** (orientation 13): driver +0xa4 (0x512f90) draws each
   block through callback `FUN_004f82d0` at alpha 0xc0 → table 0 as
   T[ground][tile] (the screen byte picks the row): a quarter of the ground
-  under three quarters of the tile, unlit. With Blended Shadows off,
-  opaque. They go in the shadow pass `FUN_004df510`, with the units'
+  under three quarters of the tile, unlit. They go in the shadow pass `FUN_004df510`, with the units'
   shadows, after every floor (`FUN_004ded10`) and the rain's splashes: a
   shadow reaching over the next cells isn't painted over by their floors.
 - **Unit shadows:** driver +0x90 (0x5122e0 → `FUN_00601730` →
   `FUN_00608d60`) draws the frame from its bottom row up, every other row,
   each output row one up and one left: half as tall, leaning up-left from
   (x + xoff + yoff / 2, y + yoff / 2). Each pixel becomes T0[ground][0]:
-  a quarter of the ground (black when not blended). MonStats2 Shadow says
+  a quarter of the ground. MonStats2 Shadow says
   which monsters cast one (all of them in 1.14d). Objects cast one too:
   `FUN_004dc710` marks every object drawn (unit +0xc8 bit 0x80), and
   `FUN_004dd7c0` lists each such unit for the shadow pass (`FUN_004dd6e0`
@@ -371,25 +429,41 @@ from the code, no oracle.
 - Tile shadows keep a quarter of the ground (`blit_dt1_shadow`), drawn
   after every floor; players', NPCs'
   and monsters' composites cast shadows after the floor pass
-  (`shadow_composite`), each pixel once however many layers cover it.
+  (`shadow_composite`), each shadow layer on its own as `FUN_00471620`
+  draws them (`FUN_004db090`: the COF layer record's shadow byte; per layer
+  `FUN_004f6540` -> `FUN_00608d60`, `*dst = T0[*dst][0]`), so two layers
+  over one pixel darken it twice.
 
 - Walls shadow the player's and objects' lights (`stamp_shadowed`, as
   `FUN_00474d70`: the rings, the blend toward the light, 16 behind a
   blocked subtile); monsters' and missiles' lights (type 1) aren't.
-  Light Quality is taken as high.
+  `FUN_00474a70` samples the player's square from ((x − x & 7) − r) >> 3
+  (and the same on y): a subtile up and left of (x >> 3) − (r >> 3) unless
+  r is a multiple of 8, so the blocked map sits that one subtile off the
+  light's own; `FUN_004750f0` (a static light) samples round the unit's
+  subtile. `FUN_00474d70` clears only the first 0x1000 bytes of its 64 × 64
+  int shade table (0x7a8a50), so an edge row or column of an even-sided
+  square, past the rings it fills (2 .. r >> 3), keeps what an earlier stamp
+  left there; d2d starts each square clear (not modelled).
+  `tools/emu/light_shadow.py` (tables cleared per case) against
+  `LightGrid::stamp_shadowed`: tests/test_light_shadow.cpp.
+  At quality 1 or 0 the player's light is a plain stamp too (Light Quality above).
 - Light types from their callers of `FUN_00474160`: the player
   (0x460cf0) and a monster's light-radius stat (0x4ae2ee,
-  `FUN_004ae210`: a hireling with a light-radius item) type 0; missiles
-  (0x470555) and MonStats2 lights (0x4c56d7, 0x4cdac5) type 1; objects
+  `FUN_004ae210`: a hireling with a light-radius item) type 0; overlays
+  (0x470555 in `FUN_00470390`: Overlay.txt InitRadius +0x70, Radius +0x74,
+  Red / Green / Blue +0x7d..+0x7f), a client missile (0x4f3630) and MonStats2 lights (0x4c56d7, 0x4cdac5) type 1; objects
   (0x4bc5bc, `FUN_004bc580`) and 0x4d6f85 type 2 (cached shadows,
   `FUN_004750f0`). `FUN_004d6d40`'s 0x4d6f85 wasn't followed; 0x4accef, 0x4acd2c (type 0) and
   0x4f3630 (type 1) are three more callers, not followed.
 - Type 2 is shaded at any quality (`FUN_004755a0`): `FUN_004750f0` fills its table once
   (+0x2c, LAB_0047540b), `FUN_00475420` stamps from it, and a new radius frees it
   (LAB_004755ff). Type 0 is shaded only above quality 1 (LAB_00475661); otherwise it's a plain
-  `FUN_004748d0`. d2d shades objects' lights by reading the map each frame (`stamp_shadowed`),
-  so at quality 2 only the cache differs: a blocked subtile that changes after the first stamp.
-  How many lights have a door or the like in reach wasn't measured. Read from the code, no oracle.
+  `FUN_004748d0`. d2d keeps each object's and portal's shade (`LightGrid::shade_square`, read
+  off the level's collision) from its first stamp and makes it again only for a new radius or
+  level (`frame_light`'s `shades`, `stamp_shaded`), so a door that opens later doesn't re-shade
+  it (test_light). game.exe frees the cache with the light (its unit gone from the client);
+  d2d drops one unseen for 2 s, as its radius eases. Read from the code.
 - Checked live (Lut Gholein, game.exe under Wine, light grid at
   0x7b0e68 vs `debug light` with `--toggle light_grid=off`, the same
   spot and time of day): all 48 × 48 entries and the blocked subtiles
@@ -400,7 +474,6 @@ from the code, no oracle.
 
 - The Den of Evil's light once cleared: quests.md "The Den lights up".
 
-ponytail, not yet: type 2's cached shadows (deviations.md approximation 5).
 
 ## The unit under the cursor
 
@@ -468,5 +541,6 @@ uv run python static_light_cache.py --exe /path/to/Game.exe --mutation-check
 ```
 
 The oracle requires the 1.14d executable hash and catches four planted model
-mutations. It needs no MPQs. The existing per-frame d2d approximation and
-its gameplay impact are not reverified by these stock-only checks.
+mutations. It needs no MPQs. d2d's cache (`frame_light`'s `shades`) follows the build-once,
+rebuild-on-radius rule above; it starts from a zeroed square, so the stale-scratch
+case isn't reproduced, and no d2d-vs-oracle diff runs.

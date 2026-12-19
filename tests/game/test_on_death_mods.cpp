@@ -8,11 +8,13 @@
 // Needs the game data.
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
 #include <fight.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <level.hpp>
 #include <level_ids.hpp>
 #include <rules.hpp>
 #include <uniques.hpp>
@@ -58,7 +60,7 @@ int main() try {
     for (const int row : { horror_row, fallen_row }) {
         Monster dying = make_monster(*data, row, 100, 100, rng, 0);
         dying.align = 0;
-        dying.hit_points = dying.last_hp = 50;
+        dying.hit_points = 50;
         fight.monsters.push_back(std::move(dying));
     }
     fight.boss_events({}, 1000);                                   // alive: nothing

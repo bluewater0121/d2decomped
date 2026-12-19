@@ -175,6 +175,12 @@ int run() {
     fs::create_directories(home / "Library/Containers/com.isaacmarovitz.Whisky/Bottles/B1/drive_c");
     fs::create_directories(root / "custom" / "drive_c");
 
+    const auto cd_era = root / "cd_era", cd_era_stale = root / "cd_era_stale", cd_era_beside = root / "cd_era_beside";
+    const auto layer = root / "LODPatch_114d.exe";
+    for (const auto& dir : { cd_era, cd_era_stale, cd_era_beside }) classic(dir, true, { 1, 0, 13, 60 });
+    mpq(cd_era_stale / "patch_d2.mpq");                   // an older patch's, beside a 1.00 Game.exe
+    write(cd_era_beside / "lodpatch_114d.exe", "");       // beside the MPQs, any case
+    write(layer, "");
     const auto before = snapshot(root);
 
     // --- file_version ---------------------------------------------------------
@@ -220,6 +226,15 @@ int run() {
     auto overlay = classify(vs_dir, "t", vs_twin);
     assert(overlay && overlay->version == Version::v114d && overlay->patch_mpq.parent_path() == vs_twin);
     assert(classify(vs_dir, "t")->version == Version::v114_other);
+
+    // --- patch_problem: what d2d refuses to start on, and the launcher to launch
+    assert(patch_problem(lod114d, {}).empty());
+    assert(patch_problem(cd_era, {}).find("not 1.14d") != std::string::npos);
+    assert(patch_problem(cd_era, layer).empty());
+    assert(patch_problem(cd_era, root / "gone.exe").find("gone.exe not found") != std::string::npos);
+    assert(!patch_problem(cd_era_stale, {}).empty());
+    assert(patch_problem(cd_era_beside, {}).empty());
+    assert(patch_problem(root / "nowhere", {}).empty());
 
     // --- Wine .reg text -------------------------------------------------------
     const std::string reg =
@@ -328,6 +343,13 @@ int run() {
     assert(data.dir.empty() && data.error.find("d2d.cfg") == 0);
     data = resolve_data_dir("", "", none, none, "");
     assert(data.dir.empty() && data.error.find("no Diablo II data") == 0);
+    // -direct (FUN_004fab90 0x4fac3f): a folder given explicitly needs only to exist; a drop-in still its MPQs.
+    data = resolve_data_dir(none.string(), "", exe_dir, cwd, "", true);
+    assert(data.dir == none && data.from == "--data");
+    data = resolve_data_dir("", "", none, none, (root / "gone").string(), true);
+    assert(data.dir.empty() && data.error.find("d2d.cfg") == 0);
+    data = resolve_data_dir("", "", none, cwd, "", true);
+    assert(data.dir == cwd && data.from == "drop-in");
 
     // Read only: nothing the probes touched changed or appeared.
     const auto after = snapshot(root);
@@ -352,11 +374,9 @@ int run() {
 }
 
 // An uncaught filesystem_error is a silent abort on Windows; say what it was.
-int main() {
-    try {
-        return run();
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "test_install: %s\n", error.what());
-        return 1;
-    }
+int main() try {
+    return run();
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "test_install: %s\n", error.what());
+    return 1;
 }

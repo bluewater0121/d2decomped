@@ -130,7 +130,10 @@ deaths.
   rings)`): for ring c = 1 .. rings − 1, rows r = c, c − 2 .. > −c, columns
   k = −c, −c + 2 .. < c: the (2 size + 1)² square centred on spot + (k − 1,
   r − 1) (`FUN_0064d800`: no bit of mask) in a room → spot + (k, r). d2d:
-  `Level::free_area`.
+  `Level::free_area`. The mask reaches `FUN_0064d800` whole, so 0x3f11's
+  unit bits (0x1000 / 0x2000, stamped by `FUN_0064ea90`) see who stands
+  there: d2d's `units` argument (the Dark Wanderer's afterglow and the seal
+  flashes pass their level's crowd; `tests/game/test_free_area_units.cpp`).
 - **All five open and three bound deaths** (seal op, the start point's
   InitFn 55 `FUN_005b5590`, or a death `FUN_005b52e0`): `FUN_005b5230`
   once (+0x13): every monster in level 108 but Diablo, not dead, not a
@@ -276,7 +279,7 @@ only; reads `QuestRecord` but never writes it. Not ported.
 | 345..347 hellfire | 22 `FUN_0054fb40` | mode 2 unless the objects.txt flags +0x141 / +0x13f say; event 0 at +25 frames |
 | 259, 373 skeleton spawns | 26 `FUN_005500e0` | mode 1 (client fn 7 plays it) |
 | 358, 359 hell brazier | 34 `FUN_005500f0` | an **objrgn** step: odd → mode 1 |
-| 380 burning soul | 51 `FUN_005501f0` / 48 `FUN_005869f0` | init: mode 1 / 2 → event 9 at +35; operate: rand(100) < 90 → a chest drop (`FUN_00585b90`) and mode 5; else mode 1, events 1 and 9 (+20) |
+| 380 burning soul | 51 LAB_005501f0 / 48 `FUN_005869f0` | init: mode 1 / 2 → event 9 at +35; operate: rand(100) < 90 → a chest drop (`FUN_00585b90`) and mode 5; else mode 1, events 1 and 9 (+20); objects.md "Trapped souls, stashes, evil urns" |
 | 383, 384 souls | 2 / 3 | the usual urn / chest |
 | 255 diablo start point | 55 `FUN_005b5590` | a4q2's +6 / +8 (and the all-seals check) |
 | 131 the flash | 59 | in level 108 its event 7 makes the seal's boss |
@@ -344,9 +347,13 @@ end (Tyrael's portal, cinematic 5) waits for Act 5.
 
 `FUN_00544350` sets only the state (+0xc). The log moves through
 `FUN_00544300(record ECX, log DL, callback, arg, flag)`: +0xb = DL, and
-with flag 1 the callback over the players (`FUN_005b3940` / `FUN_005b4e40`
-/ `FUN_005b59c0`: S→C 0x5d to each unless done (bit 0 or 15) without 13 /
-14). Besides the joins (2 / 1 / 1, written directly):
+with flag 1 the callback walks the players. `FUN_005b3940`, `FUN_005b4e40`
+and `FUN_005b59c0` select difficulty from game +0x6d, get player data with
+`FUN_006221a0`, and test their respective words 0x19, 0x1a and 0x1b with
+`FUN_0065c310`: done or closed (bit 0 or 15) suppresses the send unless bit
+13 or 14 is set. A pass calls `FUN_00544190` with record 0x16, 0x17 or 0x18.
+`tools/emu/quest_log_sends.py` runs all 16 combinations per callback.
+Besides the joins (2 / 1 / 1, written directly):
 
 | quest | where | log | sent |
 |---|---|---|---|

@@ -43,15 +43,40 @@ Range `0x004fa9b0–0x004fb100` (thin C++ wrappers around Storm).
 | `0x4fa9b0` | `HSFILE OpenFile(const char* localName, HANDLE mpq)`             | Copies name to stack, calls `FUN_00517079(0, ".\\Src\\D2WinArchive.cpp", 0x41)` (Storm read wrapper) then `FUN_00601340(handle, &out, __FILE__, __LINE__, -1, 0)`. Returns `out`. This is `SFileOpenFileEx`-shaped. |
 | `0x4faa40` | `HSFILE OpenFileWithFlags(const char* name, DWORD flags, HANDLE)` | Same shape as above, extra flags arg forwarded — matches `SFILE_OPEN_FROM_MPQ`/`SFILE_OPEN_PATCHED_FILE`. |
 | `0x4faae0` | `void CloseFile(HSFILE)`                                         | `FUN_00601a50(h)`; then `SMemFree` (`FUN_0040b3c0(0x5c, 0)`) if handle non-null.                         |
-| `0x4fab90` | `int InitPrimaryMpqs()`                                          | Opens the 7 primary archives with priorities `1000, 1000, 1000, 1000, 1000, 5000, 3000` via `FUN_00517332`. Stores handles at globals `0x007d561c/5608/5624/560c/5620/5630/5634`. |
+| `0x4fab90` | `int InitPrimaryMpqs()`                                          | Opens the 7 primary archives via `FUN_00517332`: d2data, d2sfx, d2speech, d2delta, d2kfixup at priority `1000`, patch_d2 at `5000`, d2exp at `3000` (names in ECX: `0x6dc770`, `0x6dc764`, `0x6dc754`, `0x6dc748`, `0x6dc738`, `0x6dc728`, `0x6cd3a0`). Stores handles at globals `0x007d561c/5608/5624/560c/5620/5630/5634`. |
 | `0x4fac90` | `bool IsInstallMissing()`                                        | Probes for `d2char.mpq` via `GetFileAttributesA`, with one fallback path attempt. Returns `true` when missing. |
 | `0x4fad10` | `int OpenExpansionMpq(...)`                                      | Opens `d2exp.mpq` under one of two priority slots (`DAT_007d5614` or `DAT_007d562c`) depending on a flag. |
-| `0x4fad70` | `void CloseExpansionMpqs()`                                      | Walks 6 handles, closes each via `FUN_005173ac` (Storm close wrapper).                                   |
+| `0x4fad70` | `void CloseExpansionMpqs()`                                      | Walks 6 handles, closes each via `FUN_005173ac` (Storm close wrapper), then zeroes the global; a null handle skips both. Verified by `tools/emu/close_expansion_mpqs.py` (close-expansion-mpqs.md).                                   |
 | `0x4fae00` | `void CloseAllMpqs()`                                            | Closes the 8 primary handles + calls `CloseExpansionMpqs`. Full teardown.                                |
-| `0x4faec0` | `int InstallOptionalMpqs(name, expName, ?, callbackTable)`       | Installs `d2exp.mpq` (or `d2delta.mpq` — needs confirmation) with optional callback (VTBL slot `+0x211`). |
+| `0x4faec0` | `int game_data_archives_open(ECX key, EDX handle, path, table)`  | Opens five archives into the globals `0x7d5610/5628/5604/5618/562c`; the `table` pointer's `+0x211` entry decides the short road. See "The optional archives". |
 | `0x4fb010` | `void InitFilePools()`                                           | Sets up an array of 49 × 256-byte and 13 × 256-byte scratch buffers — used by `SFileReadFile` chunked reads. |
 | `0x4fb0c0` | `void* SlotAt(int)`                                              | `return &DAT_007d6468 + i * 256;` — 256-byte slot lookup into the read-pool array.                       |
 | `0x4fb0d0` | `void MaybeReleasePool()`                                        | Timed pool release: if 0x7d1 (2001 ms) since last use, decrement refcount and free.                     |
+
+## The optional archives (`FUN_004faec0`)
+
+`game_data_archives_open` takes `ECX` a key and `EDX` a handle plus two stack
+words, a path and a pointer, and `RET 8`. `FUN_00406d20` (`get_74c82c`)
+nonzero clears the key and the handle, and the global `0x7d562c` is cleared
+before anything else runs.
+
+- `FUN_00408f20`, the expansion check, answering 0 sends the body down the
+  short road: two opens of the path with the key and the `0x3e8` timeout into
+  `0x7d5610` and `0x7d5628`, `0x7d5604` and `0x7d5618` cleared, and 1 when both
+  handles came back.
+- The pointer's `+0x211` entry runs when the pointer is nonzero; an answer of 0
+  takes that same short road, and the pointer being 0 skips the call.
+- The long road opens five: `0x6dc77c` and `0x6dc7b4` of a null path with the
+  key and `0x3e8`, then `0x6dc7a4`, `0x6dc798` and `0x6dc788` of the path with
+  the handle and `0xbb8`. The handles land in `0x7d5610`, `0x7d5628`,
+  `0x7d5604`, `0x7d5618` and `0x7d562c`.
+- The five are then weighed in that order, the last one by the open's own
+  return: a zero anywhere runs `FUN_004fad70` (`CloseExpansionMpqs`) and
+  answers 0, and a clean set answers 1.
+
+Oracle: `cd tools/emu && .venv/bin/python game_data_archives_open.py --exe
+<game.exe> --mutation-check` (the four helpers and the `+0x211` entry are the
+oracle's, and the five globals are poisoned before each run).
 
 ## The client's DC6 loaders — `.\CORE\ARCHIVE.CPP`
 
@@ -73,8 +98,13 @@ through `Mpqs::try_read` and parses with `d2d::dc6::Sprite`, which frees
 with its owner; there is no one-to-one function. What `FUN_00517079` and
 `FUN_00601340` do with a missing or bad file isn't traced here.
 
-Verified by `tools/emu/archive_dc6.py` against stock 1.14d: the file read,
-cel build and free are captured, not run.
+Verified by `tools/emu/archive_dc6.py` against stock 1.14d: the file read, cel build and free are captured, not run.
+
+The formatter and the extension append, in address order:
+
+| addr | in | does |
+|---|---|---|
+| `0x5fe210` | buffer, flag, format word and argument word (`ret 0x10`) | Three words to `FUN_00682da1` (the detail formatter [source-error-detail.md](source-error-detail.md) reads), then it appends the pointer at `DAT_00741f00` (`".dcc"`) when its flag and `DAT_00741efc` are both set and the one at `DAT_00741f04` (`".dc6"`) otherwise, moving `strlen + 1` bytes past the buffer's own terminator with `MOVSD.REP` and `MOVSB.REP`. No call site in `XrefsTo 0x5fe210` on 2026-12-10; `tools/emu/cel_extension_append.py` is the transcription. |
 
 ## Storm entry points (already recovered by name)
 
@@ -93,17 +123,17 @@ The ones that matter for a port:
 Storm assigns each opened MPQ a priority; `SFileOpenFileEx` searches
 higher-priority MPQs first. `InitPrimaryMpqs` uses:
 
-| priority | archive(s)                    | why                                                        |
-|---------:|-------------------------------|------------------------------------------------------------|
-| 5000     | `d2music.mpq`                 | rarely overlaps other MPQs — cheap to keep high            |
-| 3000     | `d2Xmusic.mpq`                | LoD music, same reason                                     |
-| 1000     | data/char/sfx/speech/video    | base game content — all equal so first-registered wins     |
+| priority | archive(s)                    |
+|---------:|-------------------------------|
+| 5000     | `patch_d2.mpq`                |
+| 3000     | `d2exp.mpq`                   |
+| 1000     | `d2data.mpq`, `d2sfx.mpq`, `d2speech.mpq`, `d2delta.mpq`, `d2kfixup.mpq` |
 
-Patch archives (`patch_d2.mpq`, `d2kfixup.mpq`, `d2delta.mpq`) are opened
-via a **separate** path — most likely `SFileOpenPatchArchive` layering
-over the base MPQs, giving them effective priority ∞ regardless of the
-number here. Look at `FUN_0051f14x` and `0x00524xxx` (the two other
-clusters that reference patch_d2/d2exp/d2data) to confirm.
+From the names `FUN_004fab90` passes in ECX (`0x4fab99`..`0x4fac24`) and
+the priorities it pushes. The patch is a plain archive at the top
+priority, opened like the rest (`FUN_00517332` → `FUN_00517299` →
+`FUN_0041ba60`), not a patch-archive layer. The other archives
+(`FUN_004fad10`, `FUN_004faec0`) aren't placed here.
 
 ## Would we port this?
 
@@ -116,11 +146,10 @@ adapter code: pick a priority order, open the archives, and expose a
 
 ## Open threads
 
-- Confirm the patch load path (`SFileOpenPatchArchive` layering vs. plain
-  open with high priority). Walk `FUN_0051f14x` next.
-- Identify `FUN_00517332`'s exact signature — it's not a direct Storm
-  export; likely a D2-side wrapper that adds tracking + priority
-  bookkeeping around `SFileOpenArchive`.
+- ~~Identify `FUN_00517332`'s exact signature~~ Resolved 2026-12-14: it is a
+  D2-side wrapper (`archive_open_with_retry`, archive-open-with-retry.md) that
+  allocates the tracking block, opens through `FUN_00517299` and retries via a
+  caller-supplied callback plus `Sleep(100)` on failure.
 - The read pool at `FUN_004fb010` looks like a chunked-read optimization
   for large sequential reads. Confirm before porting (may be avoidable
   with modern IO).

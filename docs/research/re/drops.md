@@ -1,10 +1,10 @@
 # Drops — treasure classes and item quality (1.14d game.exe)
 
-Our port: `components/rules/drops.hpp` (`tc_upgrade`, `roll_drops`,
+Our port: `components/rules/items/drops.hpp` (`tc_upgrade`, `roll_drops`,
 `roll_quality`, `made_quality`, `stand_quality`, `chest_round`,
-`gold_amount`, `add_auto_treasure`), `components/rules/shrines.hpp`
+`gold_amount`, `add_auto_treasure`), `components/rules/world/shrines.hpp`
 (`open_container`, `stand_item`), loaded in
-`components/game/gamedata/gamedata_load.cpp`, used by `components/game/loot.hpp`
+`components/game/gamedata/gamedata_load.cpp`, used by `components/game/items/loot.hpp`
 (kills) and `world/` (chests). Checked against game.exe by
 `tools/emu/drops.py` (see the end) and `tests/game/test_game_tables.cpp`.
 
@@ -131,6 +131,75 @@ starts from the seed as the monster's life left it. Find Item
 left the corpse's seed. A monster's unit seed is a step of the game seed
 (`game+0xd0`) when it is made (FUN_00555230 → FUN_00552df0: {low, 666}).
 
+Past the ring and drop-count housekeeping, DT's start only enters this
+class dispatch at all when the dying unit's MonStats row's byte `+0xe`
+has bit `0x10` set (`*(byte*)(row+0xe) & _DAT_006ce278`, that global
+holding `0x10`): `piVar1[1]` (the unit's class) first indexes the table
+at `[0x744304]+0xa78` (stride 0x1a8, count `+0xa80`) to find the row for
+this gate, but the value actually switched on past it is the row's own
+*BaseId* (the signed short at `+2`, re-read and re-bound-checked against
+the same count — confirmed by running FUN_005a6ff0 against a synthetic
+MonStats table in `tools/emu/drops_dt_class.py`, which caught this: a
+dying unit's raw class alone doesn't select the branch, its row's `+2`
+does): BaseId 0xd4 (212) rolls an inline burst effect (`FUN_0056ecb0`,
+then `FUN_0057e090` with param `0x581`); BaseId 0x1b9 (441 — the same id
+monster-ai.md's BaseId note ties to `siegebeast1`) calls
+**FUN_005a6eb0**; every other gated BaseId (not 0xd4 or 0x1b9) falls to
+**FUN_005a6df0**. Both FUN_005a6eb0 and FUN_005a6df0 take DT's start's
+own two arguments unchanged — the wrapper `param_2` and `piVar1` (the
+dying unit) — but not the same way: FUN_005a6eb0 takes them pushed on
+the stack (matching its own `ret 8`); FUN_005a6df0 takes them in the
+still-live registers EDI / EBX, not pushed at all.
+
+**FUN_005a6eb0** (`stdcall(wrapper, dying_unit)`, `ret 8`): calls
+`FUN_00552fd0(wrapper, dying_unit)` (an already-cited unit resolver,
+monster-ai.md "FUN_00552fd0 tests that the searcher is unbound",
+stats.md "a source unit FUN_00552fd0") and stops (falls to the tail
+below) if it returns null, or if its class is out of the same MonStats
+table's bounds. Otherwise it resolves that unit's (x, y) the same way DT's
+start does elsewhere (type 2 or 3..5 reads the static path fields `+0xc` /
+`+0x10`; otherwise FUN_006488c0 / FUN_00648900), asks FUN_00620510 for its
+size (code `0x3c01`), and feeds the position and size to FUN_00620bb0 then
+FUN_0064e7b0 (act1-end.md: "finds the nearest free spot"). When that spot
+exists and the *dying* unit's own alignment is unchanged
+(FUN_006259b0 == 0, frontier-ring.md's alignment test), it requests a mode
+through FUN_005dead0 at that spot, using the resolved unit's MonStats row
+Sk1mode (`+0x180`) and Skill1 (`+0x170`) columns (act1-end.md's
+`FUN_005dead0(game, mon, mode, skill, tgt, 0, 0)` shape) with the wrapper
+and the resolved unit as its own two leading arguments. On success it
+clears AI event 2 (`FUN_00540e60(2, 0)`, act1-end.md) and returns. Any
+failure along the way (no resolved unit, no free spot, the dying unit's
+alignment changed, or the mode request itself refused) instead calls the
+kill handler again, `FUN_0057ccb0(wrapper, resolved_unit, 0, 1)` (drops.md
+above: "A kill (FUN_0057ccb0) sets mode DT"). Read from
+`tools/ghidra/scripts/DecompileAt.java`, cross-checked against the raw
+disassembly at `005a6eb0`..`005a6fe3`, and run for real against a
+synthetic game (`tools/emu/drops_dt_class.py`); not ported (Act 5 siege
+content). d2d: no counterpart.
+
+**FUN_005a6df0** (every gated BaseId but 0xd4 and 0x1b9; `EDI` the dying
+unit, `EBX` the wrapper, both inherited live from DT's start, not
+pushed): walks
+the dying unit's room's unit list (room `+0x74`, next `+0xe8`) for players
+(type 0) that aren't already a corpse (`+0x10 == 0x11`, automap.md "a
+corpse"), within 2 of the dying unit (`FUN_006416d0`) and with a clear line
+of sight (`FUN_00622b50`, code `0x3c01` — the same code FUN_005a6eb0 above
+asks `FUN_00620510` for). For each such player it zeroes a 0x70-byte
+damage record, sets a field from the player's own life (stat 6,
+`FUN_00625480(player, 6, 0) >> 5`, combat.md "Life (stat 6)") and flags
+`1`, adding flag `4` when the player lacks state 0x36
+(monster-ai.md "`Monster::uninterruptable`"; `FUN_0057cee0` itself tests
+the same state on its kill-flag path, combat.md "Applying damage"), then
+runs it through the ordinary damage pipeline: `FUN_0057c1e0` (the
+MDR-before-resist step), `FUN_0057c6c0` ("Applying damage"), `FUN_0057cee0`
+(the get-hit reaction, missiles.md). So a monster whose MonStats row's
+`+0xe` byte has bit `0x10` set (the gate above), and whose row's BaseId
+isn't 0xd4 or 0x1b9, instead deals a life-scaled hit on death to every
+non-corpse player
+within 2 tiles with a clear line of sight. Run for real against a
+synthetic game (`tools/emu/drops_dt_class.py`), cross-checked against the
+raw disassembly at `005a6df0`..`005a6ea7`. d2d: no counterpart.
+
 A barricade door's death also clears its object (FUN_0057ccb0, `__fastcall`,
 ECX a context pointer passed on to `FUN_005a4ef0` and not traced further
 here, EDX the dying unit, param_3 its spot, param_4 whether to drop):
@@ -172,6 +241,15 @@ uses the area level for a chest, agreeing for a type-2 dropper (not
 verified here against `d2d_ai_area_monster_level`'s table); a player
 dropper (base stat 0xc) is not ported.
 
+A TC cell (FUN_00654440) is an item code when under 5 letters and Items has
+it; else a class name (flag 4); else a UniqueItems `index` name (flags 0x11,
+entry +0xa its row, +8 the row's base code), then a SetItems one (0x12). In
+1.14d only ROP (N) / ROP (H) name one: Annihilus (row 381, cm1). Its pick
+(FUN_0055a6d0) is quality 7 / 5 with the index + 1 to make, ahead of a forced
+quality (a chest's, param_5), which only the other items take. d2d: the
+loader's pass after SetItems (`gamedata_load.cpp`), `roll_class`,
+`Drop::special`; `tests/test_drops.cpp`, `tests/game/test_game_tables.cpp`.
+
 FUN_0055a550 (ECX item index, ESI dropper; game, quality, unique / set
 index + 1, flags) places it first (FUN_00555da0, no draws; none free →
 nothing made), then fills a 0x84-byte struct: +0xc ilvl (the dropper's
@@ -182,6 +260,14 @@ level, an object's area level), +0x2a / item data +0x30 version
 FUN_00555230 makes the unit: two steps of the game seed. FUN_00552df0:
 unit +0x20 = {low, 666} (the unit seed), +0x28 = low; FUN_00552e90: item
 data +0x10 = low, +4 = {low, 666} (its own seed, FUN_00627d90).
++0x28 is the fingerprint a save keeps (the 32 bits after the class
+affix): loading an item seeds +0x20 {it, 666} again (`FUN_0062cbe0` at
+`0x62cd13` / `0x62cd16`). An item made in play keeps its unit seed where
+its making left it, so Larzuk's sockets (`FUN_00579d60`) and a runeword's
+mods roll on from there; after a save and a load, from {fingerprint,
+666}. d2d: `rules::generate_item` sets `Item::uid` and keeps the seed
+(`Item::seed_kept`, not saved), `rules::item_seed`. Before this d2d saved
+every item it made with fingerprint 0.
 
 FUN_00557ab0 (ECX game, EDX &item; struct, do quality) off the unit seed:
 
@@ -193,11 +279,33 @@ FUN_00557ab0 (ECX game, EDX &item; struct, do quality) off the unit seed:
   dur (Items `+0x112`); defence (stat 0x1f, FUN_00556360) minac +
   rand(maxac - minac + 1).
 - Weapons (`weap`): a stackable's quantity min + rand(max - min), then
-  durability as armor's; FUN_005563d0 draws nothing.
+  durability as armor's; FUN_005563d0 draws nothing: it sets the base
+  damage stats 0x16 / 0x15 / 0x17 / 0x18 from Items `+0xff` / `+0xfe` /
+  `+0x102` / `+0x103` (signed bytes, each only when not 0), and 0x9f /
+  0xa0 from `+0x100` / `+0x101` when `+0x101` is not 0. Low
+  (FUN_005c2d40) then sets each of 0x15..0x18 to its value × 75 / 100,
+  at least 1 (min) or 2 (max), even when the value was 0, and a throwable's
+  0x9f / 0xa0 the same through FUN_005c0d40 (EAX × arg / 100, at least
+  ESI). Ethereal (FUN_0065e4d0) takes each of them × 3 / 2. A load
+  (FUN_0062cbe0, `0x62d495..0x62d6f9`) sets them again from the
+  record: low × 3 >> 2 at least 1 / 2, only for a melee byte that is not
+  0; the throw pair only when `+0x101` is not 0, its min at least 1 even
+  from a 0 byte; then ethereal (FUN_0062a8d0) × 3 / 2 on all six; so a
+  low one-hander's 1-2 two-hand damage lasts only until it is saved and
+  loaded. d2d keeps none of these on the item and derives the load's
+  values at use: `weapon_base_damage` in make_fighter (combat.cpp;
+  `tools/emu/weapon_base_damage.py --mutation-check` runs that block,
+  `test_weapon_base_damage` reads its frozen answers) and item_text.cpp
+  where it shows them.
 - Misc stackables: min + rand(bound - min), bound = spawnstack (Items
   `+0xec`), or max(min, max) when it's 0 or under min.
 - Then rand(VarInvGfx) (ItemTypes `+0x23`) for its picture, then quality
   (FUN_00557450) when asked.
+  d2d: `Item::fresh` (set by `rules::roll_item`, left off by a load, on the
+  wire's transient byte) picks the new rule in `rules::weapon_base_damage`.
+  The throw floors are 2 for 0x9f and 1 for 0xa0 (ESI at 0x5c2f0c / 0x5c2f33),
+  the melee pair's the other way round; `tools/emu/low_weapon.py` runs the
+  weapon branch (2 000 cases), `test_weapon_base_damage`.
 
 FUN_00557450: a drop's quality is forced (struct +0x30; FUN_00556f60
 draws nothing at version != 0). The unique (FUN_005566b0) and set
@@ -206,15 +314,35 @@ seed (FUN_00650e50 before them only reads it):
 
 - Unique: UniqueItems rows (`+0xc24`, stride 0x14c) with version < 100
   (or an expansion item), enabled (flag 1), not ladder (flag 8) outside a
-  ladder game (`game+0x6a` / `+0x74`), the item's code and lvl <= ilvl;
+  ladder game (`game+0x6a` / `+0x74`: refused only when both are 0, a closed realm
+  game; d2d takes ladder rows, a single player game's type being not 0, S), the item's code and lvl <= ilvl;
   weight rarity, at least 1. A forced index among them wins with no draw;
-  else rand(total). One found already (bit set in `game+0x1b24`) fails
+  else rand(total) (d2d: `generate_item`'s `special_wanted`). One found already (bit set in `game+0x1b24`) fails
   but for a quest item (Items `+0x12a`); FUN_00556530 sets the bit unless
-  nolimit (flag 2).
+  nolimit (UniqueItems `+0x2c` bit 2), a quest item's too: its own
+  found test (`FUN_005564d0`, quality 7 and the bit) is skipped only for a
+  quest item, and an index past 0x1000 fails (no row comes near). d2d:
+  `generate_item` (`test_unique_found`); it left a quest item's bit unset,
+  which nothing read.
 - Set: SetItems rows (`+0xc18`, stride 0x1b8), version as above, the
   code, lvl <= ilvl, set 29 (Cow King's Leathers) only with flag 1;
-  weight rarity, 0 counts 1; rand(total), then subtract.
-- A failed unique goes rare with durability x3, a failed set x2.
+  weight rarity, 0 counts 1; a forced index among them wins with no draw
+  (FUN_005c25c0's `+0x40 - 1` test), else rand(total), then subtract.
+- A failed unique gets durability x3 (FUN_00629930, version not 0) and a
+  failed set x2. Then FUN_00557450 remakes it: a unique rare
+  (FUN_005573f0), and when that doesn't take magic (FUN_00557380), superior
+  (FUN_00557320), normal (FUN_005572a0); a set the same from magic on. Each
+  clears the affixes and `+0x28` (FUN_00557250), puts the own seed back to
+  {start, 666} (FUN_00627e20 stores the start at data `+0x10`, FUN_00650e40),
+  sets the quality (also the record's `+0x30`, so FUN_00556f60 draws
+  nothing) and reads the seed's low back as the next start. Rare refuses a
+  type that can't be rare (FUN_005c21a0 tests FUN_0062e990, ItemTypes
+  Rare), so a unique charm none fits (Gheed's Fortune under ilvl 62, or one
+  found already) is remade magic. `tools/emu/drops.py remade` runs
+  FUN_00557450 whole for a unique or set asked for. d2d: `generate_item`
+  (until this, both went rare off the seed as the pick left it, so a failed
+  unique charm came out a rare charm); a remade rare's roll is the one
+  under "Rare" below.
 
 ### The quality roll, expansion and classic — FUN_00556f60
 
@@ -248,16 +376,14 @@ classic game, non-zero in an expansion one, see above).
 6. No quality won: `((record +0x80 & 0x40) | 0x20) >> 5`, that is 3
    (superior) with the bit and 1 (low quality) without.
 
-d2d: `stand_quality` (components/rules/drops.hpp) ports the expansion path
-only: it agrees on the try order, `past / d`, the no-draw win under 1 and the
-superior fall-through. It differs from game.exe in: no classic path (no
-version-0 ItemRatio row, qlvl is always taken off, divisors always, computed
-odds `b - past / d` under 1 never draw, where classic sets them to 1 and draws); no ItemTypes row 0x34 override; and a failed round
-ends in superior whatever the 0x40 bit (d2d's stands set it, so the common
-case agrees; low quality, 1, is the other result in game.exe). The loader
-(`gamedata_load.cpp:1034`) keeps the highest Version <= 100 row per class /
-uber pair, as the expansion call does; it has no lookup for the version-0 row (it
-only lands on one if a pair has no row above 0).
+d2d: `stand_quality` (components/rules/items/drops.hpp) ports both paths: the
+classic one on the Version 0 rows (`Tables::quality_ratio_classic`, kept by the
+loader as FUN_00637910(.., 0) finds them; ItemRatio has them for the plain and
+uber pairs only, so a classic class item, which no classic game makes, falls
+back to the expansion rows where game.exe would fault 0x486), the misc
+override and the 0x40 bit (`superior`). A drop with its quality asked for
+still runs the classic roll's draws first (FUN_00557450 calls FUN_00556f60
+before it takes record +0x30): `Loot::put`. `tests/test_stand_quality.cpp`.
 Re-check: `python3 tools/ghidra/fn.py 00556f60 00637910 00629bb0`.
 
 ## A new character's items — FUN_00534f10, FUN_00534d60, FUN_00534c70
@@ -268,7 +394,13 @@ its ten item slots at `+0x5c`, 8 bytes each: the item code, loc (a body
 location, 0 none) at `+4` and count at `+5`. FUN_00534d60 makes each of
 the count:
 
-- FUN_00534c70 makes it (FUN_00559ce0: normal, ilvl from FUN_00558200).
+- FUN_00534c70 makes it (FUN_00559ce0: normal, ilvl from FUN_00558200),
+  its two stack 1s (`0x534c95`, `0x534c97`) setting the create record's
+  +0x80 bits 8 and 2 (`0x559d50..0x559d66`): no sockets (FUN_00556b60
+  still draws its rand(100), then stops) and no ethereal (FUN_00556ca0
+  tests the bit before its draw). The new player's join FUN_00569f80 runs
+  it after its join init (the player's seed step), so each item's two game
+  seed steps follow that one.
   The first slot's item also gets stat 0x6b (item_singleskill) set to the
   row's StartSkill (`+0xac`, when it's a skill). Then a stackable item
   (Items `+0x132`, FUN_006289f0) gets stat 0x46 (quantity) set to
@@ -276,9 +408,24 @@ the count:
   rolls its stack (above); a new character's comes full, so the Amazon's
   javelins (Weapons.txt maxstack 60) come as 60.
 - A belt item (ItemTypes Beltable, `+0x19`, FUN_0062bad0) goes to the belt
-  (FUN_0055e9b0).
-- Else one with a loc is put there (FUN_00534bb0), or in the inventory
-  when that fails (FUN_00534b30). One with no loc goes to the inventory.
+  (FUN_0055e9b0 with its 5th argument 1, `0x534e17` -> FUN_0063c790 ->
+  FUN_0063c600: a box over a bottom item it matches, else, autobelt, the
+  first empty bottom box, within the worn belt's boxes; none worn, belts
+  row 2), or to the inventory when there's no box (FUN_00534b30,
+  `0x534e31`). Its loc isn't looked at.
+- Else one with a loc is put there (FUN_00534bb0 -> FUN_005606b0 with its
+  5th argument 1, requirements skipped -> FUN_0063de60: its type's
+  BodyLoc1 / 2 is the slot (FUN_0062ed50), nothing is worn there, and a
+  hand's item pairs with the other hand's (FUN_0063dd90 -> FUN_0063dbc0)),
+  or in the inventory when that fails (FUN_00534b30). One with no loc goes
+  to the inventory.
+- The inventory (FUN_00534b30 -> FUN_00560200 in its auto-place mode ->
+  FUN_0063b950): the best free spot of page 0's grid, the class's
+  Inventory.txt row (FUN_00621050 -> the class table at 0x744544), by the
+  search every player's grid uses (FUN_0063b850). Each item is placed
+  before the next is made, so a 1-high one starts from the bottom right
+  (1.14d's scrolls: `tsc` at column 9 row 3, `isc` above it). No room:
+  the item isn't placed (FUN_00534b30's result isn't read).
 - Then an arrow quiver (ItemTypes row 5, `bowq`, FUN_00629bb0) gets
   quantity 250 (`0x534e6b`), or 100 when it has no loc (250 at `0x534e98`,
   then 100 at `0x534ebe`). Any other item gets stat 0x48 (durability) set
@@ -287,7 +434,14 @@ the count:
 
 d2d: `new_character` (components/game/character/character_store.hpp) gives
 a stackable start item its maxstack and a `bowq` 250 / 100, after
-`generate_item`'s roll, and each item of the first slot item_singleskill
+`generate_item`'s roll, and places each as above (`place_start_item`:
+`rules::belt_box`, the slot check, `rules::free_spot` on the class's
+`inv_layout`; `tests/game/test_new_character_places.cpp`). It used to put
+every hp / mp code in the belt (one box each), only `rarm` / `larm` on the
+body and the rest across row 0 one column apiece, and to make one of a
+count of 0; `World::start_items` makes them again in the first
+game, on the game seed with those two record bits
+(`tests/game/test_start_items.cpp`); and each item of the first slot item_singleskill
 at 1 with the start skill as its param: FUN_00534c70 calls FUN_00627150
 (the item's stat list, 0x6b, 1, the skill) once per item it makes, so a
 first slot with a count of 2 gives both. In 1.14d's data only two classes
@@ -303,7 +457,8 @@ Checked by `tools/emu/new_character_stacks.py` (`jav 60`, `stat 0x6b 36 =
 
 FUN_0065fec0 (item, row, kind: 1 superior, 3 unique, 4 set, 0 / 2 / 5
 affixes, through FUN_0065fe10) runs each mod's Properties.txt row through
-FUN_0065fd70: up to 7 (func, stat, set, val) entries, each func off the
+FUN_0065fd70 (an item of version 0 takes a table of its own instead: "A
+classic item's mods" below): up to 7 (func, stat, set, val) entries, each func off the
 table at 0x7462f8, called with ECX = kind and (item, mod, set, stat, val,
 first, ...). `first` is what the first func returned; later funcs reuse
 it. The value draw (FUN_0065e9e0) is min + rand(max - min + 1), none
@@ -313,6 +468,16 @@ when min == max; each func draws only when it needs one:
   / 8 / 9 / 10 / 14 / 24 reuse `first` (0: a draw). 17 is the param (0: a
   draw). 15 / 16 are min / max. 11 / 18 / 20 / 23 don't draw; 19 draws
   the charges.
+- The plain funcs, each nothing (0) for no mod: 1 (FUN_0065eb30) draws
+  and stores the stat with param 0; the ac rule when the item is a unit
+  of type 4 and ECX is 1. 2 (FUN_0065eba0) is the same with the ac rule
+  on any item. 3 / 4 (FUN_0065ec10 / FUN_0065ec80) are 1 / 2 with `first`
+  in place of the draw when it's nonzero. 8 (FUN_0065f2b0): `first` or a
+  draw, no ac rule. 24 (FUN_0065f390): the same with param = the mod's
+  param (+4). 9 (FUN_0065f310): `first` or a draw (0: nothing), param the
+  mod's param only when it is a Skills row (0 up to `[0x744304] + 0xba0`),
+  else nothing. 10 (FUN_0065f3f0): `first` or a draw (0: nothing), param
+  p % 3 + p / 3 × 8.
 - FUN_0065ea50 stores (stat, param, value) on the item's list and
   returns the value; nothing (and 0) for no stat or a 0. Stat 58 (poison
   max) adds 326 = 1.
@@ -329,6 +494,14 @@ when min == max; each func draws only when it needs one:
 - 19 (FUN_0065f6a0), charges: level as 11. c = 5 for min 0, -min + -min
   * level / 8 for min < 0, else min; clamped to 1..255. now = (rand(c - c
   / 8) + c / 8 + 1) & 0xff; value now + c * 256, param skill << 6 | level.
+- 5 / 6 (FUN_0065ecf0 / FUN_0065ee80), min / max damage: on a weapon
+  (type 0x2d) the one-hand stat (0x15 / 0x16) when the base's mindam /
+  maxdam byte (+0xfe / +0xff) is set or its two-hand one (+0x102 /
+  +0x103) isn't, the two-hand stat (0x17 / 0x18) the other way round, the
+  throw stat (0x9f / 0xa0) only when throwable; anything else all three.
+  A value that takes a nonzero byte below 1 is held: min at 1 (1 - byte),
+  max at 0 (-byte). They return the drawn value. d2d: `apply_mod`,
+  `tests/test_mod_damage_hold.cpp`.
 - 14, sockets: min(grid at most 6, FUN_0062bc20), the value `first` or a
   draw, else the param. Sets flag 0x800 and stat 0xc2.
 - 23, ethereal (FUN_0065e4d0): flag 0x400000, damage stats and armor
@@ -357,8 +530,10 @@ on the item's own seed:
 - the affix level: max(ilvl, qlvl), then + MagicLvl, or without one − qlvl
   / 2 (2·level − 99 from 99 − qlvl / 2 up), clamped 1..99;
 - the rows (0x90 bytes) of its section: spawnable, version < 100 or an
-  expansion item, level ≤ alvl ≤ maxlevel (0: none), rare-capable or the
-  item not rare / normal / superior, the type test (FUN_0065e620: an
+  expansion item, level ≤ alvl ≤ maxlevel (0: none), rare-capable (row
+  `+0x64`) or the item not rare / crafted / tempered (quality 6, 8, 9:
+  `piVar7 + -2` in the decompile is int-pointer arithmetic, quality - 8),
+  the type test (FUN_0065e620: an
   expansion item skips the stack / throw test; a first mod setting stat
   0xc2 (sockets) needs an item with an inventory and a socket count; no
   etype, an itype), frequency > 0, classspecific none / the item type's
@@ -379,8 +554,75 @@ at least 1, at most the grid (6) and FUN_0062bc20; flag 0x800, stat 0xc2.
 
 d2d: `generate_item` (quality 4 with a unit seed); the affix loader
 trims type codes. `drops.py items 1-10000` (magic now through
-FUN_00557450 too): 9994 / 9995 (the `elx` code, which `drops.py` skips: the row 0xd (Charm)
-magic path, FUN_00556a60, not ported; whether `elx` is of that row is not traced).
+FUN_00557450 too): 9994 / 9995. The `elx` code differs: FUN_00557ab0's
+base roll for an elixir (FUN_0065e8e0, its only caller) draws its kind off
+the own seed; not ported, as no treasure class or recipe makes one (it is
+not of row 0xd, Charm: `tools/emu/books_row.py` shows no charm path for it).
+
+## Rare — FUN_005c21a0, FUN_005c1bf0
+
+FUN_00557450 case 6 clears the names (FUN_00628010 / FUN_00628070), puts
+the own seed's low in the start and calls FUN_005c21a0: nothing for a type
+that can't be rare (FUN_0062e990), else FUN_005c1bf0 for an expansion item
+(FUN_005c1e80 classic). In FUN_005c1bf0, all on the item's own seed:
+
+- two names: FUN_005c1ab0 with ECX 1 (`0x5c1c06`) over the RarePrefix rows,
+  then ECX 0 (`0x5c1c26`) over the RareSuffix rows (the table at
+  `0x96caa0`, rows 0x48 bytes): the rows FUN_0065e710 passes (no etype the
+  item is of, then an itype it is of), rand(count), the row's index in the
+  whole table + 1, so a prefix's id counts on past the 155 suffixes (156 up).
+  No row fits either: 0, and the roll fails;
+- the slot count: for an item of ItemTypes row 0x3a (`jewl`, the item's own
+  type by FUN_0062b400) rand(2) + 3 (`0x5c1c79`), else one step and
+  `{3, 4, 4, 5, 5, 5, 6, 6}[low & 7]` (0x6e3014);
+- each slot: while neither side has given up, one step, odd a suffix, even
+  a prefix (`0x5c1d40`); a side that has given up takes the other. The pick
+  is FUN_005c1560 (item, 1, 1, 0, prefix 1 / suffix 0, the record's
+  `+0x68` / `+0x74` row, 0): spawnable rows, forced (its coin step is drawn
+  but can't refuse), mods not yet applied; a rare takes only rows with the
+  rare column (row `+0x64`, tested for quality 6, 8 or 9). None found: that
+  side gives up and the slot is taken again. Three on a side: it's full;
+- none at all: 0. Else flag 0x10 clear, then each slot's mods
+  (FUN_0065fec0): prefix 0, suffix 0, prefix 1, suffix 1, prefix 2,
+  suffix 2; then the staff mods (FUN_005c1260) and 1. FUN_00557450's tail
+  follows: ethereal (FUN_00556ca0), the class affix (rare is in its list).
+
+A rare that fails goes magic (FUN_00557380), as a failed set does.
+`tools/emu/drops.py rare` runs FUN_00557450 whole for a rare asked of
+every base in turn. d2d: `generate_item` (quality 6; the pick shared with
+magic as `choose`), names from `Tables::rare_prefix_names` /
+`rare_suffix_names`; `test_rare_roll`. Names, count and picks come off the
+own seed alone, so a rare (and a magic item) with no unit seed (an imbue,
+tests) rolls them the same (`test_affix_own_seed`); only the base rolls and
+FUN_00557450's tail need the unit seed. Before, a rare with no unit seed was
+3..6 alternating slots with no coin, any name and rows without the rare
+column, a magic item 1/4 prefix, 1/4 suffix, 1/2 both. The ponytail note
+that tied this to FUN_0065e8e0 was wrong: that is an elixir's base roll.
+
+## Crafted — FUN_005c21d0
+
+FUN_00557450 case 8 (an expansion item; cubemain's crafted rows are
+version 100) calls FUN_005c21d0, all on the item's own seed:
+
+- the two names as a rare's (FUN_005c1ab0, ECX 1 then 0); no pair: the
+  roll fails and FUN_00557250 / FUN_005572a0 clear it and remake it normal
+  from the saved own seed;
+- the count: one step, low % 5, raised to 1 / 2 / 3 / 4 when the item
+  level is above 0 / 30 / 50 / 70;
+- each pick: one step (drawn every time), a suffix when the prefixes have
+  3, a prefix when the suffixes have, else odd a suffix; FUN_005c1560
+  forced (mods held back) with the slot's `+0x68` / `+0x74` row; the
+  item's groups for the pick are each side's slots up to the first empty
+  one (FUN_005c1500). A pick that repeats a row or a group of its side is
+  redrawn, up to 251 times, then the slot stays empty and the count is
+  spent; a pick that finds no row takes its slot too;
+- the mods slot by slot (prefix 1, suffix 1, ...), the staff mods and
+  FUN_00557450's tail.
+
+d2d: `roll_item` quality 8; `cube_make` asks 8 directly (`made_quality`).
+`tools/emu/drops.py igo <codes> 8 <ilvl>` and `drops.py cube <64..99>`
+run game.exe's. Not seen: a pick of no row next to a filled slot (d2d
+takes the slot).
 
 ## Chests — FUN_00585b90
 
@@ -451,14 +693,42 @@ A landed item marks 0x200, so the next lands elsewhere. Object footprints
 non-door; a door 0x806 if BlocksVis, else 0x808 with BlockMissile, else
 0x400.
 
+When no spot is free (the 49 rings find none), FUN_0064dea0 keeps the start
+(`param_7` != 0: FUN_00555da0 hands it its own last argument, 1 from
+FUN_0055a550's call: its two `push 1` at 0x55a594 / 0x55a596 stay on
+the stack under FUN_00620bb0's `ret 4`, and FUN_00555da0 reads them at
+0x555dd7) and answers the room at it (FUN_00463740); with param_7 = 0 it
+answers 0. So FUN_00555da0 returns 0 only when the start (x + 2, y + 3, or
+(x, y) when that is off the rooms) is itself in no room and the search found
+none; FUN_0055a550 then returns 0 before the record is zeroed or any item
+unit made (no draw off the game seed), and FUN_0055a6d0 (the call at 0x55aee7, `je 0x55af5e`)
+skips the gold mul, the pointer store (0x55af46), the count (0x55af4c), the `max` stop and
+FUN_005589a0 (0x55af59): the pick is spent, the quality roll's draws already taken. The
+count is of items made (re-check: `python3 tools/ghidra/fn.py 0055a6d0
+0055a550 00555da0 0064dea0`; `python3 tools/emu/disasm.py 55a550`).
+The room FUN_00463740 is asked at 0x64e23f is the one in FUN_0064dea0's
+first argument slot (`[ebp+8]`), which each probe that finds a room
+overwrites (0x64e13c): the room of the last such probe, not always the
+dropper's. d2d asks the dropper's room and its near list (`automap_rooms`),
+so a start that only the last-probed room's list lacks (or has) is not
+matched; not traced past that.
+d2d: `drop_place` (gamedata.hpp) is `drop_spot` with that answer (nullopt);
+`rules::roll_drops` takes a `Placement` asked per drop after its quality roll;
+`Loot::drop` puts each drop as it is rolled and a refused one is not made,
+counted or given gold find. Not wired: chests (`chest_round`) and the other
+rollers, which count every drop, and the item's own put of the quest rings
+(`Loot::put` returns false there, unchecked). No oracle: the placement
+is read from the decompile and asm, the rule is tested on typed-in
+rooms (`tests/test_drop_placement.cpp`, `tests/game/test_drop_no_floor.cpp`).
+
 ## Checks
 
 - `cd tools/emu && uv run python drops.py 1-100000` runs FUN_0055a6d0 per
   job (seed, class, level, ilvl, players, mf; FUN_0055a550 hooked to
   record what it makes, FUN_005585d0 to answer mf) and diffs
   `build/tools/drop-dump` line by line, the dropper's seed after
-  included. 100000 / 100000 match, every class but ROP (N) / ROP (H)
-  (Annihilus, a unique entry).
+  included. 100000 / 100000 match, ROP (N) / ROP (H) (Annihilus, a
+  unique entry) among them.
 - `uv run python drops.py tables`: every class's entries against ours,
   1012 / 1012.
 - `drops.py act1` prints the Act 1 jobs `tests/game/test_game_tables.cpp` hashes.
@@ -486,16 +756,17 @@ non-door; a door 0x806 if BlocksVis, else 0x808 with BlockMissile, else
 
 ## Not ours yet
 
-- Unique / set item entries (flags 1 / 2; ROP only in 1.14d) force quality
-  7 / 5 in `roll_drops`, with no quality draw. Flag modifiers (bin +0x30 /
-  +0x32) are 0, so those draws do not run. Forced picks (struct +0x40, the
-  entry's unique / set index) are stored and not applied when the item is made.
+- Flag modifiers (bin +0x30 / +0x32) are 0, so those draws do not run.
 - `Loot::drop_at` reads the live walk grid (& 0x01), the items lying
   there (0x200), and on this level the Crowd's unit footprints
   (0x1000 / 0x2000, FUN_00555da0's mask 0x3e01). Those bits are not in
   the walk grid. `World::tick` points `Loot::standing` at that crowd
   before `Fight::update_fighters`, which is where the drop runs, and
-  again for the rest of the tick. Its walk stays on one level, no neighbours'.
+  again for the rest of the tick. The cells it reads are the rooms
+  FUN_0064ca50 finds through FUN_00463740: the dropper's room and its
+  near list (`automap_rooms`, the next level's close rooms too), 0x27
+  off them, so a drop by a level's edge can land on the next level's
+  floor (`Loot::landing`; test_drop_at).
 - An assassin opens a locked chest without a key (player +4 == 6) isn't
   modeled; the events aren't either. A player opening a barrel kicks it
   (FUN_005868a0: skill 1, Kick, KK at the barrel; World::operate).
@@ -515,9 +786,9 @@ non-door; a door 0x806 if BlocksVis, else 0x808 with BlockMissile, else
    above 5 to 6.
 3. When the item's version (item data `+0x30`, `FUN_0062a670`) is under 100 and the item is of
    ItemTypes row 3 (`FUN_00629bb0`): nothing. Otherwise `rand(100)` (`FUN_0045c390`) on
-   the item's own seed (`FUN_00627d90` = item data `+4`) is drawn, unless the record's `+0x80` has
-   bit 3 (8: no sockets), and forced to 0 by its bit 4 (0x10). It sockets when the record's
-   `+0x44` has 0x800 or the draw is under 33.
+   the item's own seed (`FUN_00627d90` = item data `+4`) is drawn; then a record whose `+0x80`
+   has bit 3 (8: no sockets) stops (the draw spent), and its bit 4 (0x10) forces the draw to 0.
+   It sockets when the record's `+0x44` has 0x800 or the draw is under 33.
 4. Flag 0x800 is set on the item. With a non-zero version the count is the item's
    own seed field (item data `+0x10`, `FUN_00627df0`) `% most + 1`; with version 0 it is
    `min(most, 3)`, and 2 at most for an item of ItemTypes row 0x25. `FUN_0062bcb0` sets
@@ -526,10 +797,11 @@ non-door; a door 0x806 if BlocksVis, else 0x808 with BlockMissile, else
 Evidence: `python3 tools/ghidra/fn.py 00556b60`, `python3 tools/ghidra/fn.py 00627e70`,
 `python3 tools/ghidra/fn.py 0062bc20`, `python3 tools/ghidra/fn.py 0062bcb0`.
 d2d: reads the same, cited from the decompile, no oracle run, for version 100+ (`generate_item`'s `finish`: `rng(100) < 33`, `start % capped + 1`,
-the 3 / 4 / 6 caps, `!stackable`). Not ported: the version-0 branch, the row 3 / row 0x25
-tests, and the record flags (those are the forced picks the `ponytail:` there lists). d2d keeps
-quality 2..3 itself; the game's own test here is only `quality >= 2`, the caller's choice
-(`FUN_00557450`) was not read for this. Cited from the decompile, no oracle run.
+the 3 / 4 / 6 caps, `!stackable`), and the version-0 branch with its row 3 / row 0x25 tests
+(`roll_sockets`, `tests/test_classic_items.cpp`). The record's +0x80 bits 2 and 8 are ported (`record_flags`, a new character's
+start items); not the other flags (the forced picks the `ponytail:` there lists). FUN_00557450's tail calls it for quality 1..3 (`iVar7 - 1U < 3`),
+so with its own `quality >= 2` test only normal and superior items roll. Cited from the
+decompile, no oracle run.
 
 ## The per-type fix-ups after an item is made (`FUN_00556e80`)
 
@@ -544,13 +816,158 @@ and ends with `FUN_005c1260` (the staff mods above):
 | 7 | the same `+0x28` store, then item flag 0x10000 set (`FUN_006280d0`) |
 | 0x16, 0x12 | item data word `+0x3e` (`FUN_00627fb0(item, value, 0)`) set to `FUN_005c2540(..)`: the row of the books table (`d2d_books_count_ptr`) whose dword at `+0x18` / `+0x1c` equals the item's code (Items `+0x80`), else the table's count |
 
-`FUN_005c2540` is a fastcall whose ECX the decompile does not show (the item is assumed to
-be passed through); the books-table fields were read only by offset. The `+0x28` of rows 0x28 /
-7 is the same field `tools/emu/drops.py` prints as `sub` (-1 until a unique / set row is picked).
-Evidence: `python3 tools/ghidra/fn.py 00556e80`, `python3 tools/ghidra/fn.py 00629df0`,
-`python3 tools/ghidra/fn.py 00627fb0`, `python3 tools/ghidra/fn.py 005c2540`.
-d2d: not ported as a function (the charm-affix path, row 0xd, is not ported). Cited from the
-decompile, no oracle run.
+`FUN_005c2540` is a fastcall: ECX the item, EDX 1 for a scroll (row 0x16, `0x556eee`: the
+record's `+0x18`, ScrollSpellCode) or 0 for a tome (row 0x12, `0x556f0f`: `+0x1c`,
+BookSpellCode); the row count when no row matches, -1 with no table (`FUN_006374a0`, the table
+at `0x96cc60`). The result is suffix slot 0, which `FUN_0055bff0` reads back as the book's
+skill (items-mode-early.md) and the save writes as a scroll's or tome's 5 bits. The `+0x28` of
+rows 0x28 / 7 is the same field `tools/emu/drops.py` prints as `sub` (-1 until a unique / set
+row is picked).
+
+`FUN_00556f30` (ESI the item, EAX the drop record, one stack arg, `RET 4`) is FUN_00557450's
+normal case (2): the item data's version (`FUN_0062a670`, data `+0x30`) 0 takes the classic
+`FUN_00556d80` (a switch on the item's own type, the same five rows), else `FUN_00556e80`.
+`FUN_005572a0` (a quality that doesn't take, remade normal) ends the same way.
+
+`tools/emu/books_row.py` runs FUN_00556f30, FUN_00556e80 and FUN_005c2540 on every Items row
+(659) with the data tables loaded, version 101: tbk / tsc get row 0, ibk / isc row 1, 0sc (the
+plain Scroll, no Books row) 3, the count; the three charms (cm1..cm3) take the charm path; the
+twelve body parts and the ear set `+0x28` (0 from a zeroed record), the ear flag 0x10000 too;
+every item ends in the staff mods.
+
+d2d: `rules::books_row`, set by `generate_item` on a normal scroll or tome (`Item::tome`,
+`test_books_row`: the oracle's cases with the data, hand-made tables without). Before, a made
+tome or scroll kept -1 and its 5 save bits were written as 0, Town Portal's row, an Identify
+one's too (not traced: which field `FUN_0062cbe0` reads them back into). Not ported (`ponytail:` there): the charm path (row 0xd), whose two
+rolls repeat magic's that just failed, and the body-part `+0x28` (no drop makes one).
+
+The classic `FUN_00556d80` switches on the item's own type (`d2d_item_unit_type`): 7 and 0x28
+the `+0x28` store, 0xd the charm path, 0x12 / 0x16 the Books row, and any other type the staff
+mods (`FUN_005c1260`) then a socket roll (`FUN_00556b60`), so a classic normal item rolls its
+sockets twice, here and in FUN_00557450's tail. d2d: `roll_item`'s `fix_ups` and
+`classic_rest`, `tests/test_classic_items.cpp`.
+Evidence: `python3 tools/ghidra/fn.py 00556e80 00556f30 00556d80 005c2540 00629df0 00627fb0`.
+
+## A classic item's rules (version 0)
+
+An item's version (item data `+0x30`) is the game's `+0x78`: 101 in an expansion game, 0 in a
+classic one (FUN_0055a550). FUN_00557450 and its helpers branch on it (`FUN_0062a670`):
+
+- Low (case 1, `d2d_item_low_quality_if_v0` → `FUN_005c2af0`): as `FUN_005c2d40` but the
+  durability's most is the base's / 3 (at least 1), not × 33 / 100, and no staff mods.
+- Staff mods (`FUN_005c1260` → `d2d_item_props_apply`, 0x5c0d70): the count roll as
+  `FUN_005c0f90`'s (0 below 31, 1 below 71, 2 below 91, else 3), tiers 1..4 by ilvl (12, 19,
+  25), each skill `rand % 5 + (tier − 1) × 5 + first` redrawn while it is 0x49 or taken (no
+  item-type test, no try limit, no low cap), its level 1 / 2 / 3 below 60 / 90.
+- The tail: no ethereal (`FUN_00556ca0`) and no class affix, both version 100+ only.
+- Unique (`FUN_005566b0`): with durability, x5 (capped 255) first; then the first UniqueItems
+  row of version < 100, enabled, of the item's code, not ladder outside a ladder game, whose
+  found bit (`d2d_unique_found_test`) is clear or the base a quest item: no draw, no level
+  test, and `FUN_00556530` (the found mark) isn't called. None: FUN_00557450 adds no x3
+  (version 100+ only) and remakes it rare.
+- Set (`FUN_005c2940` → `d2d_set_pick_old`, `FUN_005c2740`; its tail `LAB_005c276a` is a label
+  inside it; d2d `classic_set_pick`, oracle `tools/emu/set_pick_old.py`): durability x2; n the
+  Sets rows before the first of version 100+ (the count loop at `0x5c27f1` reads only the row's version); rand(n) on the item's own seed (none for n < 1); from that set,
+  the n rows round, each set's first member (`+0x110`, `+0xc` of them) of the item's code. The
+  loop has no break out of the rows, so the last found wins. A hit clears the item's flag 0x10 (the identified
+  bit, `FUN_006280d0(item, 0x10, 0)`: a zero third argument clears; in d2d `loot.hpp` and the gamble
+  list set `identified` themselves, so only a result used as it comes out of `generate_item` shows it:
+  `cube.cpp` and `drops.cpp` do not override it; `test_set_pick_old` checks it there). None: the own seed back to
+  (its low at entry, 0x29a) (`FUN_00650e40`), no x2 in FUN_00557450, remade magic. Not traced:
+  `FUN_00625480` / `FUN_006253b0` (hooked in the oracle) and the order of a Sets row's members.
+- Magic and rare affixes (`FUN_005c18e0` / `FUN_005c1940` → `FUN_005c12f0`; `EDX` 1, the
+  spawnable test). Both routes first read the record's `+0x30` word through `item_data_30`
+  (`FUN_0062a670`): a zero takes the classic `FUN_005c12f0` with six words (item, flag and the
+  first four incoming words), any other value takes the expansion `FUN_005c1560` with seven
+  (magic_pick_route.py). The coin; the rows of version < 100, spawnable (`+0x54`), level (`+0x58`)
+  at most ilvl + 2 (1..99), that `FUN_0065e620` takes (a version-0 item: none when stackable
+  or throwable), 0x1ff at most; `rand(count)` (`0x472280`, `EDX` 0) over them: no weights,
+  max level, rare column, class or group test.
+- Rare (`FUN_005c21a0` → `FUN_005c1e80`): the two names as `FUN_005c1ab0`'s (`FUN_005c19a0`
+  is the same code); the count `rand(2) + 3` for a jewel (own type 0x3a), else `rand(3) + 4`
+  (`0x5c1f06`..`0x5c1f14`); each slot a coin, a suffix when the prefixes are 3 or the
+  suffixes aren't and it's odd; up to 252 forced picks until one shares no row or group
+  (`+0x5c`) with that side's slots; a pick of none or the tries spent leave the slot empty.
+  Then each slot's mods and the staff mods.
+
+d2d: `roll_item(..., classic)`, passed by drops (`Loot::put`), stores, gambling and the Cube
+from the character's expansion flag; `tests/test_classic_items.cpp`.
+Evidence: `python3 tools/ghidra/fn.py 00557450 005c2af0 005c1260 005c0d70 005566b0 005c2740 005c12f0 005c1e80`.
+
+### A classic item's mods — FUN_0065fe10's table
+
+FUN_0065fe10 (one mod; 3 callers, FUN_0065fec0 among them) sends an item
+of version 1 or more (`FUN_0062a670`) to FUN_0065fd70 and the
+Properties.txt funcs ("Item mods" above). An item of version 0 never
+reads those funcs. Its mod's Properties row (mod `+0`) indexes a
+compiled-in table of (handler, stat) pairs at `0x745b58`, 8 bytes a row
+(`0x65fe87`, `0x65fe98`). Rows 0..243 run in Properties.txt order (row 0
+`ac` is stat 31, row 41 `res-all` has no stat). The expansion func table
+at `0x7462f8` follows straight after. A row of -1, below 0 or not below
+the Properties count (`[0x744304] + 0xac`) does nothing; a null handler
+too. The handler gets ECX = the kind, EDX = FUN_0065fe10's second
+argument (0 from FUN_0065fec0), and on the stack the item, the mod (`+4`
+param, `+8` min, `+0xc` max), the row's stat, a remove flag
+(FUN_0065fec0's last argument), the stat list's state and flags (0 and
+0x40 from FUN_0065fec0), and FUN_0065fec0's second argument (`ret
+0x1c`). `first` isn't passed and the result isn't kept: each row stands
+alone.
+
+The draw. Every handler that draws the mod's value (all but FUN_0065dbc0,
+whose draw is the charges) does it as FUN_0065cf40 does: min ==
+max is min, no draw; else the two in order and min + rand(max - min) on
+the item's own seed, the `+ 1` added only for version 1 or more
+(`0x65cf71`: `cmp ax, 1` / `jb`). Only version 0 reaches this table, so a
+classic mod's value is min..max − 1: its max never rolls.
+
+The handlers, in address order (row numbers are Properties.txt rows):
+
+| Handler | Rows | What it does |
+|---|---|---|
+| `FUN_0065ce40` | (helper) | For stat (`EAX`) 6..11 or 0xd8 / 0xd9, shifts the value at `ECX` left by 8: life, mana and stamina, and the life and mana per-level stats, are kept in 1/256 units. |
+| `FUN_0065cf40` | (helper) | The classic stat add: the draw, then the ac rule (FUN_0065ccc0) when its flag is set or the kind is 1; a value of 0 does nothing. Scaled (FUN_0065ce40), the item's stat list (FUN_0065cbf0, fatal id 0x29d when none); with the remove flag the list's value negated (FUN_00625d00), else the value, added (FUN_00627030); stat 0x3a (poison max) also adds 0x146 = 1. |
+| `FUN_0065d070` | (helper) | The same add with the value given and the stat in `EDI`: no draw. The ac rule when its flag is set or the kind is 1; 0 does nothing; fatal id 0x2c5 with no list. |
+| `FUN_0065d110` | 141..177, 179, 180 (the `/lvl` rows, rep-dur, rep-quant) | No draw: the value is the mod's param; 0 does nothing. The ac rule for stats 0x10..0x12 or kind 1, then as FUN_0065d070. |
+| `FUN_0065d1c0`, `FUN_0065d2b0` | most single-stat rows; `FUN_0065d2b0` has ac%, mana%, hp%, dmg-to-mana, dur%, regen-stam, regen-mana, att%, dmg-demon, dmg-undead | FUN_0065cf40 with the row's stat, its flag 0 / 1 (1: the ac rule on any kind). |
+| `FUN_0065d1f0`, `FUN_0065d2e0` | none | FUN_0065d070 with its flag 0 / 1. Orphans: no call, jump or pointer (`f0 d1 65 00` and `e0 d2 65 00` found nowhere). |
+| `FUN_0065d220` | 133 sock | Item flag 0x800 (FUN_006280d0), then FUN_0062be00(item, the mod's param): no draw. FUN_0062be00 takes the grid (Items `+0x10f` × `+0x110`; 6 at most, `0x62be4e`; 0 or less sets nothing), caps it by FUN_0062bc20, takes the param as 1 at least and caps it by that (`0x62be72`..`0x62be80`), then sets flag 0x800 and stat 0xc2. No mod is fatal (id 0x312). |
+| `FUN_0065d270` | 242 indestruct | Sets stats 0x49 and 0x48 (max durability, durability) to 0 (FUN_00627260) on the item, or on the last argument when that is a unit of type 4. |
+| `FUN_0065d310`, `FUN_0065d4b0` | 41 res-all, 42 res-all-max | Version 0: FUN_0065cf40 four times, stats 0x27 / 0x29 / 0x2b / 0x2d (0x28 / 0x2a / 0x2c / 0x2e for max), each its own draw. The version-1 branch (one draw, FUN_0065d070 four times) can't be reached from the table. They return their stat argument. |
+| `FUN_0065d650`, `FUN_0065d7d0` | 27 dmg-min, 28 dmg-max | One draw. With the base (FUN_006335f0 of the item, or of `EDX` when that is an item): the one-hand stat 0x15 / 0x16 unless a weapon (type 0x2d) whose one-hand byte (`+0xfe` / `+0xff`) is 0 and two-hand byte (`+0x102` / `+0x103`) isn't; the two-hand stat 0x17 / 0x18 unless a weapon the other way round; the throw stat 0x9f / 0xa0 unless a weapon that isn't throwable (FUN_0062ba80). Each through FUN_0065d070, so the value goes in as drawn. |
+| `FUN_0065d950` | 29 dmg% | Version 0 (`0x65db44`): FUN_0065cf40 with flag 1 for stat 0x11, then 0x12: two draws. The version-1 branch (one draw, and 1 added to the max-damage stats when the percentage of the larger max byte rounds to 0 on a weapon) can't be reached from the table. |
+| `FUN_0065db90` | 104 allskills | FUN_0065cf40 for stat 0x7f. |
+| `FUN_0065dbc0` | 243 charged | Func 19's level, charges and packing (FUN_0065f6a0, "Item mods" above): the same draw, rand(c − c / 8) + c / 8 + 1 (`0x65dcf0`..`0x65dd1d`, `0x65f7e2`..`0x65f80e`), and the same (now & 0xff) + c × 256 with param skill << `[0x744304] + 0xc6c` + (level & the word at `+0xc70`) (`0x65dd2a`..`0x65dd5b`). It returns 1 where FUN_0065f6a0 returns c, and has no item check. |
+| `FUN_0065dd80` | 195..230 (the `/time` rows) | Func 18's packing (FUN_0065f870) without its stat-row check; max below min is fatal (id 0x444). |
+| `FUN_0065de40` | 134..136, 139, 140 (dmg-fire, -ltng, -mag, -throw, -norm) | No draw: min to the stat, max to stat + 1 (both scaled). For 0x15 (dmg-norm) the hands as FUN_0065d650, but the one-hand pair tests the max bytes (`+0xff`, `+0x103`) and the two-hand pair `+0x103` then `+0xfe`; the throw pair only when throwable (`0x65df76`: no weapon test first, unlike FUN_0065d650). |
+| `FUN_0065e070` | 137 dmg-cold, 138 dmg-pois | No draw: min, max and param to stats n, n + 1, n + 2 (length); stat 0x39 adds 0x146 = 1. Fatal id 0x4ad with no list. |
+| `FUN_0065e170` | 123 skill | A draw; the param must be a Skills row (below `[0x744304] + 0xba0`), else nothing; stat 0x6b, layer the param. |
+| `FUN_0065e230` | 103 fireskill | A draw (0: nothing); stat 0x7e, layer 1. |
+| `FUN_0065e2d0` | 67..71, 121, 122 (the class skill rows) | A draw (0: nothing); stat 0x53, layer by the row's stat: 0x53..0x57 → 0..4, 0xb3 → 5, 0xb4 → 6. |
+| `0x65e440` | 124..132, 178, 182..194, 231..241 | `mov eax, 1` / `ret 0x1c`, which Ghidra has no function for: these rows do nothing on a classic item. |
+| `FUN_0065e450` | 55..57, 76..87 (swing, move, balance, block, cast 1..3) | A draw, then FUN_0065d070 with the row's stat. |
+
+Rows 244..267 aren't in the table, but the bound is the whole Properties
+count, so they read the func table at `0x7462f8` as pairs: bugs.md #137.
+
+d2d: `apply_mod` hands an item of version 0 to `apply_classic_mod`
+(components/rules/items/classic_mod.cpp), the table by code in row
+order. Before, a classic item took the Properties.txt funcs as an
+expansion one does, so its draws could give the max, res-all and dmg%
+were one draw, dmg-min / dmg-max held a nonzero base, sock drew its
+count, indestruct put stat 152, and Wizendraw's `pierce-cold` (row 234,
+UniqueItems version 0) applied. `tools/emu/classic_mods.py` runs
+FUN_0065fe10 on a version-0 item for every row 0..243 against
+`tests/test_classic_mods` (14 bases: armor, one- and two-hand, thrown,
+a bow, a ring, an amulet; min above or below max; kinds 0..5; charged
+and skill params past Skills too). The README's "A classic item's mods"
+row prints the differences: none for `gen 2000 1` and `gen 6000 7`
+(2026-11-24). `tests/classic_mods_cases.inc` is `gen 2000 1`. The classic data
+reaches no row past 243: version-0 rows of MagicPrefix, MagicSuffix and
+UniqueItems, and the members of the 16 version-0 Sets, checked against
+Properties.txt.
+
+Evidence: `python3 tools/ghidra/fn.py 0065fe10 0065cf40 0065d070 0065d310 0065d950 0065de40`;
+the table: 244 × 8 bytes at file offset of `0x745b58` (Ghidra: `read_memory 0x745b58`).
 
 ## The class choice and its helpers (`FUN_005a6600` and what it calls)
 
@@ -632,12 +1049,16 @@ Evidence: `uv run --project tools/emu python tools/emu/disasm.py 5a0180`,
 0x5c0068), `uv run --project tools/emu python tools/emu/disasm.py 5a6600` (0x5a66c0..0x5a66dd),
 `python3 tools/ghidra/fn.py 005a03a0`.
 d2d: reads the same for the class pick, cited from the decompile, no oracle run (`Loot::drop`: superunique, then champion, then unique).
-**Possible disagreement, not established:** `crush_divisor` (`ai.hpp`) and monsters.md call
-mask 2 "a unique" and give 8 to `Boss::unique` as well as `Boss::superunique`, while the
-game tests bit 2 only, the superunique bit by `FUN_005a03a0`; `strike.cpp`'s stun test
-(mask 8) takes champions and superuniques too. Whether a plain unique carries bit 2, or a
-superunique bit 8, needs the writers of `FUN_005a01b0`'s bits; they were not found, so no
-issue is filed.
+**Writers (V read, decompile):** on the game side bit 2 is set only by `or word ptr [eax + 0x16], 2` at `0x5a4a99`
+(`FUN_005a49b0`, a SuperUniques row; beside the spawned-bit table at `+0x1d30`) and `0x5a4599` (`FUN_005a4440`, a monster
+made from a saved record whose flag 0x800 the saver sets from bit 2 alone, `0x542305..0x54230e`); `FUN_004ac810`, a setter
+with a mask like `FUN_005a01b0`, also writes the word (calls at `0x45e465` and `0x45e473` with 4 and 8, `0x4664bd` with a word
+read from a record); its callers sit in the client's address range (not traced further). A plain unique
+(`FUN_005a4940`: `or ..., cx` with cx 1 at `0x5a4967`, then `FUN_005a0320`'s bit 8 at `0x5a0375`) carries 1 | 8, a champion
+(`FUN_005a48c0`: `or ..., 5` at `0x5a4905`, then bit 8) 1 | 4 | 8. `FUN_005a01b0` has no caller. So `crush_divisor` (`ai.hpp`)
+gives 8 to a MonStats boss or a superunique only, 4 to a unique (`tools/emu/crush_div.py`: game.exe's `FUN_005bffc0`
+run natively on every MonStats row made each way). Not read here: whether a superunique carries bit 8 (the stun
+test of `strike.cpp`, mask 8).
 
 ### A room's level id (`FUN_0061a1b0`)
 

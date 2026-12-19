@@ -8,12 +8,13 @@
 // stays blue.
 
 #include "common.hpp"
-#include "panels.hpp"
+#include "panels/panels.hpp"
 #include "scene.hpp"
 
 #include <d2s_items.hpp>
 #include <palette.hpp>
 #include <rules.hpp>
+#include <wear.hpp>
 
 #include <array>
 #include <cassert>

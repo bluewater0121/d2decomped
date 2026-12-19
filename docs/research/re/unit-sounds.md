@@ -33,12 +33,20 @@ giving `UNIT_COUNT` / classId / mode `-1`) read a unit's dispatch key off
 transform (gfxtype / gfxclass, [compcode.md](compcode.md), [gfx.md](gfx.md))
 override the triple before it's used:
 
-- `FUN_004ca320` **GetSndUnitType** returns `eUnitType` — the mode
-  dispatcher above (FUN_004cc5b0) branches Player vs Monster on it.
+- `FUN_004ca320` **snd_unit_type** (Ghidra GetSndUnitType) returns `eUnitType` — the mode
+  dispatcher above (FUN_004cc5b0) branches Player vs Monster on it. Verified
+  against game.exe by `tools/emu/snd_unit_type.py`, which mirrors the mode
+  twin's rig and hooks only `FUN_00645270`, writing a transformed type back
+  through its pointer; five planted defects are caught.
 - `FUN_004ca2c0` **GetSndUnitClassId** returns `nClassId` — a monster's
   MonSounds row or a transformed player's effective class.
-- `FUN_004ca380` **GetSndUnitMode** returns `nAnimMode` — the effective
-  mode (SQ masked to a plain attack mode by a transform, for instance).
+- `FUN_004ca380` **snd_unit_mode** (Ghidra GetSndUnitMode) returns `nAnimMode` — the effective
+  mode (SQ masked to a plain attack mode by a transform, for instance). The
+  unit arrives in ESI; a null unit defaults the type to 6 and the class to −1.
+  Verified against game.exe by `tools/emu/snd_unit_mode.py`, which scripts the
+  unit's fields, lets `FUN_00621190` run for real and hooks only
+  `FUN_00645270` as a recorder (it may write a transformed mode back through
+  the mode pointer); four planted defects are caught.
 
 So a Druid under a States.txt transform (werewolf / werebear, or any
 other state with a gfxtype) picks its swing and impact sounds as the
@@ -168,18 +176,107 @@ weaponsnd.
   the weaponsnd swing and stsounddelay timed by its MonStats2 HitClass
   (+0x14, `FUN_00623c20`) and its rate (+0x4c), and no class sound. A
   cltstfunc that gives 0 silences a stsuccessonly skill (flag bit 12,
-  0x4c649e). Oracle `tools/emu/skill_start_sound.py` (unit types 0, 1, 2;
-  item casts; the three flags; a cltstfunc giving 1, 0 or none).
+  0x4c649e). The zero path first clears the selected skill
+  (`FUN_00620210`) and, for a player or monster, runs `FUN_00480e70`;
+  stsuccessonly then returns before every start sound and the cast-overlay
+  block. Without stsuccessonly, the sounds and overlay still run even though
+  the function eventually returns 0. Oracle `tools/emu/skill_start_sound.py`
+  covers the caller's sound gate (unit types 0, 1, 2; item casts; the three
+  flags; a cltstfunc giving 1, 0 or none).
+
+  The two stsuccessonly cltstfuncs are checked by
+  `tools/emu/skill_start_success.py` against `rules::client_start_succeeds`:
+
+  - Hydra's **FUN_004e39a0** gets the caster's room from `FUN_00620bb0`,
+    resolves the selected unit or path point through `FUN_004c52e0`, and
+    searches the caster room and its neighbours for that point through
+    `FUN_00463740`. A missing caster room, unresolved target room, invalid
+    Skills.txt id or null row returns 0. With a row, its `InTown` bit
+    (record `+5 & 1`) permits the point; otherwise `FUN_0061ab00` returning
+    town refuses it. It writes no unit or global state.
+  - Charge's **FUN_004c9b40** first needs the selected skill node
+    (`FUN_00620250`), a valid Skills.txt row and the unit's dynamic path at
+    `+0x2c`. It refuses the local player's already-selected node when that
+    node has flag 1. A player whose current target is already in melee
+    (`FUN_00622c40`) queues the target command (`FUN_004c7630`) and returns
+    1. Otherwise it may play dosound-a for a player or the matching
+    MonSounds Skill1..4 for a monster (`FUN_004f4f40`), stores either the
+    target type/id or 6/0 when no target or state 0x36 is present, sets field
+    `+0x24` to 7 (15 for Duriel), and builds the client path at
+    `max(velocitypercent, 100) + Param1` percent. It then marks node flags
+    `0x1001`, clears `+0x20`, attaches FUN_004c7950's kind-6 target stat list
+    with callback FUN_004c7890, and returns 1. Those sound, selected-skill,
+    path, node and target-list changes are client-side effects; none can turn
+    the accepted path back into a failure.
+
   d2d: `rules::sound_ids::skill_start`; `Monster::skill_sound` set where
   the AI starts a skill (`ThinkCtx::use`, teleport, Charge's start,
   DiabRun), played in `Fight::monster_sounds`. Mephisto's, Diablo's, the
   Council's and the Summoner's casts, Zakarum priests, Fallen Shaman's
   resurrect and the sand maggots' burrow / emerge are the classic ones.
-  ponytail: a stsuccessonly monster start (Hydra's cltstfunc 17
-  `FUN_004e39a0`, Charge's 25 `FUN_004c9b40`) always sounds; d2d doesn't
-  run the client's cltstfunc.
-- Not ported: prgsound (charge-ups, Hurricane), a monster's Charge start
-  sound (FUN_004f4f40).
+  `Fight::monster_sounds` evaluates the status before both effects. Hydra
+  uses the recorded cast point and level rooms; Charge starts are recorded
+  only after the authoritative server path or in-reach swing succeeded, so
+  their live monster has the skill/path prerequisites and is not the local
+  player special case.
+- **prgsound** (+0x10e, a word; empty loads 0): the readers of `[skill
+  +0x10e]` in .text are six client functions, each playing through
+  `FUN_004b9a00` (ECX the sound, EDX the unit, 0 none: unplaced), and only
+  for a sound above 0:
+  - cltprgfunc 12 (`FUN_004f30a0`, Tiger Strike) and 13 (`FUN_004f31a0`,
+    Cobra Strike), table 0x727ba8 [12] / [13]: `FUN_004c6ac0` writes the
+    charge count into the aurastate's (+0x80) list as its stat (+0x54,
+    aurastat1) and runs cltprgfunc[count - 1]. Each plays prgsound +
+    min(count, 3) - 1 on the caster (assassin_chargeup_tiger_1..3, Sounds.txt
+    2297..2299; cobra 2282..2284), the count read only for a progressive skill
+    (+4 & 4, `gadwBitMasks[2]` at 0x6ce270: the six progressive rows) whose
+    state and stat are in range and whose list is on the unit, else the first
+    row. 12 plays nothing without a target (`FUN_004648f0`); both put the
+    prgoverlay (+0x10c, the same offset) on, 12 on the target, 13 on the
+    caster (`FUN_00470390`, not ported). V (`tools/emu/charge_up_sound.py`,
+    300 cases; `tests/test_charge_up_sound.cpp`). d2d:
+    `rules::sound_ids::charge_up`, cued by `Fight::charge` (the player's and a
+    Shadow's).
+  - cltstfunc 15 (`LAB_004e3060`, Inferno and Arctic Blast, table 0x727a90
+    [15]; fastcall unit, skill id, level): with the skill id in range and
+    state inferno (0xc) not on the unit (`FUN_00639df0`), the prgoverlay
+    (+0x10c) on the unit (`FUN_00470390`, mode 2) and the prgsound (+0x10e)
+    unplaced (`FUN_004b9a00`, EDX 0). Then it looks for the state's stat list
+    on the unit (`FUN_006256b0`): found (only ever the client's own: States.txt
+    inferno is nosend, which `FUN_005711d0` tests at 0x5712f0, so no state
+    packet brings the server's 0xc to the client), it sets the unit's sequence frame 8, its frame count
+    (+0x48) 0x500 and the list's timeout 7 (`FUN_006260b0`: flag 2, +0x18) and
+    returns 1; not found, it makes the client's own (`FUN_006251f0(0, 2, 0x15,
+    unit type, id)`: flags 2, timeout +0x18 = 0x15), attaches it (`FUN_00626e10`),
+    sets its removal callback `LAB_004e3050` (clears state 0xc on the owner,
+    `FUN_00639db0`), its state 0xc (`FUN_006252d0`) and the unit's bit on.
+    The timeout is counted down a frame at a time for the local player (any other
+    unit the client steps does too: `FUN_00480810` -> `FUN_00627460(unit, 0)`: minus 1, and at 0 or
+    less the list is removed, `FUN_00626c00` -> `FUN_006269f0` calls the
+    callback). So a start while the list is on is silent and holds it 7 more
+    frames; one 0x15 frames after the first (or 7 after the last) plays the
+    prgsound again. Only Arctic Blast has a prgsound (druid_windcast, not a
+    loop). d2d: `Fight::set_pmode` at the start, `Hero::inferno_list` the
+    client's list's end, placed at the caster;
+    `tests/game/test_inferno_list.cpp`. Not ported: the overlay, the sequence
+    frame and frame count. The server's `Hero::burning` doesn't count:
+    `tools/emu/state_nosend.py` runs `FUN_005711d0` over every state (on and
+    off), and inferno is never sent. The cltstfunc itself is read, not run.
+  - cltstfunc 46 (`FUN_004f0160`, Baal Taunt): quests-act5.md.
+  - cltdofunc 78 (`FUN_004f0cd0`, 'mon death sentry'): after its cltmissile
+    (+0xea, corpseexplosion) is made at the skill's target spot
+    (`FUN_004cdb40`, the spot from cltstfunc 50 `FUN_004f0c20`: the corpse),
+    the prgsound on that missile (necromancer_corpseexp_1). d2d: at the
+    corpse, in the Death Sentry's blast (`Fight::pet_cast`). Cited.
+  - state setfunc 7 (`FUN_004d9090`, table 0x72a690 [7]) and remfunc 4
+    (`FUN_004d90f0`, 0x72a710 [4]): the state's skill (its list's stat
+    0x15e) has its prgsound played on the unit as the state comes on, and
+    stopped as it goes when `FUN_004ca900` finds it still on the unit
+    (`FUN_004ba790`). Only state hurricane has them: druid_hurricane, a loop.
+    d2d: `ClientSession::state_loops`, the player's own (draw.cpp). Cited.
+  Nothing else reads +0x10e as a skill's: `FUN_00466870` and `FUN_005a3d20`
+  read other records.
+- Not ported: a monster's Charge start sound (FUN_004f4f40).
 
 ## Missiles
 
@@ -255,8 +352,12 @@ level in the row is marked, whether it then speaks or not. It speaks
   0x723f38) has the game's bit 13 clear and the player's bits 1, 0 and 14
   clear; the Den also needs its log state (FUN_004a1950, +0x265) under 5;
 - the player's last sound (unit +0x7c, set by FUN_004cb6a0) is over 62
-  frames old and no class voice (Sounds 0xb76..0x1230) is playing
-  (FUN_004b9c20).
+  frames old (`0x3e < now - +0x7c`, so 63 on) and no class voice (Sounds
+  0xb76..0x1230) is playing (FUN_004b9c20: it walks the playing-sound list
+  at 0x7c5458 and answers 1 for a record whose state +0x30 isn't 2 and
+  whose id +4 is in that range). The only writer traced is FUN_004cb6a0, the
+  swing (above); FUN_004cb860's block stores the frame to 0x7c88bc in the
+  decompile, not +0x7c (the line above says +0x7c: not re-read).
 
 | Levels | Quest word | Event | Line |
 |---|---|---|---|
@@ -276,7 +377,12 @@ level in the row is marked, whether it then speaks or not. It speaks
 | 132 | 40 | 0x4f | act5_find_worldstone |
 
 d2d: `rules::kFindLines` (checked against game.exe in test_exe_tables),
-`World::find_voice`. It reads "the last sound" as the class's last line.
+`World::find_voice`. "The last sound" is the swing's start (`Player::swung_at`,
+latched from the player's A1 / A2, a Barbarian's S3 and an Assassin's S4
+mode start with no SQ sequence; test_find_voice_wait). "No class voice
+playing" is still the class's last line within 62 ticks (`voice_at`): the
+World has no sound lengths or playing list. Not run as an oracle (the client's
+sound globals).
 
 Nine `find` lines still have no trigger: Act 2's radament, summoner,
 tomb_decoy, tomb_true (0x39–0x3c) and Act 3's beneath, blackened, drain,
@@ -387,6 +493,12 @@ Record: +4 Attack1, +8 Att1Del, +0xc Att1Prb, +0x10 Weapon1, +0x14 Wea1Del,
 Init, +0x74 Taunt, +0x78 Flee, +0x7c.. CvtMo / CvtSk / CvtTgt.
 
 - S1..S4 play Skill1..4 (FUN_004cb890); GH and KB the hit sound.
+  FUN_004cb890 holds one sound: Skill 0xa84 (Sounds.txt `creature_chicken_1`, the chicken's
+  MonSounds Skill1, the only row with it) within 0x19 client frames (FUN_0044db00) of the unit's
+  last mode sound (+0x7c). No chicken reaches an S mode in 1.14d: the server never makes one
+  (FUN_0054e490), and the client critters' moves (FUN_0046c960 / FUN_0046c7d0 from FUN_0046ccd0)
+  hand FUN_004aff60 a walk whose mode argument FUN_0046c960 never reads. So the hold never
+  applies, and d2d keeps none (traced 2026-12-17).
 - **Init** as the monster first shows, outside town (FUN_004cc380).
 - **Neutral** (FUN_004cb460), standing, walking or running: a 1-in-15 roll
   (the client's seed) when it's 30 + rand(90) ticks after any monster's last
@@ -399,6 +511,22 @@ Init, +0x74 Taunt, +0x78 Flee, +0x7c.. CvtMo / CvtSk / CvtTgt.
   the AI sends. d2d plays each MonSounds Taunt on S2 and the Fallen's Flee
   when it retreats after a nearby unit dies.
 
+### The dying stop, FUN_004cb2c0 (unit_sound_stop_own)
+
+One unit pointer at [EBP+8], RET 4, no value worth checking. First
+GetSndUnitType (FUN_004ca320): without type 1 it does nothing. Then
+d2d_uniques_boss_sound(X) gives a MonSounds row R; a null R ends the
+function, and a null X asserts at line 0xc2c instead. The walk visits the
+unit's playing-sounds queue at +0x78 (nodes of {item at +0, next at +4}).
+Per entry it searches the DAT_007c5458 list for the item (FUN_004b9ca0) and
+takes that group's first row with sound_group_first_row (FUN_00481890); when
+the row equals any field of R among +0x4, +0x1c, +0x34, +0x68, +0x44, +0x48,
++0x4c, +0x50, +0x70, +0x74 and +0x78 it stops the entry with FUN_004ba790
+(item in ECX, X in EDX, 1 on the stack). **Verified**:
+`tools/emu/unit_sound_stop_own.py` runs the function with its five callees
+hooked (200 cases, mutation check). The callers are FUN_004cc410 and
+FUN_004cc5b0 in mode DD.
+
 ## Objects (0x7295f8)
 
 By objects.txt Id: 8 sounds, one as the object enters each mode
@@ -406,7 +534,7 @@ By objects.txt Id: 8 sounds, one as the object enters each mode
 a mode (8 any; FUN_004cb3e0), replayed while it's in sight and in that mode.
 Object 0x3d's loops are by mode at 0x728338. The 13 objects sharing record
 0x729328 play only going to a later mode. Dumped whole into
-`components/rules/object_sounds.hpp`.
+`components/rules/sound/object_sounds.hpp`.
 
 FUN_004cb380 (`UNITSND_GetModeChangeSound`) and FUN_004cb3e0
 (`UNITSND_GetSpecialSoundByMode`) are each driven over every row of
@@ -426,7 +554,7 @@ player is under 0x14 off by FUN_006416d0 (the subtile deltas less both half
 sizes, FUN_00620510: a player 2, an object its objects.txt SizeX; then the
 smaller plus twice the larger, halved) and its +0x80 is still 0, then sets
 +0x80 to the game frame (FUN_004cabc0): once per client unit. d2d:
-`rules::unit_range`, `rules::object_call`, played by `Town::object_sounds`
+`rules::unit_range`, `rules::object_call`, played by `ClientSession::object_sounds`
 once per level visit.
 
 ## Items in the panels (client, UI\inv.cpp)
@@ -560,6 +688,37 @@ Compound +0x45, Falloff +0x47.) A local game paused under the game menu
 keeps playing sounds: `FUN_0044efa0` still runs the sound tick
 `FUN_00482c20`.
 
+`sample_slot_pick` (`FUN_004dfb50`, the 16 sample slots at `0x7c8a78`,
+0x20 bytes each) first takes a slot with no sound (`+8`), the key at
+`+4` equal to EBX and `FUN_00515710` 0. Failing that, it ranks the
+sounds in the slots with that key with
+`FUN_004b9da0` (ECX sound a, EDX sound b, two stack flags; `ret 8`): 1
+when a's byte `+0x3c` is above b's, 0 below; equal, with the first flag,
+1 when b's float `+0x18` is above a's and 0 below; then, with the second,
+a's u32 `+0x34` above b's gives 1 and below 0; else 1 when b's address is
+below a's (1: a ranks above b). The slot loop (flags 1, 1, `0x4dfba6`)
+keeps the lowest-ranked sound; the new sound (flags 0, 0, `0x4dfbcb`)
+takes its slot only when it ranks above it. Then, with a sample in the
+slot (`+0`), the bumped sound's `+0x41` = `stream_samples_left` of it
+(`0x4dfbdf`, only when the slot has a sound) and `sample_stop` on it
+(`0x4dfbec`); the bumped sound goes to state 2 (`+0x30`), its `+0x2c`
+and the slot's `+8` = 0, and the slot is returned to `FUN_004e01b0`
+(not read here). No candidate, or a new sound that doesn't rank above
+it, returns 0. `FUN_00515710` takes part only in the first pass.
+
+No call, jump or pointer reaches four helpers here (byte scan for the
+address and E8 / E9):
+
+- `FUN_004b9340` (a, b floats, `ret 8`): b when b ≥ a (or unordered),
+  else a: the larger. `FUN_004b9370`: b when b ≤ a, else a: the smaller.
+  `float_clamp` (`FUN_004b93a0`) does both inline.
+- `FUN_004b9640` (ECX id): how many sounds in the `0x7c5458` list are
+  playing (state `+0x30` 1) with that id at `+0x60` of their Sounds.txt
+  record (`sound_row` of the sound's `+4`).
+- `FUN_004b9b80` (ECX a 0x59-byte sound slot, EDX, two stack values;
+  `ret 8`): `+0x49` = its `+0x1c`, `+0x4d` = EDX, `+0x51` = the first
+  value, `+0x55` = their sum, `+0x45` = 1. Nothing traced reads them.
+
 ## In d2d
 
 `tools/sound_coverage.py` lists the base install's sounds d2d can't play yet
@@ -573,18 +732,19 @@ The remaining 104 rows have these causes:
 | Rows | Why they are still silent |
 |---|---|
 | 70 class quest phrases | 14 per classic class (with their Group Size rows): act 2's begin_tainted, complete_tightspot, find_radament, find_summoner, find_tomb_decoy and find_tomb_true, unit sound events 0x31, 0x35 and 0x39..0x3c (the class row's +0x24 + event - 0x21, FUN_004cb9c0). The find table (0x72a2c4) has no row for them and the server xref audit found no quest sending those events, so stock 1.14d never plays them; assigning them to nearby quest milestones would invent behavior. |
-| 5 `event_desert_night_1..5` | No SoundEnviron row selects these names. The desert environments use their daytime event group at night too. |
+| 5 `event_desert_night_1..5` | The ambient event (`FUN_004e42e0`) plays the SoundEnviron row's Day / Night Event (+0xc / +0x10) as it is: `ecx` is that id at the play (0x4e4579, `FUN_004b9a00`), no offset by the time of day. Desert (13) and Valley of Kings (14) name event 100 for both (1.14d's patched table too), whose Group Size 5 is rows 100..104; no row names 105. No code passes 0x69..0x6d as the id (the one `push 0x6a` before a play, 0x4cc52c, is an argument; the id there is 0x2ea). So stock 1.14d never plays them. |
 | 8 `rogue_confirm_*` | Unit sound event 0xf on a Rogue (class 0x10f, FUN_004cb9c0). The server sends it only from C→S 0x46's handler (FUN_0054c4b0 → FUN_0054c430: the player's merc sent to a unit), and the stock client never builds 0x46, so stock 1.14d never plays them. |
 | 13 NPC speech rows | Alkor, Asheara, Cain's act 4 greeting, Guard, Hratli, Iron Wolf, Ormus, Tyrael and Warriv rows. None is in the speech table (0x72b0e0), the only way a dialogue string plays a voice, and no client code plays their numbers (where game.exe has them, they're string ids or line numbers: 0xe8d in FUN_004a1950 is a string), so as traced stock 1.14d never plays them. |
-| 1 `monster_diablo_taunt_2` | No stock trigger identified. The arrival uses `monster_diablo_taunt_1` (now wired); the realm event 0x12 uses the separate expansion row `monster_diablo_taunt_ex`, outside this base-install count. |
+| 1 `monster_diablo_taunt_2` | The arrival plays `monster_diablo_taunt_1` as an immediate (`mov ecx, 0x121e` at 0x4d6576 before `FUN_004b9a00`), Group Size 0; the realm event 0x12 the expansion row `monster_diablo_taunt_ex`. 0x121f appears nowhere in game.exe's code and no excel table (MonSounds, MonStats2, Skills, Missiles, Overlay, States, Objects, Levels) names the row, so stock 1.14d never plays it. |
 | 6 monster / skeleton rows | `monster_cast_lightning` (421), `monster_meteor_impact` (437), `skeleton_cast_cold` / `_lightning` / `_poison` (1799..1801) and `monster_izual_taunt_2` (4644). No table column names them (Skills stsound names their siblings `monster_cast_cold` / `_fire`, MonSounds Weapon1 / 2 `skeleton_cast_fire` for every skeleton mage, all four rows being `firemage.wav`) and game.exe has no `mov ecx, <id>` / `push <id>` before a play for them (the 0x1a5 / 0x1b5 / 0x706 / 0x708 immediates are FUN_00477170's monster classes, screen-coordinate compares in FUN_0049a*/0049b*, assert line numbers for FUN_00408090, and a (string, number) record at 0x640d6e). The swing, FUN_004cb6a0, plays Weapon1 / 2 (+0x10 / +0x28) as they are, with no element offset; the taunt, FUN_004cbde0 event 0x10, plays +0x74 Taunt alone (`monster_izual_taunt_1`, Group Size 0). So as traced stock 1.14d never plays them. |
-| 1 `scene_tavern_interior` | Sounds.txt row 66, whose file is `ambient\scene\cathedral.wav`, the same file as `scene_cathedral` (row 53). No SoundEnviron.txt row names it. Not traced: any game.exe code that starts row 66 (the earlier "front-end tavern scene only" had no address). |
+| 1 `scene_tavern_interior` | Sounds.txt row 66, whose file is `ambient\scene\cathedral.wav`, the same file as `scene_cathedral` (row 53). No SoundEnviron row names it (Day / Night Ambience) and no other table does; of the four 0x42 immediates loaded as a call's argument (0x431445, 0x43dca2, 0x494558 and `mov al` at 0x42b159) none reaches a sound play (`FUN_0042f430` loads a front-end image, `FUN_005052b0` and `FUN_004f6480` aren't sound calls). So stock 1.14d never plays it. |
 
-Of the 104, 97 are traced as never played by stock 1.14d: the 70 class
-quest phrases, the 8 rogue confirms, the 13 NPC rows and the 6 monster /
-skeleton rows. So d2d plays 3,416 of the 3,423 rows the original does. The
-five desert-night rows aren't counted with them: no SoundEnviron row names
-them, but no code path playing them has been ruled out.
+All 104 are traced as never played by stock 1.14d: the 70 class quest
+phrases, the 8 rogue confirms, the 13 NPC rows, the 6 monster / skeleton
+rows, the 5 desert-night events, the tavern scene and Diablo's second taunt
+(the code audit: `tools/emu/disasm.py --all`, each id as `mov ecx` / `mov
+edx` / `push` within ten instructions before a start, `FUN_004b9a00`, or a
+placed start, `FUN_004b99a0`). So d2d plays every row the original does.
 
 These are trigger or feature gaps, not missing audio files. The two shrine
 sounds are covered by shrine activation cues; the audit counts code cues even
@@ -599,17 +759,17 @@ blow's, a melee monster's MonStats2 HitClass or a missile's HitClass),
 TravelSound cued with it as owner, stopped by the client when it's gone from
 the View (`Audio::stop_owners`). States: `StateClock` in `dress()`. Footsteps:
 `World::footstep_frame`, `Fight::monster_sounds`. Objects: the client's
-`Town::object_sounds`. Greetings: `World::greet_sound`. Sound rolls use
+`ClientSession::object_sounds`. Greetings: `World::greet_sound`. Sound rolls use
 `Fight::sound_rng`, apart from the game's. In a joined game the host sends no
 MonSounds (game.exe's client makes them from the unit's mode), so
-`Town::net_overlay` runs each host monster through `Fight::monster_sounds`
+`ClientSession::net_overlay` runs each host monster through `Fight::monster_sounds`
 too: its mode from the host's unit command, its Init (not a corpse's: one
 already dead as it comes waits), Neutral and footsteps. A monster the host
 removes is dropped, so one that comes back plays its Init again.
-The host's hit class isn't read, so a joined game's monsters play no impact
-on GH / KB / DT.
-Left: the player's quest lines,
-prgsound, ProgSound, state 0x92, the town's floor material (its DS1 tiles
+A host monster's hit class is the last S->C 0x0c's (+7, the handler at
+`0x45cc70` keeps it at unit +0xb0), so its impact plays on GH / KB / DT as
+game.exe's client plays it (`NetGame::Unit::hit_class`).
+Left: the player's quest lines, state 0x92, the town's floor material (its DS1 tiles
 aren't in `room_floors`: dirt). Cursor item sounds (identify, repair, break,
 point-drop and convert) are cued at their successful actions; only the
 convert-ready cue remains.
@@ -623,7 +783,7 @@ so their attack timing and sound dispatcher run as for A1 / KK / S1.
 `rules/shake.hpp` implements FUN_00476a80 / FUN_00476d40: a ramp, hold
 and fade in milliseconds; a zero hold leaves the current shake alone.
 Each rendered frame draws two random offsets in [-strength, strength),
-using a client seed apart from gameplay. `Town::draw_view` applies their
+using a client seed apart from gameplay. `ClientSession::draw_view` applies their
 inverse isometric projection to the camera, including the player's sprite.
 FUN_004769d0 starts an unplaced `andariel_quake_loop`, sets its instance
 volume toward min(strength × 255 / 20, 255) by six units per rendered frame,

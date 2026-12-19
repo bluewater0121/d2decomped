@@ -20,20 +20,35 @@ bytes must have their high bits equal to `10` (`0x00526144–0x00526157`). A
 successful sequence emits one 16-bit unit; malformed input terminates the
 converted string at the error. This path is independent of language.
 
+The other way, `FUN_00526190` writes one 16-bit unit (the stack argument,
+`ret 4`) as UTF-8 at EAX on the same table: rows of 16 bytes, a u16 lead
+mask, the u16 lead bits, an i32 shift and an i32 highest code, a zero mask
+ending it. The first row whose highest code is at least the unit gives the
+lead byte (`unit >> shift | lead`, `0x5261ca–0x5261d8`) and one `0x80 |`
+six-bit byte per 6 of shift (`0x5261e0–0x5261f0`); it returns the bytes
+written, -1 past the table, which no 16-bit unit reaches: one byte under
+0x80, two under 0x800, else three. `FUN_005263e0` (ECX the byte output, EDX
+the units, a byte capacity on the stack) and `FUN_00526430` (`utf8_units_len`,
+the byte count that write needs) loop it over a string. d2d: `tbl::append_unit` (`text_units.hpp`); `tools/emu/utf8_encode.py
+--mutation-check` runs every unit 0..0xffff through it.
+
 The font map affects the separate sizing helper `FUN_00527d50`, not the UTF-8
 algorithm. Without its multibyte table, that helper is a byte `strlen`. With
 the table, it calls `FUN_005276e0` and advances by one or two bytes while
 counting output characters. `FUN_00527790` loads that table from the selected
 font's `default.map`.
 
-`default.map` (`FUN_00527790`, `.\Unicode\UNISYS.CPP`): `"KAMAP\n"`, a
-version line ended by 0x1a within 40 bytes (the free at line 0x79 otherwise;
+`default.map` (`FUN_00527790`, `.\Unicode\UNISYS.CPP`): `KAMAP` in the
+first five bytes and a version field starting at offset 6, ended by
+0x1a within 40 bytes (the free at line 0x79 otherwise;
 0x65 for another magic), four bytes, a u16 entry count, a u8 range count,
-that many (first, last) byte ranges, the entries as u16 pairs and a u16 code
+that many (first, last) byte ranges, the entries as u16 pairs and a u16
 per entry. It keeps the ranges (`0x882b28`), the entries with only each
-u16's low byte (`0x882b24`, `movzx` at `0x527953` / `0x52795a`), the codes
-whole (`0x882b2c`), the two counts (`0x882b20`, `0x882b22`) and the version
-up to its newline (`0x882af8`); each old table is freed just
+u16's low byte (`0x882b24`, `movzx` at `0x527953` / `0x52795a`), the u16s
+whole (`0x882b2c`, `0x5279e0`: entry indexes in code order, which
+`FUN_00527a50` searches; see the converters below), the two counts
+(`0x882b20`, `0x882b22`) and the version after LF tokenization
+(`0x882af8`, see [language.md](language.md#the-kamap-loader)); each old table is freed just
 before its replacement is allocated.
 `FUN_005276e0` (byte in DL) is 1, a lead byte, for a byte from 0x20 outside
 every range. `FUN_00527d50` (text ECX, limit EDX) is `strlen` when no code
@@ -45,10 +60,70 @@ English loads `data\local\font\latin\default.map` (version `ISO`, ranges
 continuation byte in that range swallows the byte after it. The count only
 sizes `FUN_005259c0`'s buffer of decoded units (count + 1 per value, two bytes
 each): across the 9,388 English values it's never below what `FUN_00526320`
-decodes, so the buffer is big enough. d2d grows its `std::u16string` as it
-decodes (`d2d::tbl::utf8_units`) and needs no count. Verified by
+decodes, so the buffer is big enough. During localized TBL loading, d2d
+uses the map count to cap `d2d::tbl::utf8_units` as the original does.
+The installed Latin map and a synthetic map that forces truncation are checked by
 `tools/emu/unicode_kamap.py` (the CRT `strtok` that cuts the version is
 hooked).
+
+## The code-page converters (`.\Unicode\UNISYS.CPP`)
+
+The rest of UNISYS.CPP converts between the map's codes and 16-bit units.
+An entry at `0x882b24` is {u16 code, u16 unit} (4 bytes), each a byte
+of the file zero-extended, so no entry has a code above 0xff; `0x882b2c`
+holds one u16 entry index per entry, read as the entries in code order;
+`0x882b20` is the count. Below 0x20 every value maps to itself. Read from
+the disassembly; no oracle was run. Of these only `FUN_00527a50` has a
+caller, and that caller has none (byte scan of the image for the address
+and of `.text` for an E8 / E9 to it): game.exe never converts through
+the map.
+
+- `FUN_00527a50` (code in DX): a binary search of the index list by the
+  entry's code; the entry's unit, or −1. Only caller `FUN_00527b50`.
+- `FUN_00527b00` (unit in AX): the CRT `bsearch` over the entries by
+  their unit (the compare `FUN_00527ae0`: the u16 at `+2` of each, a
+  minus b); the entry's code, or −1.
+- `FUN_00527b50` (ECX units out, EDX bytes in, stack count; `ret 4`):
+  bytes to units, at most count. A lead byte (`FUN_005276e0`) and the
+  byte after it make one code (lead × 0x100 + next), any other byte is a
+  code alone; each goes through `FUN_00527a50`, and a code it lacks
+  writes nothing (a two-byte code always: no entry has one). Stops at
+  the source's NUL and writes a 0 unit when there is room. With no index
+  list it is `FUN_00526f20` (the widening, cursor-units.md). Returns the
+  output.
+- `FUN_00527be0` (ECX bytes out, EDX units in, stack count; `ret 4`):
+  units to bytes, the same `bsearch` inline. A code with a high byte, or
+  a lead byte, writes the high byte, then the low byte (only a lead byte
+  does, since no entry has a code above 0xff, so that high byte is 0);
+  others one byte; a missing unit nothing. The room test (output <
+  count) is made once a unit, so a two-byte code at count − 1 writes one
+  byte past it (bugs.md #142). A 0 byte ends it when there is room. With no entries it
+  is `FUN_00526f70` (the narrowing).
+- `FUN_00527ca0` (ECX units, EDX count): the bytes `FUN_00527be0` would
+  write for at most count units up to the first 0 (2 for a code with a
+  high byte or a lead byte, 1 otherwise, 0 for a missing unit); with no
+  entries, the unit length (`FUN_00526800`).
+- `FUN_00527660` / `FUN_00527680`: `delete[]` / `new[]` through the
+  allocator (`"delete[]"`, `"new[]"`, line −1), as the loader does
+  inline. `FUN_005276a0` (ECX entry out, stack 4 bytes in): bytes 0 and 2
+  zero-extended into the two u16s (`0x5276a6`, `0x5276ad`), the same
+  low-byte copy the loader makes inline (`0x527953`..`0x52795e`).
+  `FUN_005276c0` (ECX a {first, last} range, stack byte): 1 when first ≤
+  byte ≤ last.
+
+Beside them, in `.\StrTable\` code with no source string:
+
+- `FUN_00526820` (ECX text, EDX what to find, both 16-bit): the first
+  place the second occurs in the first, comparing units below 0x100
+  through the table at `0x730578` (ASCII small letters and cp1252's to
+  their capitals), or 0. No call, jump or pointer to it.
+- `FUN_00527090` (ECX narrow set of at most 20 characters, stack a
+  16-bit unit pointer; `ret 4`): 1 when the unit is one of the set's
+  characters (widened byte by byte). `FUN_005271a0` (ECX the set, EDI
+  16-bit text): 1 when the text's last unit is in the set (an empty text
+  reads the unit before it). The label writer `FUN_005272b0`
+  (cursor-units.md) calls them, at `0x52745e` and at `0x527360` /
+  `0x527406`.
 
 ## Oracle result
 
@@ -113,17 +188,25 @@ JPN/KOR use a different glyph pipeline entirely (multi-byte).
 
 | addr       | ghidra name  | role |
 |------------|--------------|------|
+| `0x524930` | `FUN_00524930` | A text by one table's own index; an index at or past the table's count reads index 500; a node not in use halts. |
+| `0x524a30` | `FUN_00524a30` | A text by id: 20000 up expansionstring (id 0x2b46 without it), 10000 up patchstring, else string.tbl. |
+| `0x524ac0` | `FUN_00524ac0` | A key found in no table: the key with `" -not xlated call ken w"` (0x730520) after it, made once per key and kept in a list. |
+| `0x524c60` | `FUN_00524c60` | Finds a key in one table's hash nodes (exact bytes); 0xffff when it isn't there. |
+| `0x524d30` | `FUN_00524d30` | A text by key: patchstring, then expansionstring, then string.tbl. The first table holding the key wins, its text empty or not; an empty key gives an empty text. |
 | `0x525350` | `FUN_00525350` | Formats an unsigned 32-bit number with comma separators. |
 | `0x525490` | `FUN_00525490` | Formats a signed 64-bit number with comma separators. |
 | `0x5255c0` | `FUN_005255c0` | Formats an unsigned 64-bit number with a K/M/B/T short-form suffix. |
 | `0x525920` | `FUN_00525920` | Opens a TBL through `FUN_00517079`, checks its CRC and node offsets. |
 | `0x5259c0` | `FUN_005259c0` | Loads the selected language's tables, allocates offset and decoded-data arrays, and populates the globals below. |
-| `0x525fb0` | `FUN_00525fb0` | Sibling helper: formats an integer with comma separators. |
+| `0x525fb0` | `FUN_00525fb0` | Signed sibling helper: formats one integer as UTF-16 units with commas (format-int-commas.md, verified by `tools/emu/format_int_commas.py`). |
 | `0x526100` | `FUN_00526100` | Decodes one UTF-8 sequence to one 16-bit unit and returns its byte length. |
 | `0x526320` | `FUN_00526320` | Converts a complete NUL-terminated UTF-8 value. |
+| `0x526430` | `FUN_00526430` | `utf8_units_len`: the UTF-8 byte length of a NUL-terminated run of 16-bit units, up to the signed count in EDX. A run that starts with 0 gives 0 and the encoder's -1 ends it early. Verified by `tools/emu/utf8_units_len.py`. |
+| `0x526e40` | `FUN_00526e40` | Copies NUL-terminated UTF-8 into at most n 16-bit units through `FUN_006c7410`. |
 | `0x5276e0` | `FUN_005276e0` | 1 for a lead byte: from 0x20 and outside every `default.map` range. |
 | `0x527790` | `FUN_00527790` | Loads `default.map` and its mapping/multibyte tables. |
 | `0x527d50` | `FUN_00527d50` | Counts value characters for allocation, using the optional font multibyte table. |
+| `0x6c7410` | `FUN_006c7410` | The second UTF-8 reader: surrogate pairs, 0xfffd past 0x10ffff. |
 
 ## Loader globals (six per TBL, 3 TBLs)
 
@@ -154,7 +237,63 @@ containing functions when we need to trace the boot sequence.
 
 `components/tbl/tbl.hpp` parses the hash nodes into key and ID lookup maps.
 Values go through `d2d::tbl::utf8_units`, game.exe's UTF-8 decoder
-(`FUN_00526100`) described above.
+(`FUN_00526100`) described above. `game::lookup_string` (gamedata.hpp) is
+`FUN_00524d30`: an empty text found in patchstring stops the lookup there,
+so a data row whose name key has an empty text (an affix's `Name`) shows
+nothing. A key found nowhere comes back as `std::nullopt`, and each caller
+shows the key itself, not `FUN_00524ac0`'s marked copy (only a missing
+translation shows the difference).
+
+## The second UTF-8 reader (`FUN_006c7410`, `FUN_00526e40`)
+
+`FUN_006c7410(out, capacity, text, length, &units, &taken)` (stdcall, ret
+0x18) is a second reader, laid out like Unicode's `ConvertUTF8toUTF16`. The
+byte table at 0x6fcca0 gives each lead byte's trailing count (0 up to 0xbf,
+then 1, 2, 3, 4, 5 from 0xc0, 0xe0, 0xf0, 0xf8, 0xfc), the dwords at
+0x6fcc88 the offsets `0, 0x3080, 0xe2080, 0x3c82080, 0xfa082080,
+0x82082080`. For each sequence:
+
+1. If its last byte is at or past the end (0x6c746f), it stops with
+   `-1 - trailing count`.
+2. It sums the bytes in, shifting 6 between (32-bit), and takes the
+   offset off. Continuation bits aren't checked: a stray continuation byte
+   reads as itself, an overlong form as its value (`C0 80` is a 0), a bad
+   sequence as whatever the sum is.
+3. With the output full it stops with 1 (0x6c74cf), tested after step 1.
+4. Up to 0xffff: one unit, and a 0 unit stops it with 0. Over 0x10ffff (a
+   sum under its offset among them): 0xfffd. Otherwise a surrogate pair,
+   or 1 when only one unit is left.
+5. At the end of the input: -1.
+
+`taken` is the bytes before the sequence it stopped on (all of them at the
+end); `units` counts what it wrote, a 0 included. A length of 0x7fffffff
+means no end.
+
+`FUN_00526e40` (fastcall: ECX the output, EDX the text, the capacity `n` on
+the stack, ret 4) reads `strlen + 1` bytes into a 0x3ff-unit scratch on its
+stack. Any status but 0 leaves the scratch empty (0x526e8c), so text that
+needs more than 0x3fe units, or ends inside a sequence (the NUL taken as
+its tail, or a tail past it), copies as "". It then copies units while they
+aren't 0 and fewer than `n` were copied, and stores the 0 after them when
+the next scratch unit is 0 (0x526f09), else over the last one copied
+(0x526eeb). Text of exactly `n` units keeps them all, its 0 at unit `n`;
+longer text keeps `n - 1` (bugs.md #132).
+
+Callers: `FUN_004fcff0` (a char-select row, 0x400 units: `FUN_004380f0`
+passes the title, then the name) and 13 not traced: `FUN_0043b9f0`,
+`FUN_0043f730`, `FUN_00447ab0`, `FUN_00448150`, `FUN_004484e0`,
+`FUN_00448540`, `FUN_004485a0`, `FUN_00448610`, `FUN_00448680`,
+`FUN_00448810`, `FUN_00448a60`, `FUN_004496b0`, `FUN_0047bdf0`.
+
+d2d: `d2d::tbl::read_utf8` / `copy_utf8` (components/tbl/unicode.cpp); the
+char-select rows read the title and the name through `copy_utf8`.
+Verified: `tools/emu/utf8_copy.py` runs both on 20,000 generated cases
+(ASCII, valid and overlong sequences, surrogates, codes past 0x10ffff,
+stray bytes, cut tails, embedded NULs, text past the scratch; capacities
+0..40 for the reader, and 1..40, 0x400 and the text's length and one either
+side for the copy). `tests/test_utf8_copy.cpp` answers them with d2d's port
+and the diff is empty; 600 are its fixture. `coverage` reaches every
+instruction of both bodies but the no-end length's.
 
 ## String table leaves (traced)
 

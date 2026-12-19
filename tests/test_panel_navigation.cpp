@@ -2,8 +2,8 @@
 // test-links:
 // test-includes: apps/d2d
 // Controller UX decisions, not original-game parity claims.
-#include "gamepad_map.hpp"
-#include "skillpad.hpp"
+#include "input/gamepad_map.hpp"
+#include "skills/pad.hpp"
 
 #include <array>
 #include <cassert>
@@ -29,6 +29,15 @@ int main() try {
     assert(skillpad::next_page(8, 19, 1) == 16);
     assert(skillpad::next_page(16, 19, 1) == 0);
     assert(skillpad::next_page(0, 19, -1) == 16);
+    {
+        int page = 0, highlight = 7;
+        skillpad::wrap_bind_page(page, highlight, 0, 7, 16);
+        assert(page == 8 && highlight == 8);
+        skillpad::wrap_bind_page(page, highlight, 7, 0, 16);
+        assert(page == 0 && highlight == 7);
+        skillpad::wrap_bind_page(page, highlight, 3, 7, 16);
+        assert(page == 0 && highlight == 3);
+    }
     assert(skillpad::stable_wedge(.1f, .1f, 8, 3) == 3);
     for (int index = 0; index < 8; ++index) {
         const float angle = skillpad::wedge_center(index, 8);
@@ -38,7 +47,7 @@ int main() try {
     const float boundary = -skillpad::kHalfPi + skillpad::kTau / 8;
     assert(skillpad::stable_wedge(std::cos(boundary + .03f), std::sin(boundary + .03f), 8, 0) == 0);
     assert(skillpad::stable_wedge(std::cos(boundary + .2f), std::sin(boundary + .2f), 8, 0) == 1);
-    pad::Mapper mapper{pad::skill_buttons_config({})};
+    pad::Mapper mapper;
     pad::Sample sample;
     sample.rx = .2f;
     assert(!mapper.step(sample, pad::Context::Game, .016f, pad::SkillUi::Wheel).aim_active);

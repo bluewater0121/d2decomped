@@ -5,14 +5,16 @@
 // 0x1000), not the AI distance.
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <monsters.hpp>
 
 #include <cassert>
 #include <cstdio>
+#include <exception>
 
 using namespace d2d::game;
 
-int main() {
+int main() try {
     Monster corpse;
     corpse.hit_points = 0;
     corpse.mode = "DD";
@@ -29,4 +31,7 @@ int main() {
     assert(!baal_corpse_spent(corpse, 1, 1));
     std::printf("baal corpse area: ok\n");
     return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "test_baal_corpse_area: %s\n", error.what());
+    return 1;
 }

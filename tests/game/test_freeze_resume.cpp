@@ -9,11 +9,13 @@
 // swing, and to the first from the second freeze's frame on (`-` none).
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
 #include <fight.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <level.hpp>
 #include <level_ids.hpp>
 #include <montypes.hpp>
 #include <rules.hpp>
@@ -50,8 +52,8 @@ int main(int argc, char** argv) try {
     const char* patch = std::getenv("D2_PATCH_INSTALLER");
 
     auto data = load_game_data(data_dir, patch ? fs::path(patch) : fs::path{}, 0x1234);
-    assert(data && data->town.id == 1);
-    if (!data->patched) { std::printf("SKIP: the oracle is 1.14d's game.exe: set D2_PATCH_INSTALLER\n"); return D2D_TEST_SKIPPED; }
+    if (!data || !data->patched) { std::printf("SKIP: the oracle is 1.14d's game.exe: set D2_PATCH_INSTALLER\n"); return D2D_TEST_SKIPPED; }
+    assert(data->town.id == 1);
     d2d::rules::Rng rng(7);
     constexpr int kSorceress = 1;
     auto made = new_character(*data, kSorceress, "Headless", false, true, rng);
@@ -98,6 +100,10 @@ int main(int argc, char** argv) try {
         monster.stats.hit_points = monster.hit_points = 1000000;
         monster.life_frac = 0;
         monster.aware = true;
+        // The oracle hooks the think (0x5b1740) and records only when it runs;
+        // d2d's stand-in is the swing, so a boss's first-sight stand (FUN_005b1140,
+        // 20 frames) would read as a late think. Its taunt is had.
+        monster.first_sight = true;
         // The oracle calls FUN_0057b230 after resistance has been applied.
         monster.boss_res[4] = -monster.target(*data).res[4];
         const std::uint32_t now = kFreezeFrame * kTickMs;
@@ -111,7 +117,7 @@ int main(int argc, char** argv) try {
         missile.friendly = true;
         const int divisor = data->freeze_divisor[std::size_t(difficulty)];
         const auto freeze = [&](int frames, std::uint32_t when) {
-            world.fight.strike(missile, 0, when, frames * divisor);
+            world.fight.strike(missile, 0, when, { .freeze = frames * divisor });
         };
         auto& struck = world.fight.monsters[0];
         // Cases give post-divisor frames. Apply the prior hit too so a

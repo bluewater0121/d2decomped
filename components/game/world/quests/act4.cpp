@@ -2,14 +2,18 @@
 // Act 4's quests at the World's quest hooks (world.hpp: World::actN_*;
 // rules/quests_act4.hpp, docs/research/re/quests-act4.md).
 #include "ai.hpp"
+#include "ai/units.hpp"
 #include "fight.hpp"
 #include "gamedata.hpp"
+#include "level.hpp"
 #include "log.hpp"
+#include "npc.hpp"
 #include "world.hpp"
 #include <algorithm>
 #include <array>
 #include <d2s_items.hpp>
 #include <level_ids.hpp>
+#include <monsters.hpp>
 #include <object_ids.hpp>
 #include <quest_clock.hpp>
 #include <quest_music.hpp>
@@ -23,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <functional>
 #include <iterator>
 #include <tuple>
 #include <utility>
@@ -47,17 +52,37 @@ auto World::seal_boss(const Level& where, int superunique, int x, int y) -> void
         const int diff = actor->character.header.active_difficulty();
         const auto& row = game_data->superuniques[std::size_t(superunique)];
         const auto [at_x, at_y] = where.nearest_free((float(x) + 0.5f) / 5, (float(y) + 0.5f) / 5);
-        auto boss = make_monster(*game_data, row.type, at_x, at_y, fight.rng, diff, false, int(players.size()), where.id);
-        make_boss(*game_data, boss, d2d::rules::Boss::superunique, row.mods, superunique, 0, diff, fight.rng, int(players.size()));
+        auto boss = make_monster(*game_data, row.type, at_x, at_y, fight.rng, diff, false, fight.game_players(), where.id, d2d::rules::Rng{ fight.spawning.game.next() }, fight.spawning.region(where.id));
+        // An ancient's gear (rules::ancient_gear), made in FUN_005b2a00 before FUN_005a49b0's superunique
+        // setup: at its start level.
+        std::vector<d2d::rules::SpawnGear> gear;
+        const auto& type_info = game_data->monsters.types[std::size_t(row.type)];
+        for (auto& [code, loc] : d2d::rules::ancient_gear(game_data->rules, row.type, diff)) {
+            const std::uint32_t unit_seed = fight.spawning.game.next(), item_seed = fight.spawning.game.next();
+            gear.push_back({ std::move(code), loc, 4, d2d::rules::start_level(type_info, diff, area_monster_level(*game_data, where.id, diff)), unit_seed, item_seed });
+        }
+        const auto worn = spawn_gear(*game_data, gear, diff);
+        // On its own seed past its life (as the room fill and the Gidbinn's guardian draw them): `difficulty`
+        // more unique mods (FUN_005a0600), its minions' count MinGrp + rand(MaxGrp - MinGrp + 1), each + difficulty
+        // when both are set (FUN_005a0c00, a draw even when they're equal), then its name seed (FUN_005a0ce0).
+        d2d::rules::Rng own = boss.seed;
+        own.next();
+        const auto mods = d2d::rules::superunique_mods(game_data->umods, type_info, row.mods, diff, own);
+        const int more = row.min_grp && row.max_grp ? diff : 0;
+        const int count = own(row.max_grp - row.min_grp + 1) + row.min_grp + more;
+        own.next();
+        make_boss(*game_data, boss, d2d::rules::Boss::superunique, mods, superunique, 0, diff, boss.seed, fight.game_players(), gear.empty() ? nullptr : &worn);
+        finish_unit_seed(*game_data, boss);   // its life on its unit seed, then the rest of the stat init's draws
         boss.aware = true;
         const int minion = game_data->monsters.types[std::size_t(row.type)].minion[0] >= 0 ? game_data->monsters.types[std::size_t(row.type)].minion[0] : row.type;
-        const int count = row.min_grp + int(fight.rng.next() % std::uint32_t(std::max(row.max_grp - row.min_grp + 1, 1)));
-        fight.add_monster(std::move(boss), &where);
+        const int leader = fight.add_monster(std::move(boss), &where);
         for (int i = 0; i < count; ++i) {
             const auto [minion_x, minion_y] = where.nearest_free(at_x + float(i % 3 - 1) * 0.6f, at_y + float(i / 3 - 1) * 0.6f);
-            auto follower = make_monster(*game_data, minion, minion_x, minion_y, fight.rng, diff, false, int(players.size()), where.id);
-            make_boss(*game_data, follower, d2d::rules::Boss::minion, {}, -1, 0, diff, fight.rng, int(players.size()));
+            auto follower = make_monster(*game_data, minion, minion_x, minion_y, fight.rng, diff, false, fight.game_players(), where.id, d2d::rules::Rng{ fight.spawning.game.next() }, fight.spawning.region(where.id));
+            make_boss(*game_data, follower, d2d::rules::Boss::minion, mods, -1, 0, diff, follower.seed, fight.game_players());   // its mods' inits (FUN_0058f380)
+            finish_unit_seed(*game_data, follower);
             follower.aware = true;
+            follower.leader = leader;                                 // its leader the seal's boss (FUN_0058f380: the group it joins)
             fight.add_monster(std::move(follower), &where);
         }
         d2d::log::info("{} comes (superunique {})", row.name, superunique);
@@ -73,6 +98,11 @@ auto World::act4_join() -> void {
         izual = {};
         izual.join(quests());
         hellforge = {};
+        // A save's corpse loads before the joins (0x53458b): its hammer's event 4
+        // reaches the new record first (World::item_event).
+        for (const auto& corpse : actor->corpses)
+            for (const auto& item : corpse.items)
+                if (item.code == d2d::rules::HellforgeQuest::kHammer) item_event(item.code, now, true);
         if (!actor->character.fresh) hellforge.join(quests(), carries(d2d::rules::HellforgeQuest::kStone));   // fresh: no +0xd4
         terror = {};
         terror.join(quests(), actor->character.header.expansion());
@@ -83,8 +113,7 @@ auto World::act4_join() -> void {
         gem_rounds = 0;
         forge_inited = false;
         seal_bosses.clear();
-        fortress_warp_done = end_movie = game_closed = false;
-        actor->had_hammer = carries(d2d::rules::HellforgeQuest::kHammer);
+        fortress_warp_done = end_movie = game_closed = last_portal_made = false;
         act4_chain();
     }
 
@@ -97,10 +126,10 @@ auto World::act4_chain() -> void {
         terror.opened();
     }
 
-auto World::act4_enter(const Level& /*from*/) -> void {
-        izual.enter(quests(), level->id);
-        hellforge.enter(quests(), level->id);
-        terror.enter(quests(), level->id);
+auto World::act4_enter(const Level& /*from*/, const Level& into) -> void {
+        izual.enter(quests(), into.id);
+        hellforge.enter(quests(), into.id);
+        terror.enter(quests(), into.id);
     }
 
 auto World::act4_talk_closed(int hc_idx) -> void {
@@ -133,10 +162,7 @@ auto World::act4_said(int hc_idx, int message_string) -> void {
         if (terror.said(quests(), hc_idx, message_string, actor->character.header.expansion()).portal && game_data->builder) {
             const auto tyrael = std::ranges::find(level->npcs, d2d::rules::TerrorQuest::kTyrael, &Npc::hc_idx);
             if (tyrael != level->npcs.end()) {
-                auto& here = const_cast<Level&>(*level);            // GameData owns its levels mutable (gamedata.cpp)
-                auto rgn = d2d::rules::Rng{ fight.rng.next() };
-                add_object(*game_data, game_data->builder->objects, game_data->builder->obj_row, here, d2d::rules::object_ids::kLastPortal,
-                           int(tyrael->x * 5) + 5, int(tyrael->y * 5), rgn);
+                make_quest_object(*level, d2d::rules::object_ids::kLastPortal, int(tyrael->x * 5) + 5, int(tyrael->y * 5));
                 d2d::log::info("Terror's End: Tyrael opens the way to Harrogath");
             }
         }
@@ -241,7 +267,7 @@ auto World::act4_update(std::uint32_t now_ms) -> void {
         if (hosted_quests) return;
         // Izual's first think (FUN_005b4390): the Fallen Angel's log sent again.
         for (auto& monster : fight.monsters)
-            if (std::exchange(monster.greeted, false)) {
+            if (monster.type == d2d::rules::IzualQuest::kIzual && std::exchange(monster.greeted, false)) {
                 izual.greet();
                 d2d::log::info("The Fallen Angel: Izual's first think, the log at {}", izual.log);
             }
@@ -258,11 +284,15 @@ auto World::act4_update(std::uint32_t now_ms) -> void {
                     d2d::log::info("The Fallen Angel: Izual's ghost");
                 }
         }
-        // A log moved with flag 1 (FUN_00544300): sent again (S->C 0x5d) to a
-        // player it's for (act4_detail::told).
-        for (auto [news, quest] : { std::pair{ &izual.news, d2d::rules::IzualQuest::kQuest }, { &hellforge.news, d2d::rules::HellforgeQuest::kQuest },
-                                    { &terror.news, d2d::rules::TerrorQuest::kQuest } })
-            if (std::exchange(*news, false) && d2d::rules::act4_detail::told(quests(), quest)) actor->events.push_back(ev::QuestNews{ quest });
+        // A log moved with flag 1 (FUN_00544300): sent again (S->C 0x5d) to
+        // each player its record's callback passes (FUN_005b3940, FUN_005b4e40, FUN_005b59c0).
+        for (auto [news, quest, log] : { std::tuple{ &izual.news, d2d::rules::IzualQuest::kQuest, &izual.log }, std::tuple{ &hellforge.news, d2d::rules::HellforgeQuest::kQuest, &hellforge.log },
+                                    std::tuple{ &terror.news, d2d::rules::TerrorQuest::kQuest, &terror.log } })
+            if (std::exchange(*news, false))
+                for (auto& player : players) {
+                    const auto difficulty = std::size_t(std::clamp(player->character.header.active_difficulty(), 0, 2));
+                    if (d2d::rules::quest_log_goes_to(player->character.header.quests[difficulty], quest)) player->events.push_back(ev::QuestNews{ quest, *log });
+                }
         // The seals' bosses at their flash's event 7 (FUN_005b5750 -> FUN_00545c30).
         const Level* sanctuary = game_data->built(d2d::rules::level_ids::kChaosSanctuary);
         for (auto due = seal_bosses.begin(); due != seal_bosses.end();)
@@ -315,7 +345,7 @@ auto World::act4_update(std::uint32_t now_ms) -> void {
             if (start != sanctuary->npcs.end()) {
                 const int diff = actor->character.header.active_difficulty();
                 const auto [at_x, at_y] = sanctuary->nearest_free(start->x, start->y);
-                auto diablo = make_monster(*game_data, d2d::rules::TerrorQuest::kDiablo, at_x, at_y, fight.rng, diff, true, int(players.size()), sanctuary->id);
+                auto diablo = make_monster(*game_data, d2d::rules::TerrorQuest::kDiablo, at_x, at_y, fight.rng, diff, true, fight.game_players(), sanctuary->id, d2d::rules::Rng{ fight.spawning.game.next() }, fight.spawning.region(sanctuary->id));
                 if (const auto boss = d2d::rules::act_boss(diablo.type, game_data->monsters.types[std::size_t(diablo.type)].base)) {   // FUN_005b1cf0
                     diablo.boss = d2d::rules::Boss::unique;
                     diablo.mods = boss->mods;
@@ -345,14 +375,6 @@ auto World::act4_update(std::uint32_t now_ms) -> void {
             diablo_dead_at = 0;
             game_closed = true;
             d2d::log::info("Terror's End: the game closes");
-        }
-        // The Hellforge Hammer picked up (LAB_005b5a90, its bound item's event 4): the Hellforge open.
-        // The soulstone's own record (a4q1, 0x16) has no item event (FUN_005b42b0 leaves +0xb0
-        // null, FUN_005439a0 skips it): its pickup does nothing.
-        // ponytail: polled from what's carried, not the item event.
-        if (const bool hammer = carries(d2d::rules::HellforgeQuest::kHammer); hammer != actor->had_hammer) {
-            if (hammer) hellforge.hammer_picked(quests());
-            actor->had_hammer = hammer;
         }
     }
 
@@ -399,28 +421,43 @@ auto World::act4_operate(int npc_index, std::uint32_t now_ms) -> bool {
         // The seals (52, 54..56): open once (mode 1). 54..56 (FUN_005b6b70 /
         // 6bc0 / 6c10) keep the seal's spot plus their offset and put the
         // flash (object 131, FUN_005b6ad0) at a free spot near it
-        // (FUN_00545340: size 3, mask 0x3f11, 100 rings); only with the flash
+        // (FUN_00545340: size 3, mask 0x3f11, 100 rings; its unit bits meet who
+        // stands there, loot.units_at); only with the flash
         // made does the seal open (FUN_005b5630). The flash's event 7, 27
         // frames on (InitFn 59), makes the boss there (act4_update). All five
         // open and the three dead release Diablo.
         if (object.operate_fn == kSeal || object.operate_fn == kSealInfector || object.operate_fn == kSealDeSeis || object.operate_fn == kSealVizier) {
             if (hosted_quests || operated.contains({ level, npc_index })) return true;
+            Crowd seal_crowd;
+            for (const auto& one : players) {
+                seal_crowd.units.push_back(&one->player);
+                if (one->merc) seal_crowd.units.push_back(&one->merc->unit);
+            }
+            for (std::size_t npc_at = 0; npc_at < npc_states.size() && npc_at < level->npcs.size(); ++npc_at)
+                if (level->npcs[npc_at].root != "objects" && !npc_states[npc_at].hidden) seal_crowd.units.push_back(&npc_states[npc_at]);
+            if (fight.mon_level == level)
+                for (const auto& monster : fight.monsters)
+                    if (monster.targetable()) seal_crowd.units.push_back(&monster.unit);
+            const auto* was_standing = std::exchange(loot.standing, &seal_crowd);
+            const std::function<int(int, int)> seal_units = [&](int at_x, int at_y) { return loot.units_at(at_x, at_y); };
+            const auto flash_spot = [&](int at_x, int at_y) { return level->free_area(at_x, at_y, 3, 0x3f11, 100, seal_units); };
             for (const auto& [operate_fn, superunique, off_x, off_y] : kSealBosses)
                 if (object.operate_fn == operate_fn) {
-                    const auto spot = level->free_area(int(std::floor(object.x * 5)) + off_x, int(std::floor(object.y * 5)) + off_y, 3, 0x3f11, 100);
-                    if (!spot) return true;
+                    const auto spot = flash_spot(int(std::floor(object.x * 5)) + off_x, int(std::floor(object.y * 5)) + off_y);
+                    if (!spot) { loot.standing = was_standing; return true; }
                     const std::uint32_t event7 = now_ms + kFlashFrames * kTickMs;
                     if (!game_data->afterglow.code.empty())
                         fires.push_back({ level, &game_data->afterglow, (float(spot->first) + 0.5f) / 5, (float(spot->second) + 0.5f) / 5, now_ms, event7 });
                     seal_bosses.push_back({ superunique, spot->first, spot->second, event7 });
                 }
+            loot.standing = was_standing;
             operated[{ level, npc_index }] = now_ms;
             if (terror.seal(object.object_id)) diablo_release(now_ms);
             return true;
         }
         // Tyrael's portal (OperateFn 73, FUN_005b5880): LoD, Terror's End done or
         // in this game: word 0x1c bits 0 and 13, then to Harrogath (FUN_0054b830(0x6d, 5):
-        // its start, its waypoint).
+        // its start; FUN_005b4ff0: level 0x6d's waypoint, this difficulty's).
         // The first time, the client not busy: S->C 0x61 {5} (ACT04END, then
         // in LoD D2X_INTRO).
         if (object.operate_fn == kLastPortal) {

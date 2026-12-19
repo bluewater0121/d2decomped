@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """A missile's flight: game.exe makes it (FUN_0059fa30) and steps it each
 frame (its srvdofunc 1, FUN_005ae1f0 -> FUN_00554ca0 -> FUN_00650840),
-against a line-for-line copy of components/rules/missiles.hpp.
+against a line-for-line copy of components/rules/combat/missiles.hpp.
 
-    uv run python missiles.py [cases] [seed] [--dump] [--break]
+    uv run python missiles.py [cases] [seed] [--act1 | --act3 | --size3] [--dump] [--break]
 
 A Blood Moor game (monsters.py's), every room up. Each case puts a Quill
 Rat at a random free subtile as the shooter and fires a missile from it at
@@ -20,7 +20,11 @@ range or a foe as C++ lines for tests/monsters/test_monsters.cpp (missile_flight
 breaks the copy (no 75 / 100) to show the check bites. The rooms: a
 missile's room (path +0x1c) moves with it only when it was sent outside
 its first room (path flag 1, FUN_006492f0); a subtile off that room and
-its near list reads 0x27 and stops it (FUN_00463740, FUN_0064d450).
+its near list reads 0x27 and stops it (FUN_00463740, FUN_0064d450). A
+Size 3 row's rect asks the room of its top-left, then that room's near
+list for the rest (FUN_0064ceb0, Rooms.rect_off); and a step's end, or the
+last free point a wall stops it on, outside the near list isn't taken
+(FUN_0064fb90): it stops where it was.
 """
 import random
 import sys
@@ -35,6 +39,22 @@ TRY = ((5, 4, 6), (4, 5, 6), (4, 3, 5), (4, 3, 2), (3, 4, 2), (6, 5, 4), (5, 4, 
        (7, 0, 6), (0, 7, 6), (0, 1, 7), (0, 1, 2), (1, 0, 2))                        # DAT_006f1518
 WIGGLE = [(-1, 0, 1)[i % 3] for i in range(31)] + [1]                                 # FUN_0067a240's local table
 ROWS = {"arrow": 0, "spike1": 7, "spike5": 11, "shafire1": 22, "chargedbolt": 56, "firebolt": 58, "icebolt": 59, "andypoisonbolt": 203}
+# --act1: Act 1's shooters instead (Missiles.txt rows): the Corrupt Archers', the Skeleton Archers', the Bigheads', the Quill
+# Rats', the Skeleton Mages', the Fallen Shamans' and the Vampire's fire ball.
+if "--act1" in sys.argv:
+    ROWS = {"bighead1": 2, "bighead4": 5, "spike1": 7, "spike4": 10, "cr_arrow1": 13, "cr_arrow2": 14, "cr_arrow3": 15, "cr_arrow4": 16,
+            "shafire1": 22, "shafire3": 24, "skmage1": 125, "skmage2": 126, "skmage3": 127, "skmage4": 128, "vampirefireball": 129,
+            "skbowarrow1": 196, "skbowarrow2": 197, "skbowarrow3": 198}
+# --act3: Act 3's (MonStats MissA1 .. MissSQ of its AIs): the Horadrim Ancients', the Water Watcher heads', the arrow
+# traps', the Flayer darts', the Swamp Dwellers', the Gloams', the Council's lightning.
+elif "--act3" in sys.argv:
+    ROWS = {"mummy1": 63, "mummy4": 66, "tentaclegoo": 139, "trap spike right": 241, "trap spike left": 242, "trap cursed skull right": 243,
+            "trap poison ball left": 246, "blowgun": 266, "frogfire": 280, "frogpois": 282, "willowisplightningbolt": 320,
+            "highpriestlightning": 343, "willowisplightningbolt2": 666, "mummyex": 667}
+# --size3: baal inferno, the one Size 3 row that flies on srvdofunc 1 (FUN_0064d4a0's rect, split across rooms by
+# FUN_0064ceb0); the other Size 3 rows have no Vel or their own srvdofunc.
+elif "--size3" in sys.argv:
+    ROWS = {"baal inferno": 554}
 
 
 def s32(v):
@@ -47,7 +67,7 @@ def cdiv(a, b):
     return q if (a < 0) == (b < 0) else -q
 
 
-# --- the port: components/rules/missiles.hpp, line for line ---
+# --- the port: components/rules/combat/missiles.hpp, line for line ---
 
 def missile_velocity(vel, vel_lev, level):
     """FUN_0059fa30: ((Vel + VelLev x lvl / 8) << 8) x 75 / 100."""
@@ -95,8 +115,8 @@ def wiggle_points(x, y, tx, ty, steps, seed):
 
 
 class Flight:
-    def __init__(self, table, x, y, tx, ty, vel, max_vel, accel, points=None, rooms=None):
-        self.table, self.rooms = table, rooms
+    def __init__(self, table, x, y, tx, ty, vel, max_vel, accel, points=None, rooms=None, cells=((0, 0),)):
+        self.table, self.rooms, self.cells = table, rooms, cells
         self.room = rooms.holding(rooms.start, x, y) if rooms else None
         self.follow = bool(rooms) and not rooms.inside(self.room, tx, ty)        # FUN_006492f0: path flag 1
         self.x, self.y = (x << 16) + 0x8000, (y << 16) + 0x8000
@@ -124,6 +144,10 @@ class Flight:
                 step_x, step_y, snapped = px - self.x, py - self.y, True
         crossed = self.walk(step_x, step_y, blocked)
         if crossed is None: return False, []
+        # FUN_0064fb90 (path flag 0x40000): the step's end in no room of the near list zeroes +0x28, so FUN_006507b0
+        # ends it where it was. A point's wall test already asked this; a Size 3 rect asks its own corners' rooms.
+        if self.rooms and self.rooms.holding(self.room, ((self.x + step_x) >> 16) & 0xFFFF, ((self.y + step_y) >> 16) & 0xFFFF) is None:
+            return self.stop(crossed)
         self.x, self.y = self.x + step_x, self.y + step_y
         if self.follow and not self.rooms.inside(self.room, self.x >> 16, self.y >> 16):   # FUN_0064fad0
             self.room = self.rooms.holding(self.room, self.x >> 16, self.y >> 16)
@@ -149,8 +173,13 @@ class Flight:
             next_x, next_y = (at_x + sub_x) & 0xFFFFFFFF, (at_y + sub_y) & 0xFFFFFFFF
             there = (next_x >> 16, next_y >> 16)
             if there != here:
-                if (self.rooms and self.rooms.holding(self.room, *there) is None) or blocked(*there):   # 0x27 off the near rooms
-                    self.x, self.y = (at_x & ~0xFFFF) + 0x8000, (at_y & ~0xFFFF) + 0x8000
+                if len(self.cells) == 9: off_rooms = self.rooms and self.rooms.rect_off(self.room, there[0] - 1, there[1] - 1, there[0] + 1, there[1] + 1)
+                else: off_rooms = self.rooms and any(self.rooms.holding(self.room, there[0] + dx, there[1] + dy) is None for dx, dy in self.cells)
+                if off_rooms or blocked(*there):   # 0x27 off the near rooms, any cell of the missile's shape
+                    # FUN_0064fb90 takes the last free point only when its room is in the near list; else it stays put.
+                    if not self.rooms or self.rooms.holding(self.room, (at_x >> 16) & 0xFFFF, (at_y >> 16) & 0xFFFF) is not None:
+                        self.x, self.y = at_x, at_y
+                    self.x, self.y = (self.x & ~0xFFFF) + 0x8000, (self.y & ~0xFFFF) + 0x8000
                     return None
                 crossed.append(there)
                 if len(crossed) >= 10: break
@@ -173,18 +202,31 @@ class Flight:
         return False, list(crossed)
 
 
-def touches(mx, my, ux, uy, size):
-    """FUN_00641cb0 for a size-1 missile at (mx, my): a unit of `size` there."""
+def touches(mx, my, ux, uy, size, missile_size):
+    """FUN_00641cb0: a missile of `missile_size` (Missiles.txt Size) at (mx, my) on a unit of `size` there (missile_touches)."""
+    if missile_size < 1 or missile_size > 3 or size < 1: return False
     dx, dy = abs(mx - ux), abs(my - uy)
-    if size == 1: return dx == 0 and dy == 0
-    if size == 2: return dx + dy <= 1
-    return dx <= 1 and dy <= 1
+    shape = min(size, 3) - 1 + (missile_size - 1) * 3
+    if shape == 0: return dx == 0 and dy == 0
+    if shape in (1, 3): return dx + dy <= 1
+    if shape in (2, 6): return dx <= 1 and dy <= 1
+    if shape == 4: return dx + dy <= 2
+    if shape in (5, 7): return (dx < 3 and dy < 2) or (dy < 3 and dx <= 1)
+    return dx <= 2 and dy <= 2
+
+
+def shape_cells(missile_size):
+    """FUN_0064d9b0's shape (path +0x44, the missile's Size, as FUN_0064ed20 passes it): rules::missile_wall_cells."""
+    if missile_size == 2: return ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1))
+    if missile_size == 3: return tuple((dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1))
+    return ((0, 0),)
 
 
 def fly(table, case, blocked):
     """The whole flight as missiles.hpp runs it: [(x, y) per frame], (end frame, kind, foe)."""
     vel = missile_velocity(case["vel"], case["vel_lev"], case["level"])
-    flight = Flight(table, *case["from"], *case["to"], vel, case["max_vel"] << 8, case["accel"], case.get("points"), case.get("rooms"))
+    flight = Flight(table, *case["from"], *case["to"], vel, case["max_vel"] << 8, case["accel"], case.get("points"), case.get("rooms"),
+                    shape_cells(case.get("size", 1)))
     left, active = case["range"], case["range"] - case["activate"]
     track = []
     while True:
@@ -196,7 +238,7 @@ def fly(table, case, blocked):
         if left > active: continue
         for spot in entered:
             for k, (ux, uy, size) in enumerate(case["foes"]):
-                if touches(*spot, ux, uy, size): return track, (len(track), "unit", k)
+                if touches(*spot, ux, uy, size, case["size"]): return track, (len(track), "unit", k)
 
 
 class Rooms:
@@ -212,6 +254,17 @@ class Rooms:
         """FUN_00463740: the room or the first of its near list holding (x, y)."""
         if self.inside(room, x, y): return room
         return next((r for r in self.near[room] if self.inside(r, x, y)), None)
+
+    def rect_off(self, room, x0, y0, x1, y1):
+        """FUN_0064ceb0's 0x27: the room holding the rect's top-left (FUN_00463740 from `room`) clips it at its right and
+        bottom edges (FUN_0064cdf0); the rest right of it (all its rows), then below it (its columns), each go round
+        again from that room. True when a piece's top-left is in no room."""
+        holder = self.holding(room, x0, y0)
+        if holder is None: return True
+        rx, ry, rw, rh = self.rect[holder]
+        right = min(x1, rx + rw - 1)
+        if x1 >= rx + rw and self.rect_off(holder, rx + rw, y0, x1, y1): return True
+        return y1 >= ry + rh and self.rect_off(holder, x0, ry + rh, right, y1)
 
 
 # --- game.exe ---
@@ -298,7 +351,7 @@ def run_case(game, case, rng):
             if foe: case["foes"] = [foe[1:]]
     game.foe = foe[0] if foe else 0
     case.update(vel=game.row(mid, 0x9a, 1), vel_lev=game.row(mid, 0x9b, 1), max_vel=game.row(mid, 0x9c, 1),
-                accel=game.row(mid, 0x9e, 2), activate=game.row(mid, 0x136, 1))
+                accel=game.row(mid, 0x9e, 2), activate=game.row(mid, 0x136, 1), size=game.row(mid, 0x18a, 1))
     p = e.alloc(0x60)
     index = rng.randrange(4)
     fields = {0: 0x21, 1: src, 4: mid, 5: sx, 6: sy, 7: case["to"][0], 8: case["to"][1], 0xc: case["level"]}
@@ -337,19 +390,23 @@ def main():
     rng = random.Random(int(args[1]) if len(args) > 1 else 1)
     game = Game()
     bad = done = 0
-    ends = {}
+    def cell_blocked(x, y):
+        return bool(game.collision(x, y) & 0x184 & 5) or game.collision(x, y) == 0xFFFF
+
+    ends, bad_by = {}, {}
     dumped = []
     for _ in range(cases):
         case = make_case(game, rng)
         got = run_case(game, case, rng)
         if got is None: continue
         done += 1
-        blocked = lambda x, y: bool(game.collision(x, y) & 0x184 & 5) or game.collision(x, y) == 0xFFFF
-        want = fly(game.table, case, blocked)
+        cells = shape_cells(case["size"])
+        want = fly(game.table, case, lambda x, y, cells=cells: any(cell_blocked(x + dx, y + dy) for dx, dy in cells))
         key = (case["name"], got[1][1])
         ends[key] = ends.get(key, 0) + 1
         if got != want:
             bad += 1
+            bad_by[case["name"]] = bad_by.get(case["name"], 0) + 1
             if bad <= 5:
                 print(f"mismatch {case['name']} lvl {case['level']} {case['from']} -> {case['to']} foes {case['foes']}")
                 for i, (a, b) in enumerate(zip(got[0], want[0])):
@@ -366,11 +423,12 @@ def main():
                 for k in range(4): h = ((h ^ ((v >> (8 * k)) & 0xFF)) * 0x01000193) & 0xFFFFFFFF
         foe = case["foes"][0] if case["foes"] else (0, 0, 0)
         wig = case.get("seed", -1) if case.get("points") is not None else -1
+        sized = f", {case['size']}" if case["size"] != 1 else ""      # Case::missile_size, 1 when left out
         print(f"    {{ {case['from'][0]}, {case['from'][1]}, {case['to'][0]}, {case['to'][1]}, {case['vel']}, {case['vel_lev']}, {case['max_vel']}, "
               f"{case['accel']}, {case['level']}, {case['range']}, {case['activate']}, {wig}, {foe[0]}, {foe[1]}, {foe[2]}, "
-              f"{end[0]}, {int(end[1] == 'unit')}, {track[-1][0]:#x}u, {track[-1][1]:#x}u, {h:#010x}u }},   // {case['name']} lvl {case['level']}")
+              f"{end[0]}, {int(end[1] == 'unit')}, {track[-1][0]:#x}u, {track[-1][1]:#x}u, {h:#010x}u{sized} }},   // {case['name']} lvl {case['level']}")
     print(" ".join(f"{name}:{kind}={n}" for (name, kind), n in sorted(ends.items())))
-    print(f"{done} flights, {bad} mismatches" if bad else f"ok ({done} flights)")
+    print(f"{done} flights, {bad} mismatches ({', '.join(f'{name} {n}' for name, n in sorted(bad_by.items()))})" if bad else f"ok ({done} flights)")
 
 
 if __name__ == "__main__":

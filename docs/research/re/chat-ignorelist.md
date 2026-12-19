@@ -57,7 +57,11 @@ mpq-archives.md already name it from call sites; this is the body).
 - `FUN_00412000` (125 bytes) sweep: clears `DAT_007788c8`, and for each of
   the 256 buckets whose flag in `DAT_007784c8[]` is set, under that bucket's
   critical section clears the flag and releases (`FUN_00411a80`) each block
-  with dword 5 == 0 and hash < 0x80000000.
+  with dword 5 == 0 and hash < 0x80000000. The release helper unlinks the probed
+  node through the current probe slot: the slot starts at the bucket head and a
+  skip moves it onto that node's own next field; a free leaves the slot pointing
+  at the freed node's successor, so the rest of the chain stays linked. Checked
+  directly by tools/emu/debugmem_bucket_sweep.py --mutation-check.
 - `FUN_00411620` (22 bytes) fatal path: `FUN_0041caf0(..., 0, 0, 1)` (the
   error report) then `ExitProcess(1)`. The decompile shows no return path.
 - `FUN_00412e40` (236 bytes): hash >= 0x80000000 is fatal; otherwise gets
@@ -135,6 +139,40 @@ flag 4 of `byte [3]` is clear, `FUN_0041d2c0` fills `ushort[0] - 2*(flag 1) -
 byte[2] - 8` bytes with `0xdd`. Then `FUN_00411aa0` unlinks the chunk.
 Callers: `00412650`, `00412a60`, `00412f30`.
 
+## FUN_004121d0: record a chunk under the debug allocator
+
+Traced with an oracle (`tools/emu/storm_chunk_record.py`, 2026-12-04); d2d:
+not ported.  103 bytes, 42 instructions (`0x4121d0..0x412234`), the SMemAlloc
+handle arrives in EAX and three stack arguments follow — the chunk pointer `P`
+(`[EBP+8]`), `arg2` (`[EBP+0xc]`) and `n` (`[EBP+0x10]`) — with `ret 0xc`.
+XrefsTo: 1 caller, `FUN_00412f30` (2026-12-04).  The three helpers it calls
+have no `names.tsv` name yet, so they are cited by address:
+
+1. `FUN_004119B0(n, &f1, &f2, &aligned, &pad)` (ECX = n, EDX/ESI the first two
+   output pointers, the stack pair the last two; `ret 8`).  Its own disassembly
+   reads `DAT_00776cbc` ("Protect Memory") and `DAT_007784c4` ("Debug Memory")
+   and computes an aligned size and a pad, storing four dwords through the
+   pointers.  The oracle hooks it and answers four random dwords plus a return
+   value (read nowhere).
+2. The caller builds the chunk flag byte: `(byte [P+3] & 0xfe) | (f2 != 0)`
+   (`AND AL,0xfe` / `CMP f2,0` / `SETNZ DL` / `OR AL,DL`), keeping it at
+   `[EBP-1]`.
+3. `FUN_00411C70(P, ..., &pad)` (ECX = P, EDX = the `&[EBP-0xc]` address with
+   its low byte replaced by the `SETNZ` bit — the only write to EDX between the
+   calls — EBX the handle, EDI = `&aligned`, one stack word; `ret 4`).  The
+   real helper overwrites EDX at entry, so that low byte is dead to it; the
+   oracle hooks it with a random return (read nowhere).
+4. `FUN_00411A50(P, flag, pad, aligned, handle)` (EAX = P, CL the flag byte —
+   `MOV CL` keeps the chunk pointer's high bits in ECX — EDX the pad, ESI the
+   aligned size, one stack word EBX; `ret 4`).  The real helper writes the
+   chunk header the `FUN_00411910` section reads: `ushort [P]` = the low word
+   of aligned, `byte [P+2]` = the low byte of pad, `byte [P+3]` = the flag
+   byte, `dword [P+4]` = `handle->[+0xc]`,
+   and the `0x12b1` end marker at `P - pad + aligned - 2` when flag bit 0 is
+   set.  The oracle hooks it with a random return (read nowhere).
+5. `handle->[+0x18] += n - arg2` (`ADD dword ptr [EBX+0x18],EAX`), and EAX at
+   the `ret` is `n - arg2`.  With the helpers hooked no write reaches `P`.
+
 ## FUN_00412650: SMemFree(ptr, file, line, flags)
 
 Cited; d2d: not ported (mpq-archives.md and gateway-ini.md already name it
@@ -157,6 +195,32 @@ The file, line and flags arguments are not read in this body; they are
 the same four-argument shape as SMemAlloc. 192 caller rows in
 `game-calls.tsv`; the `delete`
 operator passes `"delete"` and -1 (`004053f0`, `0040fe60`, `00426e20`).
+
+## FUN_00412b10: check a chunk's block, then take its sizes
+
+Traced with an oracle (`tools/emu/storm_chunk_sizes.py`, 2026-12-04); d2d:
+not ported.  143 bytes, 55 instructions (`0x412b10..0x412b9c`).  Three stack
+arguments — the expected block (`[EBP+8]`), a second word (`[EBP+0xc]`) that is
+read nowhere, and the chunk `P` (`[EBP+0x10]`) — with `ret 0xc`.  XrefsTo: 0
+callers (2026-12-04).  The four helpers have no `names.tsv` name yet, so they
+are cited by address:
+
+1. If `DAT_007788d0` (the one-time-init switch, set by `FUN_00411CD0`) is 0,
+   the function calls it; if it is still 0 afterwards, it reports through
+   `FUN_004117A0` (`PUSH -1`, `PUSH 0x6cedac`, `ESI = 0x8510007d`) and returns
+   -1 (`OR EAX,0xffffffff`).
+2. `FUN_00411910(P, 0, 1)` (the live-block check of the section above, with
+   the report flag set) decides: 0 returns -1.
+3. The header base is `P - 8`, or `dword [P-0xc]` when bit 3 of `byte [P-5]`
+   is set.  Its handle word `[base+4]` indexes the handle table: the dword at
+   `(word << 16) + 4` must equal the expected block, else the function returns
+   -1.
+4. Otherwise `FUN_00411B90(&[EBP+8], P, &[EBP+0x10])` runs (ECX/EDX/ESI; a
+   plain `RET`): the real helper stores the chunk's size fields through ECX and
+   a size through ESI, and the caller reloads EAX from `[EBP+0x10]`, so the
+   return is the dword stored through `&[EBP+0x10]` and the `[EBP+8]` slot is
+   overwritten.  With the helpers hooked, neither `P` nor its header is
+   written.
 
 ## FUN_0060ed30: Ignorelist.cpp free-and-reset
 

@@ -37,9 +37,12 @@ d2d::font::Font tall_glyph() {
     std::vector<std::byte> metrics(26);
     metrics[0] = std::byte{'W'}; metrics[1] = std::byte{'o'};
     metrics[2] = std::byte{'o'}; metrics[3] = std::byte{'!'}; metrics[4] = std::byte{1};
+    metrics[8] = std::byte{1};   // found by FUN_00501690's search (the Latin finder indexes 0..0xff)
     metrics[10] = std::byte{2}; metrics[12] = std::byte{'A'};
     metrics[15] = std::byte{2}; metrics[16] = std::byte{2};
-    return d2d::font::Font(metrics, d2d::dc6::Sprite(sprite));
+    d2d::font::Font font(metrics, d2d::dc6::Sprite(sprite));
+    font.search_glyphs(true);
+    return font;
 }
 
 }  // namespace
@@ -54,6 +57,13 @@ int main() try {
     assert(speech_line_visible(kSpeechBoxBottom - 1, cell));          // baseline on the box's last row
     assert(speech_line_visible(kSpeechBoxBottom + cell - 2, cell));   // only the glyph's top row remains
     assert(!speech_line_visible(kSpeechBoxBottom + cell - 1, cell));  // the glyph starts on the row below the box
+    constexpr int touch_top = 461, touch_bottom = 583;
+    assert(speech_line_visible(touch_top + 0x70, cell, touch_top, touch_bottom));
+    assert(!speech_line_visible(touch_top + 0x70, cell));
+    const int speech_h = d2d::client::touch_speech_box_height(40, 0.f, 0.f);
+    const int speech_top = d2d::client::touch_speech_box_top(speech_h, 0.f, 0.f);
+    assert(speech_h <= 578 && speech_top >= 10);
+    assert(speech_top + speech_h <= 588);
 
     const d2d::font::Font font = tall_glyph();
     std::array<d2d::palette::Rgba, 256> colours{};

@@ -2,7 +2,7 @@
 
 Esc's in-game menu (UI 9) with its Options submenus, and the mini-panel
 (UI 0x15) with the HUD's button for it. d2d: `apps/d2d/gamemenu.{hpp,cpp}`,
-wired in `town/`.
+wired in `session/`.
 
 ## UI flags and Esc
 
@@ -29,7 +29,7 @@ which zeroes the flags) calls, at 0x456bad,
 the game's end `FUN_00456d80` calls `FUN_0047f130`, which writes
 `Mini Panel` = 1 when entry 21's "was open" (0x71315c) is 0, else 0:
 the mini-panel's state as the game menu last opened (Save and Exit).
-d2d: d2d.cfg's `mini_panel` (`Town::game_ended`).
+d2d: d2d.cfg's `mini_panel` (`ClientSession::game_ended`).
 
 ## The view with panels open
 
@@ -105,15 +105,19 @@ oracle run); their names first came from D2BS's UI enum:
   A store's (`0x710090`) refuses 2 and 4 and passes 1, whose flag toggles
   under the store's inventory, drawn anyway. Oracle:
   `tools/emu/panel_keys.py`. d2d: `client::panel_key_refused`,
-  `Town::toggle_inventory` / `toggle_character` / `toggle_skill_tree`.
+  `ClientSession::toggle_inventory` / `toggle_character` / `toggle_skill_tree`.
 - The trade screen's bars (`FUN_0048edf0`, the trade branch after the
   buttons, `0x7bcbf0` = 0xb with `0x7bcb04` set): the two names are copied
   (`FUN_00403040`, 0x17 chars) and each loses its last char while
   `FUN_00501820` (width) is over 0x70; drawn through `FUN_00502320` at
   bottom 0x1b - `0x7a285c` and 0xf2 - `0x7a285c` (87 / 302 at 800x600).
   The gold values (`FUN_004b90f0` / `FUN_004b9100`, formatted with
-  `DAT_006d57bc` into 0xf chars) go to the same two bottoms. The x
-  (a register argument) and the font were not read. d2d: `draw_trade`.
+  `DAT_006d57bc`, `"%d"`, into 0xf chars) go to the same two bottoms.
+  The x is EDX (read from the asm, 0x48fcf8..0x48fef1): each name at
+  `0x7a2858` + 0x19; string 0x8a7 centred on + 0xbb (x less half its width)
+  at both bottoms; each gold at + 0x124 less its width, so it ends there.
+  The font is Font16 (`FUN_00502ef0(1)` at 0x48fc58), colour 0.
+  d2d: `draw_trade`.
 - The stash's close button (`FUN_0048edf0` state 0xc..0xd): buysellbtn
   10, 11 while `0x7bce38` holds it, at x + 0x113, bottom foot - 0x41
   (`FUN_00486b00`), the expansion stash at x + 0x110, foot - 0x40. The
@@ -136,7 +140,7 @@ oracle run); their names first came from D2BS's UI enum:
 - Sides: `FUN_00455f20`'s switch groups 0x14 with 2, 0xf, 0x10, 0x16, 0x24,
   0x25 (left: open 2 / 3, shut 0 / 1) and 0x19, 0x1a with 0xc, 0xe, 0x1b,
   0x1c, 0x1d, 0x20 (open 3, shut 0). d2d agrees: `view_state`
-  (town.hpp:332-334) takes the waypoints as left and the stash / cube as
+  (session.hpp:332-334) takes the waypoints as left and the stash / cube as
   covering. `FUN_00455ae0` also calls `FUN_0045aea0` after the 0x19 / 0x1a
   close (0x1a without `FUN_00453ee0`); the state it sets is hidden by the
   decompile's fastcall args and is not traced there.
@@ -186,10 +190,10 @@ mini-panel's and HUD's buttons pass 0.
 
 The panels therefore cover the map.
 
-d2d (`rules/panel_view.hpp`, `Town::view_state`):
+d2d (`rules/panel_view.hpp`, `ClientSession::view_state`):
 - It works the state out from what's open, not from the last open or
   shut.
-- The camera moves by the shift (`Town::draw_view`, as the shake does).
+- The camera moves by the shift (`ClientSession::draw_view`, as the shake does).
 - The weather scrolls with the unshifted view, since its own draw moves
   it (weather.md).
 - `render_ingame` draws the automap before the border and the panels,
@@ -298,10 +302,18 @@ them times master/100.
 
 ## Mini-panel — FUN_0047f710
 
-- Panel (`PANEL\minipanel_s`), bottom H-0x2f, at x:
-  - no side panel open: W/2-0x4a-3;
-  - a right panel open: W/2-0xcd;
-  - a left panel open: W/2+0x38-2;
+Two forms (`FUN_0047f0c0`, ui-module-frontier.md "The UI start"): a
+single-player game (type 0) has `0x7bc978` = 1, `PANEL\minipanel_s` and
+7 buttons; any other game type (TCP host 8, join 9, ...) has it 0, the
+wide `PANEL\minipanel` and 8 buttons, 3 the Party screen. The values
+below are the single-player ones; the wide form's differences follow
+each, from `tools/emu/minipanel_layout.py` (game.exe's layout at 640 ×
+480 and 800 × 600, checked against d2d by test_mini_panel).
+
+- Panel (`PANEL\minipanel_s`; wide: `PANEL\minipanel`), bottom H-0x2f, at x:
+  - no side panel open: W/2-0x4a-3 (wide: W/2-0x54-3);
+  - a right panel open: W/2-0xcd (both forms);
+  - a left panel open: W/2+0x38-2 (wide: W/2+0x23-2);
   - both open: hidden.
   - "left" is FUN_0047ea60: UI 2 character, 0xf quests, 0x14 waypoint,
     0x24 hire, 0xc store, 0x19 stash, 0x1a cube, 0x17 trade, ...;
@@ -314,13 +326,20 @@ them times master/100.
     The bar moves to stay centred over the HUD strip the panels leave.
 - Buttons (`PANEL\minipanelbtn`):
   - x0 = W/2-0x4a (R: W/2-0xca, L: W/2+0x39), step 0x15, bottom H-0x32;
-  - frame 2*id (+1 held), ids 0, 1, 2, 4, 5, 6, 7.
+    wide: W/2-0x54 (R: W/2-0xca, L: W/2+0x23);
+  - frame 2*id (+1 held), ids 0, 1, 2, 4, 5, 6, 7; wide: 0..7.
 - Press `FUN_0047ef30`:
   - box centre cx = W/2 + (R ? -0x76 : 0) + (L ? 0x77 : 0);
   - x in (cx-0x54, cx+0x59), y in (H-0x45, H-0x2f);
   - sound 4.
 - Release `FUN_0047ed90` → `FUN_0047ec50`: 0 character, 1 inventory,
-  2 skills, 4 automap, 5 messages, 6 quests, 7 the game menu.
+  2 skills, 3 the Party screen (only when the game type isn't 0), 4
+  automap, 5 messages, 6 quests, 7 the game menu.
+- d2d (apps/d2d/panels/mini_panel.hpp): a joined game (`net_game`, game.exe's
+  type 9) and d2d's own `--host` / `--connect` LAN games (multiplayer, as
+  game.exe's TCP/IP games are) take the wide form, where the Party screen
+  is (party.md "The party buttons on the host"); single player and local
+  co-op (the HUD hidden) keep the single-player bar.
 - HUD menu button `FUN_004977c0` (`PANEL\menubutton`):
   - at (W/2-8, bottom H-16), frames 0/1 closed, 2/3 open;
   - hit `FUN_00497780`: x [W/2-8, W/2+5], y [H-0x27, H-0xd];
@@ -349,8 +368,14 @@ The belt's draw (`FUN_00499040`) clears 0x7bef98 when neither UI 0x1f
 nor 0x7bef9c is set (0x4990ce), or UI 9 is up (0x4990e2). A click on
 the strip (`FUN_004996a0`, the mouse-up handler) uses or takes the
 box's item (`FUN_00498870`); it doesn't toggle the popup. d2d:
-`apps/d2d/belt_popup.hpp`, `Town::belt_up`; the mini-panel's move:
-`belt_popup::moves_mini_panel`, `Town::mini_right`.
+`apps/d2d/panels/belt_popup.hpp`, `ClientSession::belt_up`; the mini-panel's move:
+`belt_popup::moves_mini_panel`, `ClientSession::mini_right`.
+
+The draw order (`FUN_00456ee0`): the skill tree (`FUN_004ac690`, UI 4,
+0x457044) before the control panel (`FUN_00499450`, 0x45709e), whose belt
+draw (`FUN_00499040`, 0x4994bf) draws the popup: the popup and the HUD go
+over the tree. d2d: `Hud::under_control_panel` (render_ingame), the tree's
+tooltip kept for the late draw (`SkillTreeTip`, skill-tooltips.md).
 
 ## The pause
 

@@ -266,6 +266,95 @@ Not covered: the callees themselves (`FUN_004ac7e0`, `FUN_004add90`,
 `00464d90` (inventory walk), `FUN_00466820` / `004667f0` (preset units).
 No original bug found in these.
 
+### The hover-state reset — `FUN_004879d0` (`clear_hover_state`)
+
+When the table walk above unlinks a type 4 node it calls this function with
+the removed node in ECX before `FUN_00465870` frees it. The body compares ECX
+against `DAT_007bcbf4`, the hovered item's pointer that char-panel.md
+describes, and when they match it clears the hover state: the six highlight
+dwords `0x721e3c..0x721e50` take `-1` ("or eax,-1", the same idiom as
+`panel_mode_state_reset` and `cube_screen_close_request` in names.tsv) and
+the four hover dwords at `0x7bcbe4`, `0x7bcbe8`, `0x7bcbf4` and `0x7bcbf8`
+take 0. A different pointer returns without touching anything; the function
+is void and calls nothing else. Verified by `tools/emu/clear_hover_state.py`.
+
+## Client unit initialization (`FUN_00465fd0`)
+
+`FUN_00465fd0` (464 bytes, `RET 0x18`) receives the allocated unit in EAX,
+the x subtile in EBX, and stack words id, class, y, type, an item-state word
+and an object-state word. It first reads the expansion-game flag through
+`FUN_0044dcc0` and mirrors it as unit flag `+0xc8` bit `0x2000000`. It then
+stores type `+0`, class `+4`, id `+0xc`, clears `+8` and `+0xd4`, and, when
+either coordinate is nonzero, finds the room with `FUN_00465420`. The room's
+level id (`FUN_0061a1b0`) is converted to the act byte (`FUN_006427f0`) at
+unit `+0x18`; global current act `0x7a0634` goes to `+0x1c`.
+
+The unit seed at `+0x20` is first initialized to `{1, 666}` by
+`FUN_00650e30`. When a room was found, the initializer advances the room1
+64-bit state at `+0x6c/+0x70` as unsigned
+`low * 0x6ac690c5 + high`, stores both result words back, copies the new low
+word to unit `+0x28`, then `FUN_00650e40` replaces the unit seed with
+`{new low, 666}`. `tools/emu/object_client_seed.py` runs this path twice on
+one synthetic room and checks both room steps and both independent unit
+seeds; its three mutations are caught.
+
+The remaining dispatch is by unit type:
+
+- player (0): `FUN_00460bf0` builds its path, inventory/stats/skills and
+  collision, seeds path direction for a non-control unit, then the common
+  light allocation (`FUN_004dc510`) and animation-rate setup
+  (`FUN_00623f50`);
+- monster (1): fatal line `0x202`; this constructor path does not accept it;
+- object (2): `FUN_00623520`, then `FUN_004bc720` allocates/clears the
+  0x38-byte object client data, reads Objects.txt mode fields, positions and
+  links the unit, stamps collision, calls `FUN_00624390` for the mode's
+  counter/rate, applies flags/light, then the common light setup;
+- missile (3): `FUN_004cd0a0` reads its Missiles.txt row, sets mode/path and
+  collision flags, then the common light setup;
+- item (4): allocates and initializes the 0x74-byte item data
+  (`FUN_00627c90`, `FUN_00627dc0`), creates its client item state through
+  `FUN_004c1910`, then the common light setup;
+- tile (5): marks flags `0x22`, positions and stamps it
+  (`FUN_00620ae0`, `FUN_00620a70`), and links it with `FUN_0064c350`; it
+  skips the common light and rate calls.
+
+Finally `FUN_00465f20` inserts the unit into the appropriate client hash
+table, replacing/freeing an existing same-key unit on collision. A surviving
+object gets `FUN_004bc8d0`, which starts the special object sound for the
+listed classes and modes. The calls that allocate player inventory, client
+lights, object client data, and item client data were read only to the effects
+needed above; their full internals are not traced here. d2d has no single
+client-unit constructor counterpart. The object-animation part is
+`Npc::client_seed` plus `object_frame_delta`: it now keeps and advances a
+separate seed per mode transition. Its first seed is `client_unit_seed`
+(gamedata.cpp): each room's client stream (`Level::client_rooms`) starts at that
+room's room1 seed (`Level::room1_seeds`: the client builds its rooms with the
+same DRLG code, taken so, not compared on a client) and steps once per object
+seeded there, in the level's object order as each room's objects are made
+(`seed_client_units`; `test_client_seeds`). ponytail: the client's own order is
+its packets' and holds its monsters, missiles and items too, which d2d's
+streams don't step for.
+
+## An item's speed on its wearer
+
+A made item's base stats (`FUN_00557ab0`, EDX args; the record is its
+Items row): an armor or a shield (ItemTypes 0x32) sets its own stat 0x43
+(velocitypercent) to minus the row's speed (+0xd8; 0x557c18), a weapon
+(0x2d) its own stat 0x44 (attackrate) to minus its speed (0x557d58).
+`FUN_0062cbe0`, which reads an item from a save or a packet, pushes the same
+two stats to `FUN_00627260` (0x62d3ad, 0x62d48d; the values not traced).
+Put on (`FUN_00627910`), an item's list joins its wearer's, so the wearer's
+`FUN_00625480` has both, for a player and a monster unit alike, and
+`FUN_00623f50` reads them: the walk % from stat 0x43, the attack % from
+0x44. An item in the other weapon set (body locations 11 and 12) is off.
+`FUN_00627910` with 0 mutes only the damage-related stats (ItemStatCost
+damagerelated, the row's +4 & 4: attackrate, not velocitypercent).
+An armor.txt row's speed is 0, 5 or 10 (of the shields, the large and tower
+shields' kinds have one). `tools/emu/item_speed.py` runs the chain: 14
+records, 120 wearers (2026-12-01). d2d: `armor_speed` (character.hpp), taken off
+`Fighter::velocity_pct` (update_fighters) and the merc's walk % (merc_turn);
+a weapon's is `Fighter::wsm`.
+
 ## Unit allocation (`FUN_00620290`)
 
 The two stack arguments are the memory-pool pointer and unit type (`ret 8`).
@@ -292,3 +381,42 @@ script compares stock code to Python expectations, not to a d2d port.
 Re-check with `cd tools/emu && uv run python unit_allocate.py --exe
 /path/to/Game.exe --mutation-check`; the executable's 1.14d SHA-256 is
 checked before execution. No MPQs are needed.
+
+## Server unit ids (`FUN_00552ee0`)
+
+The server's unit maker `FUN_00555230` (fastcall: ECX type, EDX class;
+`RET 0x1c`) allocates the unit through `FUN_00620290` and then takes its
+id from `FUN_00552ee0` (call at `0x555354`: ECX game, EDX type), that
+function's only caller. That function is fatal for a type of 6 or more (line `0x1c4`),
+adds 1 to the dword at game `+0x90 + type × 4` and, if the sum is -1,
+stores 1 instead; the new value is the id. There is one counter per unit
+type: players `+0x90`, monsters `+0x94`, objects `+0x98`, missiles
+`+0x9c`, items `+0xa0`, tiles `+0xa4`. The one exception is a monster
+made with flag 2 (stack `+0x18`), which skips the call and keeps the id
+passed in (stack `+0x20`, `0x55534b`). The id then goes to the type's
+own setup through the jump table at `0x5554e8` (player `FUN_005348c0`,
+monster `FUN_00574250`, object `FUN_0054f5d0`, missile `FUN_0059f8a0`,
+item `FUN_00555d20`); a tile stores it at `+0xc` itself (`0x555440`).
+
+The game's create (`FUN_00530930`, `.\GAME\Game.cpp`) zeroes all six
+counters, so each type's first unit in a game is id 1. A saved item is
+made anew as it loads (`FUN_00558cb0` calls `FUN_00555230` with ECX 4 at
+`0x558d01`), so the save's items take new ids in each game. A drop
+(`FUN_00563c00`, C→S 0x17) finds the item by id (`FUN_00552f60`) and
+moves that unit onto the floor (`FUN_00558aa0`); neither it nor the
+pick-up (`FUN_00563560`) calls `FUN_00555230`, so an item keeps its id
+on and off the ground.
+
+d2d: items have the one counter, `Loot::next_id` (loot.hpp), which
+`World::enter` sets to 1. The character's items, its save's corpse items
+and a new item in the bags or on the floor take the next id, and `Loot::number` keeps a dropped
+item's own (test_item_unit_ids). Monsters, pets and the NPCs share
+`Spawning::next_monster_id` (+0x94), objects take `Spawning::next_object_id`
+(+0x98), both 1 in a new game (`start_spawning`). A room's units are numbered
+as it populates, room by room (`populate`, `Fight::rooms_up`): its objects as
+they're made, then its NPCs, then its spawns; a quest's NPC or object made
+outside a population (shown later) the tick it shows (test_unit_ids).
+ponytail: the first player is `Hero::id` 0 and joiners take
+`World::next_player_id` (1 on, never reset for a new game); the merc is
+`merc_foe_id` (negative, where game.exe makes it a monster); missiles have
+no id.

@@ -2,9 +2,9 @@
 #include "handheld_hud.hpp"
 
 #include "common.hpp"
-#include "panels.hpp"
+#include "panels/panels.hpp"
 #include "scene.hpp"
-#include "skillpad.hpp"
+#include "skills/pad.hpp"
 
 #include <SDL3/SDL_timer.h>
 

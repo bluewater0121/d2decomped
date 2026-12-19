@@ -4,19 +4,30 @@
 #include <malloc.h>
 
 #include "common.hpp"
-#include "gamemenu.hpp"
+#include "frontend/save_list.hpp"
 #include "handheld_hud.hpp"
+#include "input/cursor_anim.hpp"
+#include "input/keyconfig.hpp"
+#include "panels/gamemenu.hpp"
 #include "scene.hpp"
 #include "ui.hpp"
 
+#include <blend.hpp>
+#include <class_anim.hpp>
+#include <cof_anim.hpp>
+#include <colour_text.hpp>
 #include <compcode.hpp>
 #include <d2s.hpp>
 #include <d2s_items.hpp>
 #include <dc6.hpp>
 #include <dcc.hpp>
+#include <font.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <language.hpp>
+#include <level.hpp>
 #include <level_ids.hpp>
+#include <loading_screen.hpp>
 #include <log.hpp>
 #include <mpq.hpp>
 #include <palette.hpp>
@@ -39,6 +50,7 @@
 #include <fstream>
 #include <ios>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -136,15 +148,53 @@ Scene::PlayerAnim load_npc_composite(const d2d::mpq::Stack& mpqs, const Npc& npc
 
 namespace {
 
+// data\local\FONT\<folder>\<name> (FUN_00502c60, FUN_005013a0) and
+// data\local\UI\<code>\ (FUN_00525260 mode 0), for the install's language.
+std::string font_path(const Scene& scene, std::string_view name, std::string_view ext) {
+    const auto folder = name == "fontingamechat" ? game::language_chat_font_folder(scene.language)
+                                                 : game::language_font_folder(scene.language);
+    return std::format(R"(data\local\FONT\{}\{}.{})", folder, name, ext);
+}
+
+std::string ui_path(const Scene& scene, std::string_view rest) {
+    return std::format(R"(data\local\UI\{}\{})", game::language_code(scene.language), rest);
+}
+
+// Each with the language's glyph finder (FUN_00502c60, d2d_set_font).
+d2d::font::Font read_font(const Scene& scene, const d2d::mpq::Stack& mpqs, std::string_view name) {
+    d2d::font::Font font(mpqs.read(font_path(scene, name, "tbl")), d2d::dc6::Sprite(mpqs.read(font_path(scene, name, "dc6"))));
+    font.search_glyphs(game::language_glyph_search(scene.language, name == "fontingamechat"));
+    return font;
+}
+
+std::optional<d2d::font::Font> try_font(const Scene& scene, const d2d::mpq::Stack& mpqs, std::string_view name) {
+    auto bytes = mpqs.try_read(font_path(scene, name, "tbl"));
+    if (!bytes) return std::nullopt;
+    auto sheet_bytes = mpqs.try_read(font_path(scene, name, "dc6"));
+    if (!sheet_bytes) return std::nullopt;
+    d2d::font::Font font(*bytes, d2d::dc6::Sprite(*sheet_bytes));
+    font.search_glyphs(game::language_glyph_search(scene.language, name == "fontingamechat"));
+    return font;
+}
+
+// Stock's individual UI loads use FUN_004520c0: prefix DATA\\GLOBAL\\UI\\,
+// then FUN_004788b0 appends .dc6. This port names the complete MPQ members.
 void load_ui_sprites(Scene& scene, const d2d::mpq::Stack& mpqs) {
+    // FUN_004698d0 takes the localized archive defaults when the key
+    // header and table validate. Older shipped tables use version 0x24.
+    if (const auto bytes = mpqs.try_read(std::format(R"(data\local\CMD\{}\default.key)", game::language_code(scene.language)))) {
+        const auto table = keys::read_default(std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(bytes->data()), bytes->size()));
+        if (table && keys::valid(*table)) scene.default_keys = *table;
+    }
     auto txt = [&](const char* name) {
         auto bytes = mpqs.try_read(std::string(R"(data\global\excel\)") + name + ".txt");
-        return bytes ? d2d::txt::Table(*bytes) : d2d::txt::Table{};
+        return bytes ? d2d::txt::Table(*bytes, false, std::string(name) + ".txt") : d2d::txt::Table{};
     };
     auto keys = [&](const char* name, const char* col, bool all) {
         std::vector<std::string> values;
         if (auto bytes = mpqs.try_read(std::string(R"(data\global\excel\)") + name + ".txt")) {
-            const d2d::txt::Table table(*bytes, all);
+            const d2d::txt::Table table(*bytes, all, std::string(name) + ".txt");
             for (std::size_t row = 0; row < table.size(); ++row) values.emplace_back(table.get(row, col));
         }
         return values;
@@ -163,13 +213,13 @@ void load_ui_sprites(Scene& scene, const d2d::mpq::Stack& mpqs) {
     sprite(R"(data\global\ui\MENU\dialogbackground.dc6)", scene.gold_dialog);
     sprite(R"(data\global\ui\MENU\spinner.dc6)", scene.spinner);
     sprite(R"(data\global\ui\MENU\upgrade.dc6)", scene.use_item_panel);
+    sprite(R"(data\global\ui\MENU\horadricback.dc6)", scene.horadric_panel);
     for (std::size_t row = 0; row < types.size(); ++row) {
         const std::string code(types.get(row, "Code"));
         auto& graphics = scene.type_invgfx[code];
         for (int i = 0; i < 6; ++i) graphics[std::size_t(i)] = std::string(types.get(row, "InvGfx" + std::to_string(i + 1)));
     }
     scene.popbelt = d2d::dc6::Sprite::lazy(std::string(R"(data\global\ui\PANEL\ctrlpnl_popbelt.dc6)"));
-    scene.focus16 = d2d::dc6::Sprite::lazy(std::string(R"(data\global\ui\CURSOR\focus16.dc6)"));
     {
         static constexpr std::string_view kLevelTypeName[] = {
             "None", "1 Town", "1 Wilderness", "1 Cave", "1 Crypt", "1 Monestary", "1 Courtyard", "1 Barracks",
@@ -216,28 +266,23 @@ void load_ui_sprites(Scene& scene, const d2d::mpq::Stack& mpqs) {
     sprite(R"(data\global\ui\menu\waygateicons.dc6)", scene.wp_icons);
     sprite(R"(data\global\ui\menu\waygatetabs.dc6)", scene.wp_tabs[0]);
     sprite(R"(data\global\ui\menu\expwaygatetabs.dc6)", scene.wp_tabs[1]);
-    if (auto bytes = mpqs.try_read(R"(data\local\FONT\LATIN\fontformal10.tbl)"))
-        if (auto sheet_bytes = mpqs.try_read(R"(data\local\FONT\LATIN\fontformal10.dc6)"))
-            scene.font_formal10 = d2d::font::Font(*bytes, d2d::dc6::Sprite(*sheet_bytes));
-    if (auto bytes = mpqs.try_read(R"(data\local\FONT\LATIN\fontformal11.tbl)"))
-        if (auto sheet_bytes = mpqs.try_read(R"(data\local\FONT\LATIN\fontformal11.dc6)"))
-            scene.font_formal11 = d2d::font::Font(*bytes, d2d::dc6::Sprite(*sheet_bytes));
-    if (auto bytes = mpqs.try_read(R"(data\local\FONT\LATIN\fontingamechat.tbl)"))
-        if (auto sheet_bytes = mpqs.try_read(R"(data\local\FONT\LATIN\fontingamechat.dc6)"))
-            scene.font_chat = d2d::font::Font(*bytes, d2d::dc6::Sprite(*sheet_bytes));
-    if (auto bytes = mpqs.try_read(R"(data\local\FONT\LATIN\font30.tbl)"))
-        if (auto sheet_bytes = mpqs.try_read(R"(data\local\FONT\LATIN\font30.dc6)"))
-            scene.font30 = d2d::font::Font(*bytes, d2d::dc6::Sprite(*sheet_bytes));
-    sprite(R"(data\local\UI\ENG\youdiedhardcore.dc6)", scene.you_died);
-    sprite(R"(data\local\UI\ENG\youdiedinst.dc6)", scene.you_died_inst);
+    if (auto loaded = try_font(scene, mpqs, "fontformal10")) scene.font_formal10 = std::move(*loaded);
+    if (auto loaded = try_font(scene, mpqs, "fontformal11")) scene.font_formal11 = std::move(*loaded);
+    if (auto loaded = try_font(scene, mpqs, "fontingamechat")) scene.font_chat = std::move(*loaded);
+    if (auto loaded = try_font(scene, mpqs, "font30")) scene.font30 = std::move(*loaded);
+    sprite(ui_path(scene, "youdiedhardcore.dc6"), scene.you_died);
+    sprite(ui_path(scene, "youdiedinst.dc6"), scene.you_died_inst);
     for (const auto name : game_menu_images())
         if (!scene.menu_text.contains(std::string(name)))
-            if (auto bytes = mpqs.try_read(std::string(R"(data\local\UI\ENG\)") + std::string(name) + ".dc6"))
+            if (auto bytes = mpqs.try_read(ui_path(scene, std::string(name) + ".dc6")))
                 scene.menu_text.emplace(std::string(name), d2d::dc6::Sprite(*bytes));
     sprite(R"(data\global\ui\CURSOR\pentspin.dc6)", scene.pentspin);
     sprite(R"(data\global\ui\menu\boxpieces.dc6)", scene.boxpieces);
     sprite(R"(data\global\ui\menu\textslid.dc6)", scene.textslid);
     sprite(R"(data\global\ui\Menu\800helpborder.dc6)", scene.help_border);
+    sprite(R"(data\global\ui\MENU\scroin.dc6)", scene.scroll);
+    sprite(R"(data\global\ui\MENU\scroin2.dc6)", scene.scroll_symbols);
+    sprite(R"(data\global\ui\MENU\scroin3.dc6)", scene.scroll_glow);
     sprite(R"(data\global\ui\PANEL\NPCInv.dc6)", scene.npc_inv);
     sprite(R"(data\global\ui\Menu\party.dc6)", scene.party_panel);
     sprite(R"(data\global\ui\Menu\partybuttons.dc6)", scene.party_buttons);
@@ -252,14 +297,13 @@ void load_ui_sprites(Scene& scene, const d2d::mpq::Stack& mpqs) {
     sprite(R"(data\global\ui\Widgets\OptBarC.dc6)", scene.opt_bar_c);
     sprite(R"(data\global\ui\Widgets\OptSkull.dc6)", scene.opt_skull);
     sprite(R"(data\global\ui\PANEL\menubutton.dc6)", scene.menu_button);
+    sprite(R"(data\global\ui\PANEL\minipanel.dc6)", scene.minipanel_wide);
     sprite(R"(data\global\ui\PANEL\minipanel_s.dc6)", scene.minipanel);
     sprite(R"(data\global\ui\PANEL\minipanelbtn.dc6)", scene.minipanel_btn);
     scene.unique_inv = keys("UniqueItems", "invfile", false);
     scene.set_inv    = keys("SetItems", "invfile", false);
     auto font = [&](const char* name, auto& into) {
-        if (auto bytes = mpqs.try_read(std::string(R"(data\local\FONT\LATIN\)") + name + ".tbl"))
-            if (auto sheet_bytes = mpqs.try_read(std::string(R"(data\local\FONT\LATIN\)") + name + ".dc6"))
-                into = d2d::font::Font(*bytes, d2d::dc6::Sprite(*sheet_bytes));
+        if (auto loaded = try_font(scene, mpqs, name)) into = std::move(*loaded);
     };
     font("font8", scene.font_small);
     font("font6", scene.font_tiny);
@@ -270,6 +314,10 @@ void load_ui_sprites(Scene& scene, const d2d::mpq::Stack& mpqs) {
     scene.inv_panel = d2d::dc6::Sprite::lazy(std::string(R"(data\global\ui\PANEL\invchar6.dc6)"));
     sprite(R"(data\global\ui\PANEL\invchar6Tab.dc6)", scene.inv_tab);
     sprite(R"(data\global\ui\PANEL\800BorderFrame.dc6)", scene.border_frame);
+    sprite(d2d::rules::loading_screen_path(scene.language), scene.loading_screen);
+    // Optional: a short file (Palette throws under 768 bytes) leaves the Sky palette in its place.
+    if (auto bytes = mpqs.try_read(d2d::rules::kLoadingPalettePath); bytes && bytes->size() >= 256U * 3U)
+        scene.loading_pal.emplace(*bytes);
     {
         const auto levels = txt("Levels");
         std::unordered_map<int, int> act_of;                  // Id -> Act (rows aren't Ids: LoD's "Expansion" row)
@@ -278,7 +326,7 @@ void load_ui_sprites(Scene& scene, const d2d::mpq::Stack& mpqs) {
         auto entry = [&](int level, const std::string& file) {
             if (file.empty() || file == "0") return std::string();
             const std::string act = level >= 0x6d ? "EXPANSION" : "ACT" + std::to_string(act_of[level] + 1);
-            std::string path = R"(data\local\UI\ENG\)" + act + "\\" + file + ".dc6";
+            std::string path = ui_path(scene, act + "\\" + file + ".dc6");
             if (scene.entry_art.contains(path)) return path;
             auto bytes = mpqs.try_read(path);
             if (!bytes) return std::string();
@@ -300,6 +348,8 @@ void load_ui_sprites(Scene& scene, const d2d::mpq::Stack& mpqs) {
     sprite(R"(data\global\ui\PANEL\inv_ring_amulet.dc6)", scene.inv_ring_amulet);
     sprite(R"(data\global\ui\PANEL\level.dc6)", scene.level_button);
     sprite(R"(data\global\ui\PANEL\levelsocket.dc6)", scene.level_socket);
+    sprite(R"(data\global\ui\PANEL\DuroIcon.dc6)", scene.duro_icon);
+    sprite(R"(data\global\ui\PANEL\Invwarn.dc6)", scene.ammo_icon);
     sprite(R"(data\global\ui\PANEL\skillpoints.dc6)", scene.points_box);
     sprite(R"(data\global\ui\PANEL\bank.dc6)", scene.stash_panel[0]);
     sprite(R"(data\global\ui\PANEL\TradeStash.dc6)", scene.stash_panel[1]);
@@ -359,7 +409,7 @@ const std::array<std::array<d2d::dc6::Sprite, 5>, 7>& Scene::hero_anims() const 
             {"assassin",    "as"},
         };
         constexpr const char* suffix[5] = {"nu1", "nu2", "fw", "nu3", "bw"};
-        std::array<std::array<d2d::dc6::Sprite, 5>, 7> out;
+        std::array<std::array<d2d::dc6::Sprite, 5>, 7> out, overlays;
         for (std::size_t class_index = 0; class_index < 7; ++class_index) {
             for (std::size_t state_index = 0; state_index < 5; ++state_index) {
                 char path[256];
@@ -367,15 +417,26 @@ const std::array<std::array<d2d::dc6::Sprite, 5>, 7>& Scene::hero_anims() const 
                     R"(data\global\ui\FrontEnd\%s\%s%s.dc6)",
                     classes[class_index].dir, classes[class_index].prefix, suffix[state_index]);
                 out[class_index][state_index] = d2d::dc6::Sprite(mpqs.read(path));
+                // FUN_004326f0's overlays (0x432dcd..0x432ed5): the Sorceress's and the Necromancer's fws / nu3s / bws, the
+                // Barbarian's and the Paladin's fws; the Amazon's amfws in the MPQ is never loaded.
+                if (const auto overlay = d2d::rules::kClassAnims[class_index][state_index].overlay; !overlay.empty())
+                    overlays[class_index][state_index] = d2d::dc6::Sprite(mpqs.read(std::string(R"(data\global\ui\FrontEnd\)") + std::string(overlay) + ".dc6"));
             }
         }
         class_anims = std::move(out);
+        class_overlays = std::move(overlays);
     } catch (const std::exception& error) { d2d::log::warn("hero animations: {}", error.what()); }
     return class_anims;
 }
 
+const std::array<std::array<d2d::dc6::Sprite, 5>, 7>& Scene::hero_overlays() const {
+    (void)hero_anims();
+    return class_overlays;
+}
+
 void Scene::drop_hero_anims() const {
     if (class_anims[0][0].total_frames() != 0) class_anims = {};
+    class_overlays = {};
 }
 
 Character character_of_save(const Scene& scene, std::size_t index) {
@@ -430,17 +491,27 @@ Character made_character(const Scene& scene, int save_cls, const std::string& na
     return character;
 }
 
+// FUN_00438f70 filters the folder's names and passes each WIN32_FIND_DATAA
+// FILETIME to FUN_00438ad0, which inserts expansion entries newest first.
 void load_saves(Scene& scene, const fs::path& dir) {
-    struct Entry { d2d::d2s::Header header; std::vector<d2d::d2s::Item> items; d2d::d2s::Stats stats; std::vector<d2d::d2s::Item> corpse, merc; };
+    struct Entry {
+        d2d::d2s::Header header;
+        std::vector<d2d::d2s::Item> items;
+        d2d::d2s::Stats stats;
+        std::vector<d2d::d2s::Item> corpse, merc;
+        fs::file_time_type write_time;
+    };
     std::vector<Entry> out;
     std::error_code error;
     for (const auto& entry : fs::directory_iterator(dir, error)) {
-        if (entry.path().extension() != ".d2s") continue;
+        if (!retail_save_filename(entry.path())) continue;
+        const auto write_time = entry.last_write_time(error);
+        if (error) { error.clear(); continue; }
         std::ifstream file(entry.path(), std::ios::binary);
         std::vector<char> raw{std::istreambuf_iterator<char>(file), {}};
         const auto bytes = std::as_bytes(std::span(raw));
         try {
-            Entry save_entry{ d2d::d2s::parse_header(bytes), {}, {} };
+            Entry save_entry{ d2d::d2s::parse_header(bytes), {}, {}, {}, {}, write_time };
             if (scene.item_tables) {
                 try {
                     save_entry.stats = d2d::d2s::parse_stats(bytes, *scene.item_tables);
@@ -457,14 +528,7 @@ void load_saves(Scene& scene, const fs::path& dir) {
             d2d::log::warn("{}: {}", entry.path().string(), parse_error.what());
         }
     }
-    // Newest first — LoD inserts each character by last-played time,
-    // descending (FUN_00438ad0), and preselects slot 0.
-    // Ties (e.g. synthetic saves with no timestamp) fall back to name so
-    // the order doesn't depend on directory iteration.
-    std::ranges::sort(out, [](const Entry& first, const Entry& second) {
-        return std::tie(second.header.last_played, first.header.name)
-             < std::tie(first.header.last_played, second.header.name);
-    });
+    retail_sort_saves(out);
     scene.saves.clear(); scene.save_items.clear(); scene.save_stats.clear(); scene.save_corpses.clear(); scene.save_mercs.clear();
     for (auto& entry : out) {
         scene.saves.push_back(std::move(entry.header));
@@ -482,6 +546,7 @@ void load_saves(Scene& scene, const fs::path& dir) {
 void load_menu_art(Scene& scene) {
     const auto& mpqs = scene.mpqs;
     auto title = mpqs.try_read(R"(data\global\ui\FrontEnd\gameselectscreenEXP.dc6)");
+    scene.title_expansion = bool(title);
     if (!title) title = mpqs.try_read(R"(data\global\ui\FrontEnd\TitleScreen.DC6)");
     if (!title) throw std::runtime_error("no title screen asset");
     scene.background = d2d::dc6::Sprite(*title);
@@ -513,13 +578,17 @@ void drop_menu_art(Scene& scene) {
         *sprite = d2d::dc6::Sprite{};
 }
 
-std::optional<Scene> load_scene(const fs::path& data_dir, const fs::path& patch_installer) {
-    auto data = game::open_game_data(data_dir, patch_installer, /*tile_pixels=*/true);
+std::optional<Scene> load_scene(const fs::path& data_dir, const fs::path& patch_installer, bool direct, bool txt) {
+    auto data = game::open_game_data(data_dir, patch_installer, /*tile_pixels=*/true, direct, txt);
     if (!data) return std::nullopt;
     const auto start_ms = d2d::log::ms();
     try {
-        Scene scene{ std::move(*data) };
+        // Built in the returned optional: a Scene is ~460 KB, and a local one moved
+        // out doubled this frame past Windows' 1 MB main stack (Sentry D2D-B).
+        std::optional<Scene> loaded;
+        auto& scene = loaded.emplace(std::move(*data));
         const auto& mpqs = scene.mpqs;
+        // The title and the rest of the menus' big pictures: load_menu_art (a handheld lets them go in a game).
 
         // Sky = title/credits (game.exe hardcodes palette\sky\pal.pl2 in
         // 5 sites of the menu loader — docs/research/re/frontend-menu-table.md).
@@ -553,38 +622,38 @@ std::optional<Scene> load_scene(const fs::path& data_dir, const fs::path& patch_
         scene.cancel_button = d2d::dc6::Sprite(mpqs.read(R"(data\global\ui\FrontEnd\CancelButtonBlank.dc6)"));
         scene.difficulty_levels = d2d::dc6::Sprite(mpqs.read(R"(data\global\ui\CharSelect\DifficultyLevels.dc6)"));
         scene.popup_ok = d2d::dc6::Sprite(mpqs.read(R"(data\global\ui\FrontEnd\PopUpOK.dc6)"));
-        auto font = [&](const char* name) {
-            return d2d::font::Font(mpqs.read(std::string(R"(data\local\FONT\LATIN\)") + name + ".tbl"),
-                                   d2d::dc6::Sprite(mpqs.read(std::string(R"(data\local\FONT\LATIN\)") + name + ".dc6")));
-        };
+        auto font = [&](const char* name) { return read_font(scene, mpqs, name); };
         scene.font42 = font("font42");
         scene.font_formal12 = font("fontformal12");
         scene.font24 = font("font24");
         scene.font_exocet10 = font("fontexocet10");
         scene.font_ridiculous = font("fontridiculous");
         scene.cursor = d2d::dc6::Sprite(mpqs.read(R"(data\global\ui\CURSOR\ohand.dc6)"));
+        for (std::size_t row = 0; row < scene.cursor_rows.size(); ++row)   // FUN_004680b0's loads
+            scene.cursor_rows[row] = d2d::dc6::Sprite(mpqs.read(std::string(R"(data\global\ui\CURSOR\)") + kCursorRows[row].name + ".dc6"));
         scene.cursor_buysell = d2d::dc6::Sprite(mpqs.read(R"(data\global\ui\CURSOR\buysell.dc6)"));
         // scene.class_anims (the seven heroes by the fire, 24 MB) loads when a menu shows them: Scene::hero_anims.
-        scene.font = d2d::font::Font(
-                             mpqs.read(R"(data\local\FONT\LATIN\font16.tbl)"),
-                             d2d::dc6::Sprite(mpqs.read(R"(data\local\FONT\LATIN\font16.dc6)")));
+        scene.font = read_font(scene, mpqs, "font16");
         scene.credits = [&] {
-                auto bytes = mpqs.try_read(R"(data\local\UI\ENG\ExpansionCredits.txt)");
-                if (!bytes) bytes = mpqs.try_read(R"(data\local\ui\eng\Credits.txt)");
-                return bytes ? parse_credits_utf16(*bytes) : std::vector<std::string>{};
+                static constexpr std::string_view kCreditFiles[] = { "ExpansionCredits.txt", "Credits.txt" };   // FUN_00430cd0: Expansion, else Credits
+                for (const std::string_view name : kCreditFiles)
+                    if (const std::optional<std::vector<std::byte>> bytes = mpqs.try_read(ui_path(scene, name))) return parse_credits_utf16(*bytes);
+                return std::vector<std::string>{};
             }();
         // Rogue-camp world data — separate call so a DS1/DT1 miss doesn't
         // nuke the whole scene; the InGame screen falls back to the credits
         // placeholder when world is empty.
+        if (auto bytes = mpqs.try_read(R"(data\global\ui\FrontEnd\CinematicsSelectionEXP.dc6)"))
+            scene.cinematics_panel = d2d::dc6::Sprite(*bytes);
         d2d::log::info("Menus loaded in {} ms (heap {} KiB).", d2d::log::ms() - start_ms, std::size_t(mallinfo().uordblks) / 1024);
-        return scene;
+        return loaded;
     } catch (const std::exception& error) {
         d2d::log::error("load_scene: {}", error.what());
         return std::nullopt;
     }
 }
 
-void finish_scene(Scene& scene, const fs::path& save_dir, std::uint32_t map_seed,
+std::string finish_scene(Scene& scene, const fs::path& save_dir, std::uint32_t map_seed,
                   std::uint32_t (*save_seed)(const d2d::d2s::Header&)) {
     const auto start_ms = d2d::log::ms();
     try {
@@ -614,8 +683,10 @@ void finish_scene(Scene& scene, const fs::path& save_dir, std::uint32_t map_seed
         want_nearby(scene, scene.town);         // the town's neighbours build while the menus run (deviations.md improvement 8)
         step("");
         d2d::log::info("Scene loaded in {} ms (heap {} KiB).", d2d::log::ms() - start_ms, std::size_t(mallinfo().uordblks) / 1024);
+        return {};
     } catch (const std::exception& error) {
         d2d::log::error("finish_scene: {}", error.what());
+        return error.what();
     }
 }
 
@@ -666,9 +737,21 @@ void load_act_palettes(Scene& scene, const d2d::mpq::Stack& mpqs, int act) {
     scene.act_text_red = {};
     scene.act_text_blue = {};
     scene.act_text_grey = {};
+    scene.act_colours = {};
+    d2d::palette::installed_blender() = nullptr;
+    scene.act_blender.reset();
+    scene.act_pl2.reset();
     if (auto bytes = mpqs.try_read(dir + "pal.dat"))
         scene.act_pal = d2d::palette::Palette(*bytes);
     if (scene.act_pal.entries().empty()) { scene.palette_act = act; return; }
+    // Its blend tables, installed: every blended draw becomes the table's palette entry (blend.hpp).
+    if (auto bytes = mpqs.try_read(dir + "Pal.pl2"); bytes && bytes->size() >= d2d::palette::Pl2::kFileSize) {
+        scene.act_pl2 = std::make_shared<const d2d::palette::Pl2>(std::span<const std::byte>(*bytes));
+        scene.act_blender = std::make_shared<d2d::palette::Blender>(*scene.act_pl2);
+        d2d::palette::installed_blender() = scene.act_blender.get();
+        for (int colour = d2d::tbl::kLowestColour; colour <= d2d::tbl::kHighestColour; ++colour)
+            scene.act_colours[std::size_t(colour - d2d::tbl::kLowestColour)] = scene.act_pl2->colour_palette(scene.act_pal, colour);
+    }
     if (auto bytes = mpqs.try_read(dir + "Pal.pl2"); bytes && bytes->size() >= 0x400 + 32 * 256)
         for (std::size_t level = 0; level < 32; ++level) {
             std::array<d2d::palette::Rgba, 256> entries{};

@@ -7,18 +7,22 @@
 // spot (0x5a4081). The REAL Fight::boss_events. Needs the game data.
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
 #include <fight.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <level.hpp>
 #include <level_ids.hpp>
 #include <rules.hpp>
 #include <world.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -49,20 +53,23 @@ int main() try {
     character.panel = panel_stats(*data, character.header, character.items, character.stats);
     World world(&*data, -1, -1);
     world.enter(character);
-    world.level = moor;
+    Level open = *moor;                                            // no walls: the blast's line (0x805) is clear
+    std::ranges::fill(open.walk, std::uint16_t(0));
+    world.level = &open;
     auto& fight = world.fight;
+    fight.enter(&open);                                            // out of the camp's own list (Fight::enter)
     const int minion_row = data->monsters.row("suicideminion1");
     assert(minion_row >= 0);
     const auto& aip = data->monsters.types[std::size_t(minion_row)].diff[0].aip;
     assert(aip[0] == 15 && aip[3] == 4);
     // Every Foe on a subtile centre: aip4 (4) subtiles off is in reach, 5 isn't.
-    const float at_x = 100, at_y = 100;
+    const float at_x = 30, at_y = 30;                             // inside the Blood Moor (its line test reads its grid)
     const auto centre = [&](float cell, int subtiles) { return (std::floor(cell * 5) + float(subtiles) + 0.5f) / 5; };
     d2d::rules::Rng rng{ 3 };
     fight.monsters.clear();
     Monster minion = make_monster(*data, minion_row, centre(at_x, 0), centre(at_y, 0), rng, 0);
     minion.align = 0;
-    minion.hit_points = minion.last_hp = 50;
+    minion.hit_points = 50;
     set_mode(*data, minion, "GH", 1000);
     auto seed = minion.seed;
     const int low = minion.stats.a1_min, high = minion.stats.a1_max;

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // test-links: game
 // `--armor-hit CASES`: Frozen Armor's answer to a melee striker (aura event
-// 2) through the REAL Fight::buff_events, the cases of tools/emu/armor_hit.py
+// 2) through the REAL Fight::buff_events / frozen_armor_events, the cases of tools/emu/armor_hit.py
 // (game.exe's FUN_005cac50 -> FUN_0057c6c0 -> FUN_0057af80 / FUN_0057b230):
 // `id chill freeze frames`, the ticks from now each ends (or `-`) and the
 // calc1 frames d2d computed, one line each, to diff.
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
 #include <combat.hpp>
@@ -14,6 +15,7 @@
 #include <fight.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <level.hpp>
 #include <montypes.hpp>
 #include <rules.hpp>
 #include <uniques.hpp>
@@ -46,8 +48,8 @@ int main(int argc, char** argv) try {
     const char* patch = std::getenv("D2_PATCH_INSTALLER");
 
     auto data = load_game_data(data_dir, patch ? fs::path(patch) : fs::path{}, 0x1234);
-    assert(data && data->town.id == 1 && !data->town.walk.empty());
-    if (!data->patched) { std::printf("SKIP: the oracle is 1.14d's game.exe: set D2_PATCH_INSTALLER\n"); return D2D_TEST_SKIPPED; }
+    if (!data || !data->patched) { std::printf("SKIP: the oracle is 1.14d's game.exe: set D2_PATCH_INSTALLER\n"); return D2D_TEST_SKIPPED; }
+    assert(data->town.id == 1 && !data->town.walk.empty());
     d2d::rules::Rng rng(7);
     constexpr int kSorceress = 1;
     auto made = new_character(*data, kSorceress, "Headless", false, true, rng);
@@ -108,6 +110,7 @@ int main(int argc, char** argv) try {
         foe.melee_by.push_back(world.fight.monsters.back().id);
         if (damage > 0) foe.damaged_by.push_back(world.fight.monsters.back().id);
         world.fight.buff_events(foe, now);
+        world.fight.frozen_armor_events(foe, now);
         const auto& struck = world.fight.monsters.back();
         const auto ticks = [&](std::uint32_t until) { return until > now ? std::to_string((until - now) / kTickMs) : std::string("-"); };
         std::printf("%d %s %s %d%s\n", id, ticks(struck.chill_until).c_str(), ticks(struck.stun_until).c_str(), world.fight.calc(*frozen_row, frozen_row->calc[0], level),

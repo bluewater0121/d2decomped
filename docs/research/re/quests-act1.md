@@ -345,7 +345,8 @@ while n < 5:
 
 - data[i] is the stone object id (17..21, StoneAlpha..StoneLambda) that must be touched at step i. The function logs "stone %d is class %d".
 - It runs lazily when +0x4a == 0: from the stone operate and from FUN_00593cb0.
-- FUN_00593cb0 runs when a player reads bkd (dispatched from FUN_00544840; item 'trs ' goes to 59d6a0 instead). It sends packet 0x879 with data[i] - 0x11 (0..4) via FUN_0053d7e0. This is the order shown on the deciphered scroll.
+- FUN_00593cb0 runs when a player reads bkd (C->S 0x3e {u32 the item}, `FUN_0054bf60` -> FUN_00544840; item 'trs ' goes to 59d6a0 instead). It sends S->C 0x50 subtype 4 (`{0x50, u16 4, u16 data[i] - 0x11 ...}`, 15 bytes, FUN_0053d7e0; the 0x879 pushed at 0x593ce6 goes to FUN_005531c0 with EDX 0x6e1c48 (what it is: not traced), not into the packet, whose id byte is the 0x50 at 0x593cf2). This is the order shown on the deciphered scroll.
+- The client (UI 0x10): a right-click on bks or bkd in the inventory (`FUN_00487740`) sends no use (C->S 0x20) but opens the scroll (`FUN_0049ff90`); bkd also sends C->S 0x3e and marks the order not yet come (0x7bf254 = 1). S->C 0x50 subtype 4 stores it at 0x7bf098 and clears 0x7bf254 (`FUN_004b9210`). `FUN_0049ff10` draws the scroll (`FUN_0049fa10`: a black rect 0x7a2858 .. W/2 by H + 0x7a285c - 0xe0 .. H - 0x30, mode 5; scroin's four pieces, their offsets kept, top pieces 115 up; buysellbtn frame 10 at + 0x115, H + 0x7a285c - 0x3d), then for bkd with the order `FUN_0049fba0(1)`: a step each draw more than 50 ms after the last (0x7bf243 / 0x7bf247, never reset); place i shows once steps pass 0x722f08[i] (0, 12, 24, 36, 48): scroin2 frame i (the numeral i + 1) at stone data[i]'s spot (0x722eb8, + the panel spot) in draw mode 0 / 1 / 2 / 5 at age < 5 / < 10 / < 15 / after, and scroin3 frame age (0 past 20) at 0x722ee0's spot, mode 3; age 1 plays Sounds.txt 0xa6f (shrine_portal, `FUN_004b9a00`). A press on the left half above the control panel closes it (`FUN_0049fea0`). d2d: `apps/d2d/panels/scroll.cpp`, `rules::stone_symbol`; oracle `tools/emu/stone_scroll.py`.
 
 ### Stone operate: OperateFn 9, FUN_00593710
 
@@ -438,6 +439,19 @@ up the rejoin before the stones existed, and a save with the stones lit
 | FUN_005944f0 | Cain enters: +0x91 = 1, +0x52 = 1; spawns camp Cain if the start pos is known (FUN_005940e0 path); camp-side portal (+0x96, +0xa4) |
 | FUN_005945f0 | sets +0x92 |
 | FUN_00594610 | reads +0x93, used by FUN_00572c10 (npc 0x92 interact) |
+
+The first think (`FUN_005e77a0`, command 3 still empty) calls `FUN_005944b0`; it returns 0 when +0x67 is set already (a second Cain unit on the record), and the think takes `FUN_005944f0` instead, then takes his life (0x5e7829: `FUN_00627260(unit, 6, 0, 0)`, stat 6 removed) and asks for mode 0xc (DD) at his own subtile (0x5e7844: `FUN_005ddfc0(game, unit, 0xc, x, y)` -> `FUN_005a7e60` / `FUN_005a7c20(game, request, 1)`; mode table 0x6e2260 row 12 starts at 0x5a7390 (no Ghidra function): `FUN_005a6520` when the unit isn't in mode 0, mode 12, unit timers 8 and 9 dropped by `FUN_00540e60`). Either way the think then sets AI +0x14 = 1, +0x18 = 0 and idles 1 (`FUN_005de080`), which finds the unit out of mode 1 and asks for mode 1 (`FUN_005a73e0`) with itself as the target, AI event 2 at the frame + 1: so he stands in NU and the walk goes on to the spot +3, +3 off the unit. MonStats class 0x20f takes `FUN_0058a940` / `FUN_0058a980` in place of the note and take. d2d: `CainQuest::note_spot`, `tests/test_cain_spot.cpp`; oracle `tools/emu/quest_cain_spot.py`; the life cut `World::cain_step` (`CainWalk::lifeless`), `tests/game/test_cain_first_think.cpp`, oracle `tools/emu/quest_cain_first_think.py`.
+
+`FUN_005a6520` is the DD death start, in this order:
+
+1. With an aura record at unit `+0xa4`, free it from game pool `+0x1c`, clear the pointer, refresh the unit (`FUN_0064c040`) and set unit flag `0x100`.
+2. `FUN_0058f6c0` detaches the dead leader and updates its minions; `FUN_005b1a90` unlinks the unit from its target-list bucket. The MonStats row is class `+4` when in range, else null.
+3. Unit flags `+0xc4 &= 0xffff7ff3`, clearing `0x8000`, 8 and 4. `FUN_00627540` removes stat lists whose state is no longer active. `FUN_0063e9f0` supplies the MonStats boss flag to `FUN_00639fb0`: over each state-bitmap dword, second `|= ~keep & first`, then first `&= keep`, with `bossstaydeath`, otherwise `monstaydeath` for this type-1 unit. `FUN_0063a320` can additionally clear flag 2 when the unit has a state in its corpse-state mask.
+4. Unless MonStats2 `compositeDeath` is set, `FUN_00649f70(unit, 1)` lifts the ordinary footprint and stamps a 3 by 3 rectangle of `0x8000` at the path subtile, then refreshes the path. `FUN_006488a0` writes both facing bytes from the request direction masked to 6 bits. `FUN_005738d0` drops AI events 2 and 3.
+
+Cain's request direction byte `+0x14` is zero because `FUN_005a7e60` sets only `+0x15` (100 or 0x65), so his path facing becomes zero. In the exceptional first-think path the following NU start stamps the ordinary footprint again without clearing the 3 by 3 corpse mark; both remain while he walks. At ordinary portal entry, `FUN_005e7880` increments AI `+0x14`; below 8 and not at the portal it walks again, otherwise calls `FUN_005944f0`, sets life to zero and requests DD, then returns with no NU idle. The portal-creation/failure branch calls `FUN_005de080(20)`; the first think calls `FUN_005de080(1)`. Thus d2d's one- and twenty-frame waits hold, but its ordinary portal-entry path had failed to mark Cain lifeless or leave the corpse grid. `World::cain_step` now does both (`tests/game/test_cain_death_effects.cpp`; oracle `tools/emu/cain_death_effects.py`, including `--mutation-check`).
+
+The Cain AI functions do not test stat 6 after writing it: their branch conditions are the AI command, mode, quest callbacks, distance and talker list. Generic mode/stat machinery is reachable from them and reads other stats; no Cain-specific life reader was found. d2d world NPCs carry neither unit flags nor state bitmaps, so the `+0xc4` and `FUN_00639fb0` effects have no counterpart to port. Not traced: what the client displays for the exceptional DD and NU requests in one server frame, and whether anything can make a second first think in a game (the Gibbet's one-shot spawn does not).
 
 - Talk closed with npc 0x92 sets +0x93 = 1.
 - Cain portal: InitFn 61 is FUN_00594290 (table 0x731bc0 entry 61: mode 1, event 7 25 frames on). Obj 0xbd's event 7 is FUN_005942c0, rescheduled every 25 frames whatever the mode: 1 -> 2; 2 -> 3 in level 1 (the camp side) once its counter +0x80, bumped each event there, passes 5 (then +0x92 = 1), elsewhere (Tristram) once +0x91 (Cain went in, FUN_005944f0); 3 -> 4. So Tristram's portal closes at the first event after Cain enters (mode 3), mode 4 25 frames later; the camp's after its sixth event in mode 2. Nothing removes the object. Its look (objects.txt 189, token tP = TP's files): mode 1 OP (15 frames at FrameDelta 200), 2 ON (9 at 160, cycling), 3 S1 (TPS1HTH: 15 at 160, CycleAnim3 1, so the closing loop runs the whole 25 frames), 4 S2 (TPS2HTH, its TR layer `tptrlits2hth`: FrameCnt4 1, FrameDelta 0: one frame held for good).
@@ -879,7 +893,10 @@ as the first chest's room comes up after it; a chest listed later gets none
 `init_new_objects`). Each spawner is a missile unit (`FUN_0056ede0` →
 `FUN_00555230` type 3): one game seed step makes its unit seed {low, 666}
 (`FUN_00552df0`; no item step), and its frame (`FUN_005af300`) rolls the
-gold piles' offsets rand(2r + 1) − r on that seed.
+gold piles' offsets rand(2r + 1) − r on that seed. The missile frames
+while its room is up, not only with a player on the cellar: d2d's
+`World::tower_treasure` runs from any level (its rooms stay up), the
+drops kept on the cellar's floor.
 
 - Mon 326 is the invisible owner (trap-firebolt class). Every chest shares the same owner.
 
@@ -1027,6 +1044,9 @@ For Cain, G bit 13 is the game flag that `FUN_00544720(4, 13)` sets, both on the
 |---|---|
 | 1 | the u16 counts at +3/+5/+7 → `DAT_007bf2a4/a8/ac`; the Den's "Monsters remaining" reads `DAT_007bf2a4` |
 | 2 | remove the hire offer whose id is the u16 at +3 from the client's list at 0x7c0c85 (16-byte entries), then `FUN_004939b0` (see Kashya below) |
+| 3 | while the NPC being talked to still exists, `0x7c0d39` = 1 and the u16 at `0x7c0d3d` = 3 (`FUN_004b25c0`, unnamed-frontier.md); nothing reads them directly |
+| 4 | the Cairn Stones' order, five u16 at +3 (each 0..4), into 0x7bf098; 0x7bf254 = 0 (the deciphered scroll draws it) |
+| 6 | passed to `FUN_004b25c0` as 3 is, which acts only on 3: nothing |
 
 ## Deckard Cain in town
 
@@ -1072,7 +1092,7 @@ the room's seed isn't taken.
 |---|---|---|
 | join with bit 0 | `FUN_00597030` (0x597061: `EDX = 4`, own record) | done in an earlier game |
 | join with bit 15 | same | also sets d63 = 1 |
-| Tristram Cain reaches the portal | `FUN_005944f0`, via his AI `FUN_005e77a0` / `FUN_005e7880` (the 0x20f variant uses 0x58a940 / 0x58a980) | sets d91 = 1. If d70, it spawns at once through 0x5940e0; if d51, it then makes object 0xbd (189 "cain portal") at camp Cain with `FUN_00555230(2, 0xbd, …)`, his arrival portal |
+| Tristram Cain reaches the portal | `FUN_005944f0`, via his AI `FUN_005e77a0` / `FUN_005e7880` (the 0x20f variant uses 0x58a940 / 0x58a980) | sets d91 = 1. If d70, it spawns at once through 0x5940e0; if d51, it then makes object 0xbd (189 "cain portal") at camp Cain with `FUN_00555230(2, 0xbd, …)`, his arrival portal. A first think with the spot already noted and the ordinary final portal-entry branch both set stat 6 to 0 and request DD; only the first think immediately idles back to NU. Each DD runs `FUN_005a6520` and leaves `FUN_00649f70`'s 3 by 3 corpse grid (`World::cain_step`, `test_cain_first_think`, `test_cain_death_effects`; `tools/emu/quest_cain_first_think.py`, `tools/emu/cain_death_effects.py`) |
 | the cage can't place Tristram Cain | `FUN_00593290` (the Gibbet / object 0x1a mode-end hook, from `FUN_005449e0`) | normally spawns MonStats 0x92 at cage + 3 with 0x3000000. If that fails twice: log "Cain not created, look in town, dammit" (line 0x6b6), a town portal (object 59 to level 1) at cage + 6 if a player qualifies and !d66, d52 = 1 if !d51, d62 = 1 |
 | Cain moved to town | `FUN_00596ca0(a, b)` (callers below) | details below |
 
@@ -1152,17 +1172,21 @@ FUN_00577010(rec)   // if no valid unhired offers remain: free the list, rec+0x2
 ```
 - The free merc is the first valid, unhired offer in Kashya's current list, with the same seed, level and stats as the hire screen shows. No gold is taken.
 - If the player already has a merc there is no reward: in LoD any merc, even a dead one; in classic only a live one. There is no deferral, because bit 0 is already set.
-- The offer list has to exist. The client asks for it whenever Kashya's menu is built (`FUN_004b4830`: hcIdx 0xfc / 0xc6 / 0x203 / 0x96 → packet 0x38 `{u32 3, u32 npc, u32 player}` via `FUN_004786d0`; server `FUN_0054bca0`). Talking to her therefore creates it first.
+- The offer list has to exist. The client asks for it whenever Kashya's menu is built (`FUN_004b4830`: hcIdx 0xfc / 0xc6 / 0x203 / 0x96 → packet 0x38 `{u32 3, u32 npc, u32 player}` via `FUN_004786d0`; server `FUN_0054bca0`). Talking to her therefore creates it first; the server's own talk start does too (`FUN_00572c10`, a player joining the NPC's talkers, calls `FUN_00576770`, which runs `FUN_00576070` for the same four classes while +0x21 is clear). d2d rolls it there (`World::tick`'s talk).
 - The client shows nothing special: packet 0x50 subtype 2 removes the offer from the list at 0x7c0c85, and the merc appears.
 - The hire menu itself is unchanged. It is level-gated (clvl > 7, `FUN_004b6410`), not quest-gated.
 
 ## Flavie
 
 Flavie (hcIdx 266, `navi`) has no talk topics (her talk-table record has
-0). Her chat is quest record 0x1d's hook (`FUN_00596a90`): with the Den
-not cleared in the game (game bit 1/13), its record active (+9) and the
-player's Den bits 0, 13 and 1 clear, block rand(2), else rand(3) + 2,
-on the record's seed. `FUN_00543790` sends block n of the record's table
+0). Her chat is the talk hook (+0xa0, `FUN_00596a90`) that `FUN_00596c40`
+puts on quest records 7 and 25 (its two references in the record table,
+0x7315b8 and 0x7317c8), so one talk runs it twice: with the Den not
+cleared in the game (game bit 1/13), its record active (+9) and the
+player's Den bits 0, 13 and 1 clear, block Range(2) (`FUN_0045c390`,
+0x596b23), else Step % 3 + 2 (inline, 0x596b48), each on the player's
+unit seed (+0x20); the second run's block is the one left
+(`rules::flavie_block`, `tools/emu/flavie_talk.py`). `FUN_00543790` sends block n of the record's table
 (+0xdc = 0x738778; `tools/emu/quest_msgs.py 0x738778`): Flavie's (266)
 message 59 + n, kind 1 (sent as 0, a greeting). The client's speech box
 (`FUN_004a10e0`, 0x4a124e) looks the message up as a string id, so it

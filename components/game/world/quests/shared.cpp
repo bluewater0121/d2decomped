@@ -4,16 +4,21 @@
 #include "world.hpp"
 
 #include "ai.hpp"
+#include "ai/units.hpp"
 #include "character.hpp"
 #include "cues.hpp"
 #include "fight.hpp"
 #include "gamedata.hpp"
+#include "level.hpp"
 #include "log.hpp"
+#include "spawning.hpp"
 
 #include <ambient_dip.hpp>
 #include <cube.hpp>
+#include <d2s.hpp>
 #include <d2s_items.hpp>
 #include <drops.hpp>
+#include <hire.hpp>
 #include <level_ids.hpp>
 #include <monster_ids.hpp>
 #include <monsters.hpp>
@@ -27,6 +32,7 @@
 #include <rules.hpp>
 #include <shrines.hpp>
 #include <sound_ids.hpp>
+#include <wear.hpp>
 
 #include <algorithm>
 #include <array>
@@ -47,14 +53,26 @@ namespace d2d::game {
 
 // FUN_00463740: whether subtile (x, y) lies in the room holding subtile
 // (from_x, from_y) or in one of that room's near list (FUN_00619790), the
-// next-door levels' close rooms and a warp's room included (missile_rooms).
-static bool room_near_holds(const GameData& game_data, const Level& level, int from_x, int from_y, int x, int y) {
-    const auto rects = missile_rooms(game_data, level, (float(from_x) + 0.5f) / 5, (float(from_y) + 0.5f) / 5);
+// next-door levels' close rooms and a warp's room included, those come up
+// (missile_rooms).
+static bool room_near_holds(const GameData& game_data, const Spawning& spawning, const Level& level, int from_x, int from_y, int x, int y) {
+    const auto rects = missile_rooms(game_data, level, (float(from_x) + 0.5f) / 5, (float(from_y) + 0.5f) / 5, &spawning);
     const int act_x = level.world_x * 5 + x, act_y = level.world_y * 5 + y;
     return std::ranges::any_of(rects | std::views::drop(1), [&](const auto& rect) {
         return act_x >= rect[0] && act_y >= rect[1] && act_x < rect[0] + rect[2] && act_y < rect[1] + rect[3];
     });
 }
+
+// FUN_00555230 for an object: its unit seed {a game seed step, 666} (FUN_00552df0), then its init
+// (FUN_0054f5d0: add_object) on the game's object seed (game +0x10f0, Spawning::objects).
+auto World::make_quest_object(const Level& into, int oid, int spot_x, int spot_y) -> void {
+        if (!game_data->builder) return;
+        auto& level_into = const_cast<Level&>(into);               // GameData owns its levels mutable (gamedata.cpp)
+        const auto before = level_into.npcs.size();
+        const auto unit_seed = fight.spawning.game.next();
+        add_object(*game_data, game_data->builder->objects, game_data->builder->obj_row, level_into, oid, spot_x, spot_y, fight.spawning.objects);
+        if (level_into.npcs.size() > before) level_into.npcs.back().seed = d2d::rules::Rng{ unit_seed };
+    }
 
 auto World::quest_talk(int hc_idx, bool fresh) -> std::vector<d2d::rules::QuestMsg> {
         if (hosted_quests) return {};
@@ -67,8 +85,21 @@ auto World::quest_talk(int hc_idx, bool fresh) -> std::vector<d2d::rules::QuestM
         return out;
     }
 
+// Tools of the Trade: whether the player has the Horadric Malus
+// (FUN_00558110 'hdm '); the malus stand operated (OperateFn 21).
 auto World::holding_malus() const -> bool {
         return carries("hdm");
+    }
+
+// Tools of the Trade's log (FUN_00591d30 -> FUN_00591cd0): the player's own
+// malus (FUN_00558110 'hdm '), else with a party (FUN_00554630 not 0xffff)
+// any member's, wherever they are (FUN_00540510 -> LAB_00591ca0: record 3
+// data +0xa0, cleared first at 0x591d0a).
+auto World::malus_party() const -> bool {
+        if (holding_malus()) return true;
+        if (actor->party < 0) return false;
+        const auto holds = [&](const Player& player) { return same_party(player, *actor) && carries(player, "hdm"); };
+        return std::ranges::any_of(players, [&](const auto& player) { return holds(*player); }) || std::ranges::any_of(elsewhere, [&](const Player* player) { return holds(*player); });
     }
 
 // The malus stand (OperateFn 21, FUN_00591ac0): at clvl 8 the malus drops
@@ -81,11 +112,75 @@ auto World::malus_stand(int npc_index, std::uint32_t now_ms) -> void {
         if (stand == d2d::rules::ToolsQuest::Stand::refuse) class_cue("impossible_1", now_ms);
         if (stand == d2d::rules::ToolsQuest::Stand::drop || !tools.active) operated.try_emplace({ level, npc_index }, now_ms);
         if (stand != d2d::rules::ToolsQuest::Stand::drop) return;
-        each_player([&](Player&) { tools.mark(quests()); });   // every player's flags for state 4 (FUN_005537d0 -> 0x591340)
+        each_in_game([&](Player&, int) { tools.mark(quests()); });   // every player's flags for state 4 (FUN_005537d0 -> 0x591340)
         const auto& area_levels = game_data->area_level;
         const int alvl = std::size_t(level->id) < area_levels.size() ? area_levels[std::size_t(level->id)][std::size_t(std::clamp(actor->character.header.active_difficulty(), 0, 2))] : 1;
         loot.put({ .code = "hdm" }, object.x, object.y, alvl, fight.spawning.game, now_ms);
         d2d::log::info("Tools of the Trade: the Horadric Malus");
+    }
+
+// A player leaves (FUN_00543bd0 -> FUN_005438e0(1, 0)): every record's
+// +0xc8 hook runs, open or not, whatever its act. Each drops the leaver's
+// unit id from the record's lists (FUN_00545240), so a rejoin under a new
+// id doesn't fill a 32-id list with ids no longer in the game. "If done":
+// FUN_00545530 (quest::left_rewarded). The hooks, set by each init in the
+// table at 0x731510:
+//   Den LAB_005901f0 (+0x1c, data list), Burial LAB_00590c10 (+0x1c),
+//   Cain LAB_00592cf0 (+0x1c if done, data +0xb4, +0x138), Tower
+//   LAB_00594bb0 (data +0x8c, +0x34, +0), Andariel LAB_005961c0 (+0x1c if
+//   done, data +0, +0x84, +0x108; set only at her death, 0x5967d1);
+//   Act 2's opening LAB_005987b0 (data +0); Radament LAB_00598980, the
+//   Staff LAB_00599a10, Arcane LAB_0059ad40, Summoner LAB_0059bf70, Tombs
+//   LAB_0059c6b0 (+0x1c if done), Tainted Sun LAB_00599fb0 (that and data
+//   +0x14); Lam Esen LAB_005b7610, Golden Bird LAB_005ba990, Temple
+//   LAB_005bb400, Guardian LAB_005bc710 (+0x1c if done); Izual
+//   LAB_005b3e30, Hellforge LAB_005b6050 (+0x1c); Prison of Ice
+//   LAB_00589d20 (+0x1c, data +0, and data +0xd8 down one if they carry
+//   the potion, FUN_00558110 'ice '). Khalim's (LAB_005b7fe0) is a bare
+//   ret; the table's other inits (Blade FUN_005b9850, Terror's End
+//   FUN_005b54c0, the other openings ...) write no +0xc8. Rescue LAB_00587f20
+//   (+0x1c, data +0): its +0x1c the players paid (RescueQuest::paid).
+// The other lists the hooks take the leaver from change nothing d2d could
+// keep, so it keeps none of them: Tools' data +0x14 (LAB_00591a60) and
+// Tainted Sun's data +0x14 are added to (FUN_00591490, FUN_005997f0) and
+// never searched; Siege's +0x1c (LAB_005870d0) is added to (FUN_00586e70)
+// and no a5q1 function reads it; Tower's data +0x8c is added to only by
+// FUN_00594dd0, which never adds (quests-act1.md); Prison's, Betrayal's
+// (LAB_0058b460), Rite's (LAB_0058c750) and Eve's (LAB_0058dcf0) +0x1c and
+// data +0 have no FUN_00545200 in Act 5 but Siege's and Rescue's
+// (game-calls.tsv), so Prison's and Betrayal's FUN_005452c0 find no one.
+auto World::quests_left(int id) -> void {
+        namespace quest = d2d::rules::quest;
+        const auto& bits = quests();
+        const auto if_done = [&](quest::Players& rewarded, int word) { quest::left_rewarded(rewarded, bits, word, id); };
+        den.left(id);
+        burial.rewarded.remove(id);
+        if_done(cain.rewarded, d2d::rules::CainQuest::kQuest);
+        cain.missed.remove(id);
+        cain.thanked.remove(id);
+        tower.due.remove(id);
+        tower.told.remove(id);
+        if (andy.leave_hook) {
+            if_done(andy.rewarded, d2d::rules::AndyQuest::kQuest);
+            andy.cain.remove(id);
+            andy.akara.remove(id);
+            andy.kashya.remove(id);
+        }
+        opening2.told.remove(id);
+        if_done(radament.rewarded, d2d::rules::RadamentQuest::kQuest);
+        if_done(staff.rewarded, d2d::rules::HoradricStaffQuest::kQuest);
+        if_done(tainted.rewarded, d2d::rules::TaintedSunQuest::kQuest);
+        if_done(arcane.rewarded, d2d::rules::ArcaneQuest::kQuest);
+        if_done(summoner.rewarded, d2d::rules::SummonerQuest::kQuest);
+        if_done(tombs.rewarded, d2d::rules::SevenTombsQuest::kQuest);
+        rescue.paid.remove(id);
+        if_done(lam_esen.rewarded, d2d::rules::LamEsenQuest::kQuest);
+        if_done(golden_bird.rewarded, d2d::rules::GoldenBirdQuest::kQuest);
+        if_done(temple.rewarded, d2d::rules::BlackenedTempleQuest::kQuest);
+        if_done(guardian.rewarded, d2d::rules::GuardianQuest::kQuest);
+        izual.rewarded.remove(id);
+        hellforge.rewarded.remove(id);
+        if (carries(d2d::rules::PrisonQuest::kPotionCode)) --prison.potions;   // add [edi+0xd8], -1 (0x589d6d)
     }
 
 // Andariel's death hook (FUN_005965a0): the quest's bits; the player's
@@ -95,8 +190,9 @@ auto World::malus_stand(int npc_index, std::uint32_t now_ms) -> void {
 auto World::andariel_died(const Fight::Kill& kill, std::uint32_t now_ms) -> void {
         namespace quest = d2d::rules::quest;
         constexpr int kQuest = d2d::rules::AndyQuest::kQuest;
+        andy.leave_hook = true;   // rec+0xc8 = LAB_005961c0 (0x5967d1), whoever killed her
         const bool first = kill.killer != 0 && andy.killed(quests());   // the killer's (FUN_00596210); a monster's kill none
-        if (kill.killer == 0) { andy.state = 4; andy.after_kill = 1; }
+        if (kill.killer == 0) { quest::state_to(andy.state, 4); andy.after_kill = 1; }
         if (first) {
             open_act(1);
             for (const auto* codes : { d2d::rules::AndyQuest::kChipped, d2d::rules::AndyQuest::kChipped, d2d::rules::AndyQuest::kStandard })
@@ -109,10 +205,10 @@ auto World::andariel_died(const Fight::Kill& kill, std::uint32_t now_ms) -> void
         // and 13 their act1_complete_andariel (0x596170, unit event 0x21).
         const bool killer_took_part = quest::bit(quests(), kQuest, 13);
         each_player([&](Player& player) { if (level->id == d2d::rules::level_ids::kCatacombsLevel4) andy.in_lair(quests(), player.id); });
-        const int killer = actor->id;
+        const Player& killer = *actor;
         each_in_game([&](Player& player, int their_act) {      // the party in Act 1, whatever level they're on
             auto& bits = quests();
-            if (player.id == killer || !killer_took_part || their_act != 0 || quest::bit(bits, kQuest, 0) || quest::bit(bits, kQuest, 1)) return;
+            if (&player == &killer || !same_party(player, killer) || !killer_took_part || their_act != 0 || quest::bit(bits, kQuest, 0) || quest::bit(bits, kQuest, 1)) return;
             andy.cain.add(player.id); andy.akara.add(player.id); andy.kashya.add(player.id);
             quest::set(bits, kQuest, 13); quest::set(bits, kQuest, 1);
             open_act(1);
@@ -133,10 +229,12 @@ auto World::andariel_died(const Fight::Kill& kill, std::uint32_t now_ms) -> void
 // 0xb and progression diff x 4 (5 in LoD) + 3 (FUN_005bc140 ->
 // FUN_00538680); each that hadn't bit 0xb owes a Mephisto's Soulstone
 // (record +0x1c): that many "mss " drop from him (FUN_00559a30,
-// Loot::put's drop_spot). The record's state goes to 2;
+// Loot::put's drop_spot). The record's state goes to 6 first, open or
+// not (0x5bc8e5), its data +0xc to 2;
 // the hellgate (InitFn 44 put its id at +4) to mode 1, its event 1
 // FrameCnt1 + 1 frames on taking it to mode 2 (FUN_00581490).
 auto World::mephisto_died(const Fight::Kill& kill, std::uint32_t now_ms) -> void {
+        guardian.mephisto_dead();
         each_player([&](Player& player) { guardian.killed(player.id); });   // the killer and each player in the level: one level in co-op
         guardian.arm_log();   // 12 ticks on, the log 4 (0x5bc9d6 -> 0x5bc720)
         class_cue("act3_complete_guardian", d2d::rules::quest_line_due(0x42, now_ms));   // FUN_005bc8b0: unit event 0x42
@@ -216,8 +314,13 @@ auto World::blood_raven_died(std::uint32_t now_ms) -> void {
 // first recipe the Cube's items answer; what it makes; every item in the
 // Cube gone (FUN_00564f30); the new ones into the Cube (FUN_00560200:
 // rules::free_spot, a player's best fit), else at the feet. The Horadric
-// Staff made: its quest's bit 11 (FUN_0059e5c0). A recipe found plays
-// cursor_convert_ready, the items made cursor_convert_item (cube.md).
+// Staff made: its quest's bit 11 (FUN_0059e5c0). Anything made, the Cow
+// Portal too, ends in the player's unit event 4 (FUN_00553380 at
+// 0x566439, after FUN_00564f30): the client's class voice (FUN_004cb9c0,
+// table 0x4cbd7c) plays sound 0xb, cursor_convert_item, with no unit.
+// Nothing plays at a recipe found: no server call sends event 3 (sound 0xa,
+// cursor_convert_ready), and the Transmute button's release (FUN_0048a190)
+// plays none.
 auto World::transmute(std::uint32_t now_ms) -> void {
         using d2d::d2s::Item;
         std::vector<const Item*> cube;
@@ -227,7 +330,6 @@ auto World::transmute(std::uint32_t now_ms) -> void {
         const int diff = actor->character.header.active_difficulty();
         const int row = d2d::rules::cube_recipe(game_data->rules, game_data->cube_recipes, cube, diff, actor->character.expansion, actor->character.header.cls, match);
         if (row < 0) { d2d::log::info("transmute: nothing ({} items)", cube.size()); return; }
-        cues.cue(d2d::rules::sound_ids::kCursorConvertReady, now_ms, actor->player.x, actor->player.y);
         const auto& recipe = game_data->cube_recipes[std::size_t(row)];
         // A portal (output kind 1..3, FUN_00565ab0's table 0x6e11c8): made, the
         // inputs go; refused, they stay (rules::CainQuest::cow_portal_opens).
@@ -252,6 +354,7 @@ auto World::transmute(std::uint32_t now_ms) -> void {
                                                                   : farm->nearest_free(float(farm->ds1.width()) / 2, float(farm->ds1.height()) / 2);
             portal[kCowPortal + 1] = { farm, to_x, to_y, now_ms };
             std::erase_if(actor->character.items, [](const Item& item) { return item.location == d2d::d2s::item_location::kStored && item.panel == d2d::d2s::item_panel::kCube; });
+            cues.cue(d2d::rules::sound_ids::kCursorConvertItem, now_ms, actor->player.x, actor->player.y);
             cues.cue("object_townportal", now_ms, spot_x, spot_y);
             d2d::log::info("transmute: the Cow Portal opens");
             return;
@@ -334,15 +437,16 @@ auto World::radament_died(const Fight::Kill& kill, std::uint32_t now_ms) -> void
         if (radament.state == 4) d2d::log::info("Radament's Lair: Radament is dead, return to Atma");
     }
 
+// (x, y) in the room of (from_x, from_y) or one next to it (FUN_00463740).
 auto World::near_room(float from_x, float from_y, float x, float y) const -> bool {
         const auto subtile = [](float cell) { return int(std::floor(cell * 5)); };
-        return room_near_holds(*game_data, *level, subtile(from_x), subtile(from_y), subtile(x), subtile(y));
+        return room_near_holds(*game_data, fight.spawning, *level, subtile(from_x), subtile(from_y), subtile(x), subtile(y));
     }
 
 auto World::hire_list(int list_act) -> std::vector<d2d::rules::HireEntry>& {
         auto& entries = hire_lists[std::size_t(list_act)];
         if (std::ranges::none_of(entries, d2d::rules::for_hire))      // FUN_00577010 -> FUN_00576070
-            entries = d2d::rules::hire_entries(d2d::rules::hire_names(game_data->rules, actor->character.expansion, list_act, actor->character.header.active_difficulty()),
+            entries = d2d::rules::hire_entries(d2d::rules::hire_names(game_data->rules, actor->character.expansion, list_act),
                                                fight.spawning.proxy);
         return entries;
     }
@@ -359,8 +463,8 @@ auto World::hire_offers(int list_act) const -> std::vector<d2d::rules::MercOffer
 // Kashya's reward (FUN_00579180): the first offer of her hire list as the
 // merc, free — none if there's a merc already (LoD: even a dead one).
 // The offer leaves the list (packet 0x50 subtype 2).
-// ponytail: an unopened list is rolled here (game.exe: the client asks
-// for it as her menu opens: waits for networking).
+// The list is rolled by then: talking to her rolls it (World::tick, as
+// FUN_00572c10 -> FUN_00576770), and her line 92 comes only in a talk.
 auto World::kashya_merc() -> void {
         const auto& header = actor->character.header;
         if (header.merc_seed && (actor->character.expansion || !header.merc_dead)) return;
@@ -384,15 +488,19 @@ auto World::kashya_merc() -> void {
 // Her drop is her SuperUniques TC's (negative picks: an item and a rune roll).
 auto World::countess_died(std::uint32_t now_ms) -> void {
         bool quest_kill = false;
+        std::vector<const Player*> took_part;
         each_player([&](Player& player) {
             if (!tower.killed(quests(), level->id == d2d::rules::TowerQuest::kCellar, player.id)) return;
+            took_part.push_back(&player);
             player.tower_line_held = now_ms;
             player.events.push_back(ev::MusicCue{ .back_ms = d2d::rules::quest_music_event(0x25)->back * 40 });   // 0x4cbaad: no jingle, the music off 1500 ticks
             quest_kill = true;
         });
         if (quest_kill && act() == 0)
-            each_player([&](Player&) {
+            each_in_game([&](Player& player, int their_act) {   // the party anywhere in Act 1 (another level's turn too)
+                if (their_act != 0) return;
                 auto& bits = quests();
+                if (std::ranges::none_of(took_part, [&](const Player* one) { return one == &player || same_party(*one, player); })) return;
                 if (d2d::rules::quest::bit(bits, d2d::rules::TowerQuest::kQuest, 0)) return;
                 d2d::rules::quest::set(bits, d2d::rules::TowerQuest::kQuest, 13);
                 d2d::rules::quest::set(bits, d2d::rules::TowerQuest::kQuest, 0);
@@ -429,34 +537,39 @@ auto World::tower_treasure_made() -> void {
 // ago (FUN_004dcaa0); later, the line's dropped. The 0x25 turned the music
 // off for those 1500 ticks (FUN_004dcd40 -> FUN_004ba8f0); the 0x5c brings
 // it back 0x32 ticks after the line (FUN_004dce10).
-// ponytail: it runs only while the player's on its level (game.exe: while its room's up).
+// A missile frames while its room's up, whoever's on the level; the chests'
+// rooms came up to be listed, and d2d's rooms stay up, so it runs from any
+// level, its drops kept on the cellar's floor (Loot::put's `onto`).
 auto World::tower_treasure(std::uint32_t now_ms) -> void {
         using Tower = d2d::rules::TowerQuest;
         for (auto& spawner : treasure) {
-            if (spawner.level != level || spawner.left <= 0) continue;
-            const auto& chest = level->npcs[std::size_t(spawner.npc)];
+            if (!spawner.level || spawner.left <= 0 || std::size_t(spawner.npc) >= spawner.level->npcs.size()) continue;
+            const Level& cellar = *spawner.level;
+            const auto& chest = cellar.npcs[std::size_t(spawner.npc)];
             const int diff = std::clamp(actor->character.header.active_difficulty(), 0, 2);
             const auto& area_levels = game_data->area_level;
             auto alvl = [&](int id) { return std::size_t(id) < area_levels.size() ? area_levels[std::size_t(id)][std::size_t(diff)] : 1; };
-            const int here = alvl(level->id);
-            if (spawner.left == Tower::kTreasureFrames - Tower::kTreasureOpen && !operated.contains({ level, spawner.npc })) {
+            const int here = alvl(cellar.id);
+            if (spawner.left == Tower::kTreasureFrames - Tower::kTreasureOpen && !operated.contains({ &cellar, spawner.npc })) {
                 const auto [low, high] = d2d::rules::kChestLevels[0];
                 const auto treasure_class = d2d::rules::chest_tc(0, diff, here, alvl(low), alvl(high));
                 std::vector<d2d::rules::Drop> drops;
-                for (int round = 0; round < 3; ++round) d2d::rules::chest_round(game_data->rules, treasure_class, chest.seed, drops, 4);
-                for (const auto* code : { "hp", "hp", "mp", "mp" }) drops.push_back({ std::string(code) + (diff ? "3" : "1") });
-                for (const auto& dropped : drops) loot.put(dropped, chest.x, chest.y, here, fight.spawning.game, now_ms);
-                operated[{ level, spawner.npc }] = now_ms;
+                for (int round = 0; round < 3; ++round) d2d::rules::chest_round(game_data->rules, treasure_class, chest.seed, drops, 4, chest_place(chest, here, now_ms, &cellar));
+                for (const auto* code : { "hp", "hp", "mp", "mp" }) {
+                    drops.push_back({ std::string(code) + (diff ? "3" : "1") });
+                    loot.put(drops.back(), chest.x, chest.y, here, fight.spawning.game, now_ms, false, 0, &cellar);
+                }
+                operated[{ &cellar, spawner.npc }] = now_ms;
                 d2d::log::info("The Forgotten Tower: the Countess's chest opens ({} drops)", drops.size());
             }
             if (spawner.left < Tower::kTreasureFrames - Tower::kTreasureOpen && spawner.left % (Tower::kTreasureEvery * 4) == 0) {
                 const int radius = Tower::kTreasureRadius;
                 const float off_x = float(spawner.seed(2 * radius + 1) - radius) / 5, off_y = float(spawner.seed(2 * radius + 1) - radius) / 5;
-                const auto [spot_x, spot_y] = level->nearest_free(chest.x + off_x, chest.y + off_y);
-                loot.put({ .code = "gld" }, spot_x, spot_y, here, fight.spawning.game, now_ms);
+                const auto [spot_x, spot_y] = cellar.nearest_free(chest.x + off_x, chest.y + off_y);
+                loot.put({ .code = "gld" }, spot_x, spot_y, here, fight.spawning.game, now_ms, false, 0, &cellar);
             }
             if (spawner.left == 1)
-                each_player([&](Player& player) {
+                each_in_game([&](Player& player, int) {   // split levels: whoever heard her, on any level
                     if (const auto held = std::exchange(player.tower_line_held, std::nullopt); held && now_ms - *held < 60'000) {
                         class_cue("act1_complete_tower", now_ms + 1'000);
                         player.events.push_back(ev::MusicCue{ .back_ms = (25 + 0x32) * 40 });   // FUN_004dce10: the music back 0x32 ticks after the line
@@ -476,9 +589,33 @@ auto World::tower_treasure(std::uint32_t now_ms) -> void {
 // spot when there's none) for up to 6 more thinks, stepping in
 // (FUN_005944f0: camp Cain due). The portal closes (S1) and stays in its
 // mode 4 (S2): nothing removes the object (rules::CainQuest::portal_mode).
-// ponytail: the thinks' idles (1, 20 frames) stand in for the AI's own
-// tick. FUN_005e77a0's spot-already-noted branch (FUN_005944f0, stat 6 0,
-// mode 0xc at his spot) isn't kept: d2d's Cain takes his first think once.
+// A first think with the spot noted already (a second Cain unit on the
+// record, FUN_005944b0 returns 0) takes FUN_005944f0 for it: camp Cain due
+// (CainQuest::note_spot); then his life goes (0x5e7829: FUN_00627260(unit,
+// 6, 0, 0), stat 6 removed: CainWalk::lifeless) and he's put in mode 0xc
+// (DD) at his own subtile (0x5e7844: FUN_005ddfc0 -> FUN_005a7c20, mode
+// table 0x6e2260 row 12: its start at 0x5a7390). The same think's idle
+// (FUN_005de080) finds him out of mode 1 and puts him back in NU
+// (FUN_005a73e0), so he stands and the walk goes on from the spot noted
+// (tools/emu/quest_cain_first_think.py runs FUN_005a7c20 and both mode
+// starts for real: DD, then NU). DD's start (0x5a7390) runs the death
+// steps (FUN_005a6520) with the request's direction byte +0x14, which
+// FUN_005a7e60 leaves 0 (only +0x15 is set, 100): path facing +0x64 and
+// +0x65 = 0 (FUN_006488a0), kept by NU (tools/emu/cain_death_start.py).
+// Its other steps act on records d2d's Cain doesn't carry: no aura
+// (unit +0xa4), leader or targeters (FUN_0058f6c0, FUN_005b1a90), and AI
+// events 2, 3 (FUN_005738d0), 8 and 9 dropped, event 2 set again by the
+// idle (cain_walk.next). FUN_00649f70(unit, 1) clears the ordinary unit
+// footprint and leaves a 3x3 0x8000 corpse-grid stamp; the same think's
+// NU start stamps the ordinary footprint again, so both remain. The
+// normal portal-entry branch also takes life and starts DD, without NU.
+// The death steps' unit changes (FUN_005a6520), each with nothing to change
+// on d2d's Cain: his chat node (+0xa4, an overhead line: none on a world NPC)
+// freed with flag 0x100; flags 0x4, 0x8 and 0x8000 cleared (0x4 / 0x8 are what
+// a missile's unit filter FUN_005a8730 asks for: world NPCs are no missile's
+// units here, so he's never hit before or after); 0x2 cleared only under a
+// hide state (FUN_0063a320) and the state lists moved (FUN_00639fb0): he holds
+// none.
 auto World::cain_step(std::uint32_t now_ms, float /* elapsed: a step is a frame */) -> void {
         if (cain_walk.npc < 0 || level->id != d2d::rules::CainQuest::kTristram || std::size_t(cain_walk.npc) >= npc_states.size()) return;
         const auto& npc = level->npcs[std::size_t(cain_walk.npc)];
@@ -494,10 +631,29 @@ auto World::cain_step(std::uint32_t now_ms, float /* elapsed: a step is a frame 
         const auto walk = [&](int x, int y) {
             unit.walking = set_off(*level, unit, cell(x), cell(y), false);
         };
+        // FUN_005a6520 -> FUN_00649f70(unit, 1): the corpse mark is a
+        // persistent grid bit, separate from the ordinary footprint NU
+        // puts back. Its only d2d reader is a door's 0x8000 blocker test.
+        const auto death_start = [&] {
+            cain_walk.lifeless = true;                              // FUN_00627260(unit, 6, 0, 0)
+            const int width = level->ds1.width() * 5, height = level->ds1.height() * 5;
+            if (!npc.composite_death)                                                                   // FUN_00649f70: compositeDeath skips the stamp
+                for (int row = -1; row <= 1; ++row)
+                    for (int column = -1; column <= 1; ++column) {
+                        const int corpse_x = at_x + column, corpse_y = at_y + row;
+                        if (corpse_x >= 0 && corpse_y >= 0 && corpse_x < width && corpse_y < height)
+                            level->walk[std::size_t(corpse_y) * std::size_t(width) + std::size_t(corpse_x)] |= 0x8000;
+                    }
+        };
         const auto off = [&](int x, int y) { return d2d::rules::ai_distance(x - at_x, y - at_y); };
         if (cain_walk.stage < 0) {
             unit.hidden = false;
-            cain_walk.spot_x = at_x; cain_walk.spot_y = at_y;
+            if (cain.note_spot(at_x, at_y)) { cain_walk.spot_x = at_x; cain_walk.spot_y = at_y; }   // FUN_005944b0, else FUN_005944f0 (FUN_005e77a0)
+            else {                                                                                      // the spot noted before stays
+                cain_walk.spot_x = cain.spot_x; cain_walk.spot_y = cain.spot_y;
+                death_start();                                                                           // FUN_00627260, DD, then NU (FUN_005de080)
+                face(unit, missile_direction(0, 16));                                                   // FUN_005a6520: the request's +0x14, 0 (FUN_005a7e60)
+            }
             cain_walk.x = at_x + 3; cain_walk.y = at_y + 3;
             cain_walk.stage = 1;
             cain_walk.next = now_ms + 40;
@@ -505,12 +661,13 @@ auto World::cain_step(std::uint32_t now_ms, float /* elapsed: a step is a frame 
         }
         if (cain_walk.stage < 2) {
             if (off(cain_walk.x, cain_walk.y) > 1 && cain_walk.tries < 6) { ++cain_walk.tries; walk(cain_walk.x, cain_walk.y); return; }
-            if (room_near_holds(*game_data, *level, at_x, at_y, cain_walk.spot_x, cain_walk.spot_y)) {
+            if (room_near_holds(*game_data, fight.spawning, *level, at_x, at_y, cain_walk.spot_x, cain_walk.spot_y)) {
                 cain_portal = { level, cell(cain_walk.spot_x), cell(cain_walk.spot_y), now_ms };
                 cues.cue("object_townportal", now_ms, cain_portal.x, cain_portal.y);
                 d2d::log::info("Search for Cain: Cain opens a portal at subtile ({}, {})", cain_walk.spot_x, cain_walk.spot_y);
             } else {
                 cain_walk.spot_x += 3; cain_walk.spot_y += 3;
+                cain.spot_x = cain_walk.spot_x; cain.spot_y = cain_walk.spot_y;                     // FUN_005943b0 moves the record's
             }
             cain_walk.stage = 2;
             cain_walk.next = now_ms + 20 * 40;
@@ -519,6 +676,7 @@ auto World::cain_step(std::uint32_t now_ms, float /* elapsed: a step is a frame 
         const bool opened = cain_portal.level == level;
         if (++cain_walk.stage < 8 && opened && off(cain_walk.spot_x, cain_walk.spot_y) != 0) { walk(cain_walk.spot_x, cain_walk.spot_y); return; }
         cain.portal_entered();
+        death_start();                                                                                   // FUN_005e7880: life 0, DD; no following idle
         if (opened) cain_portal_closes = cain_portal.born + std::uint32_t(d2d::rules::CainQuest::portal_closed_frame(int((now_ms - cain_portal.born) / kTickMs))) * kTickMs;
         unit.hidden = true;
         cain_walk.npc = -1;
@@ -532,6 +690,10 @@ auto World::cain_step(std::uint32_t now_ms, float /* elapsed: a step is a frame 
 // (+0x12b) on that condition. A held Cube ("box", no questdiffcheck, no
 // stat) so counts only in Normal, as in game.exe.
 auto World::carries(std::string_view code) const -> bool {
+        return carries(*actor, code);
+    }
+
+auto World::carries(const Player& player, std::string_view code) const -> bool {
         const int difficulty = actor->character.header.active_difficulty();
         const auto counts = [&](const d2d::d2s::Item& item, bool held) {
             if (item.code != code) return false;
@@ -540,7 +702,54 @@ auto World::carries(std::string_view code) const -> bool {
             if (!quest || (!held && !found->second.quest_diff)) return true;
             return difficulty <= std::max(d2d::d2s::quest_difficulty_of(item), 0);
         };
-        return (actor->held && counts(*actor->held, true)) || std::ranges::any_of(actor->character.items, [&](const auto& item) { return counts(item, false); });
+        return (player.held && counts(*player.held, true)) || std::ranges::any_of(player.character.items, [&](const auto& item) { return counts(item, false); });
+    }
+
+// Dispatches an item-entered-inventory event to each bound quest record.
+auto World::item_event(std::string_view code, std::uint32_t now_ms, bool corpse) -> void {
+        if (hosted_quests) return;
+        d2d::rules::QuestBits corpse_bits{};                       // a corpse's records: new, clear
+        auto& bits = corpse ? corpse_bits : quests();
+        // A Bark Scroll (bks / bkd, a1q4's, FUN_00592e20): with +9, LAB_00592130
+        // over the game's players (FUN_005537d0), whoever the event's player is.
+        if (code == "bks" || code == "bkd") each_in_game([&](Player&, int) { cain.item_event(quests()); });
+        // The Golden Bird's (g34 / j34, a3q4's, FUN_005ba6a0), the event's player's bits:
+        // the bird state 3; the figurine state 1, and bit 6 with its line (unit event
+        // 0x48, FUN_00553380 on that player: a corpse is a player unit of their class).
+        using Bird = d2d::rules::GoldenBirdQuest;
+        if ((code == Bird::kFigurine || code == Bird::kBird) && golden_bird.picked_up(bits, code == Bird::kBird)) class_cue("act3_find_jade", now_ms);
+        // The Hellforge Hammer (hfh, a4q3's, LAB_005b5a90: the event's player's bits at
+        // [edx + 0xc]). The soulstone's record (a4q1, 0x16) has no item event
+        // (FUN_005b42b0 leaves +0xb0 null, FUN_005439a0 skips it).
+        if (code == d2d::rules::HellforgeQuest::kHammer) hellforge.hammer_picked(bits);
+        // Lam Esen's Tome (bbb, a3q1's +0xb0, FUN_005b7970): the event's player.
+        if (code == d2d::rules::LamEsenQuest::kTome) lam_esen.picked_up(actor->id);
+        // a2q2's (record 9's +0xb0, FUN_00599a30): Items.txt quest 10 binds tr1, vip, box and msf to it
+        // (FUN_00555d20), and the event reaches it while its +0xa is set (FUN_005439a0; FUN_0059eb00 sets
+        // it, FUN_00544410 clears it: closed_at_join). The scroll with bit 3 unset, the amulet, the Cube or
+        // the shaft (the last through FUN_00599570) sends its log to the event's player (FUN_00544190, record 9:
+        // S->C 0x5d) when FUN_00599510 passes, which is rules::quest_log_goes_to; the client makes the act test.
+        // A corpse has fresh, clear quest bits, but FUN_0057f700 and FUN_00533850 copy its owner's client onto it
+        // with FUN_00553180, so the packet goes to that owner (tools/emu/staff_corpse_news.py).
+        using Staff = d2d::rules::HoradricStaffQuest;
+        const bool staff_part = (code == "tr1" && !d2d::rules::quest::bit(bits, Staff::kQuest, 3)) || code == "vip" || code == "box" || code == "msf";
+        if (staff_part && !closed_at_join[std::size_t(Staff::kQuest)] && d2d::rules::quest_log_goes_to(bits, Staff::kQuest)) {
+            d2d::rules::QuestLogStates log{};                 // record 9's log as the View works it out (act2_log): the 0x5d's byte
+            act2_log(log, bits);
+            actor->events.push_back(ev::QuestNews{ Staff::kQuest, log[std::size_t(Staff::kQuest)] });
+        }
+        // Khalim's five parts (record 0x10's +0xb0, FUN_005b8210): its own
+        // branch matrix chooses the packet state. FUN_005b81c0 resolves only
+        // this event player's client, so the news belongs on the actor alone.
+        using Khalim = d2d::rules::KhalimQuest;
+        if (const auto state = khalim.pickup_log_state(bits, code, khalim_parts())) actor->events.push_back(ev::QuestNews{ Khalim::kQuest, *state });
+    }
+
+// Event 5 (0x543db0 -> FUN_005439a0): an item the player dropped, to the records bound to it; only
+// a3q1's has a handler (+0xb4, LAB_005b7a00: Lam Esen's Tome).
+auto World::item_drop_event(std::string_view code) -> void {
+        if (hosted_quests) return;
+        if (code == d2d::rules::LamEsenQuest::kTome) lam_esen.dropped(actor->id);
     }
 
 // FUN_005466b0(code, ilvl, quality): an item made into the player's
@@ -548,7 +757,11 @@ auto World::carries(std::string_view code) const -> bool {
 auto World::give_item(std::string_view code, std::uint32_t now_ms, int ilvl, int quality) -> void {
         const std::size_t had = loot.ground.size();
         loot.put({ .code = std::string(code), .quality = quality }, actor->player.x, actor->player.y, ilvl, fight.spawning.game, now_ms);
-        if (loot.ground.size() > had) loot.take(loot.ground.size() - 1, now_ms);   // only what was made
+        if (loot.ground.size() > had) {                // only what was made
+            const auto before = item_ids_now();
+            loot.take(loot.ground.size() - 1, now_ms);
+            tome_add_new(before);                      // FUN_00560200 into page 0: FUN_0055c270
+        }
     }
 
 auto World::khalim_parts() const -> d2d::rules::KhalimQuest::Parts {
@@ -575,11 +788,20 @@ auto World::game_quest_done(std::size_t quest) const -> bool {
 // FUN_004cc270 looks it up once; a row's first level this game marks all of
 // its levels, then speaks if its quest's to do (FUN_004a4180: open in this
 // game, the game's flag 13 and the player's 0, 1 and 14 clear; the Den's
-// log short of 5) and the class hasn't spoken for 62 ticks.
-// ponytail: "hasn't spoken" is the class's lines (voice_at); game.exe's is
-// any sound on the player (+0x7c) and no class line playing (FUN_004b9c20).
+// log short of 5), the player's last swing sound (unit +0x7c, set by
+// FUN_004cb6a0 as a swing mode starts) is over 62 ticks old and no class
+// voice is playing (FUN_004b9c20).
+// "No class voice playing": the class's last line still runs, its start
+// plus its WAV's length (GameData::sound_ms), as FUN_004b9c20 finds it in
+// the playing list (Sounds ids 0xb76..0x1230, state not 2).
 auto World::find_voice(std::uint32_t tick_ms) -> void {
         constexpr std::uint32_t kWait = 62 * kTickMs;
+        // FUN_004cb6a0 (FUN_004cc5b0's A1 / A2, a Barbarian's S3, an Assassin's S4; an SQ sequence plays
+        // none) stamps the player's +0x7c as the swing mode starts.
+        const int cls = actor->character.character_class;
+        const int mode = actor->pmode;
+        if ((mode == kModeA1 || mode == kModeA2 || (mode == kModeS3 && cls == d2d::d2s::kBarbarian) || (mode == kModeS4 && cls == d2d::d2s::kAssassin)) && fight.skill_sequence().empty())
+            actor->swung_at = std::max(actor->swung_at, actor->player.mode_ms);
         if (level->id != actor->voice_level) { actor->voice_level = level->id; actor->voice_level_at = tick_ms; }
         if (actor->voice_level == actor->voice_checked || tick_ms - actor->voice_level_at < kWait) return;
         actor->voice_checked = actor->voice_level;
@@ -592,14 +814,19 @@ auto World::find_voice(std::uint32_t tick_ms) -> void {
         namespace q = d2d::rules::quest;
         if (closed_at_join[quest] || game_quest_done(quest) || q::bit(bits, row->quest, 0) || q::bit(bits, row->quest, 1) || q::bit(bits, row->quest, 14)) return;
         if (row->quest == d2d::rules::DenQuest::kQuest && den.log_state(bits) >= 5) return;
-        if (actor->voice_at && (tick_ms < actor->voice_at || tick_ms - actor->voice_at < kWait)) return;   // a line still due counts
+        if (actor->swung_at && (tick_ms < actor->swung_at || tick_ms - actor->swung_at <= kWait)) return;   // 0x3e < now - +0x7c to speak (FUN_004cc270)
+        if (tick_ms < actor->voice_until) return;   // a line due or still playing
         class_cue(row->line, tick_ms);
     }
 
 auto World::class_cue(std::string_view line, std::uint32_t at_ms) -> void {
         static constexpr std::array<const char*, 7> kClass{ "amazon", "sorceress", "necromancer", "paladin", "barbarian", "druid", "assassin" };
-        actor->voice_at = std::max(actor->voice_at, at_ms);
-        if (actor->character.header.cls < kClass.size()) cues.cue_on(unit_key(kSoundOnPlayer, actor->id), std::format("{}_{}", kClass[actor->character.header.cls], line), at_ms, actor->player.x, actor->player.y);
+        if (actor->character.header.cls >= kClass.size()) return;
+        const auto sound = std::format("{}_{}", kClass[actor->character.header.cls], line);
+        const auto found = game_data->sound_index.find(sound);
+        const std::uint32_t length = found == game_data->sound_index.end() ? 0 : game_data->sound_ms(found->second);
+        actor->voice_until = std::max(actor->voice_until, at_ms + std::max<std::uint32_t>(length, 1));
+        cues.cue_on(unit_key(kSoundOnPlayer, actor->id), sound, at_ms, actor->player.x, actor->player.y);
     }
 
 // The client's quest music sequence (rules::QuestMusic, FUN_004dcd40).
@@ -620,6 +847,8 @@ auto World::music_cue_near(std::string_view sound, float x, float y) -> void {
         each_player([&](Player& player) { if (near_room(player.player.x, player.player.y, x, y)) music_cue(sound); });
     }
 
+// A later player's quest joins (FUN_00546270's +0xd8 loop), each act's.
+
 // FUN_00546270 for a later player: each record's +0xd8 (quests.md "Joins").
 auto World::join_more() -> void {
         if (hosted_quests) return;
@@ -628,7 +857,7 @@ auto World::join_more() -> void {
         lam_esen.join_more(carries(d2d::rules::LamEsenQuest::kTome));   // a3q1 LAB_005b7bc0 (a3q3 / a3q4's: BladeQuest, GoldenBirdQuest)
         d2d::rules::TerrorQuest::join_more(quests(), lead().character.header.expansion());   // a4q2 LAB_005b5030, the game's LoD (game +0x70) (a4q3's: HellforgeQuest)
         d2d::rules::RescueQuest::join_more(quests());                     // a5q2 LAB_00588450
-        prison.join_more(quests(), betrayal.open);                        // a5q3 LAB_0058a1e0
+        prison.join_more(quests(), betrayal.open, carries(d2d::rules::PrisonQuest::kPotionCode));   // a5q3 LAB_0058a1e0
         d2d::rules::EveQuest::join_more(quests());                        // a5q6 LAB_0058e3f0
     }
 
@@ -680,7 +909,7 @@ auto World::cain_operate(int npc_index, std::uint32_t now_ms) -> void {
                                 d2d::rules::quest::set(bits, d2d::rules::CainQuest::kQuest, 14);
                         });
             if (spawned) cain_walk = { .npc = int(found - level->npcs.begin()), .next = now_ms + std::uint32_t(object.op_frames) * 40 };
-            else open_portal_at(object.x + 6, object.y + 6, now_ms, int(kGibbetPortal));   // a pair of its own: the player's stays
+            else open_portal_at(object.x + 6 / 5.f, object.y + 6 / 5.f, now_ms, int(kGibbetPortal));   // subtiles: a tile is 5   // a pair of its own: the player's stays
             d2d::log::info("Search for Cain: Cain is free");
             return;
         }
@@ -699,7 +928,7 @@ auto World::cain_operate(int npc_index, std::uint32_t now_ms) -> void {
         actor->character.items.erase(std::ranges::find(actor->character.items, std::string_view("bkd"), &d2d::d2s::Item::code));
         party_bits(Cain::kQuest, { 4 });                      // the party in Act 1 (LAB_005936b0)
         const auto lambda = std::ranges::find(level->npcs, 21, &Npc::object_id);
-        const auto [spot_x, spot_y] = level->nearest_free(lambda == level->npcs.end() ? object.x : lambda->x + 6, lambda == level->npcs.end() ? object.y : lambda->y - 3);
+        const auto [spot_x, spot_y] = level->nearest_free(lambda == level->npcs.end() ? object.x : lambda->x + 6 / 5.f, lambda == level->npcs.end() ? object.y : lambda->y - 3 / 5.f);   // subtiles: a tile is 5
         portal[2] = { level, spot_x, spot_y, now_ms };
         cues.cue("object_townportal", now_ms, spot_x, spot_y);
         // FUN_00593710 ends with FUN_0056ede0(.., 1, 0x120, x + 6, y - 3): missile
@@ -707,6 +936,7 @@ auto World::cain_operate(int npc_index, std::uint32_t now_ms) -> void {
         if (const auto stones = game_data->missiles.find("cairnstones"); stones != game_data->missiles.end()) {
             Missile flash{ &stones->second, spot_x, spot_y, 0, 0, 0, now_ms, now_ms + std::uint32_t(std::max(stones->second.range, 1)) * kTickMs, {} };
             flash.visual_only = true;
+            flash.seed = d2d::rules::Rng{ fight.spawning.game.next() };   // FUN_0056ede0 -> FUN_0059fa30: a server missile's step
             fight.missiles.push_back(std::move(flash));
         }
         // FUN_00593710 ends on S->C 0x89 event 1 (FUN_00545760); each client's
@@ -725,14 +955,23 @@ auto World::cain_operate(int npc_index, std::uint32_t now_ms) -> void {
         d2d::log::info("Search for Cain: the way to Tristram at ({:.1f}, {:.1f})", spot_x, spot_y);
     }
 
+// The Den's monsters after a death (a1q1.cpp FUN_00590260): the last
+// five are counted down in the quest log; the last one clears it, and a
+// player who's earned the reward says so (event 0x23: the class's
+// act1_complete_den, LAB_005900e0).
+// Nothing till every Den room has populated (rules::DenQuest::killed);
+// counted at each death (FUN_00590260), resent at log 4 with 6 or more.
 auto World::den_count(std::uint32_t now_ms) -> void {
         if (level->id != d2d::rules::DenQuest::kDen || fight.mon_level != level) return;
         const int left = int(std::ranges::count_if(fight.monsters, &Monster::alive));
-        for (const auto& kill : fight.kills)
-            if (kill.killer > 0) den.took_part(kill.killer);   // a monster's death: its killer takes part
-        if (den_left >= 0 && left < den_left) {
-            const auto kill = den.killed(left, every_room_populated(fight.spawning, *level));
-            if (kill == d2d::rules::DenQuest::Kill::few) d2d::log::info("Den of Evil: {}", left == 1 ? "one monster left" : std::format("monsters remaining: {}", left));
+        // Each death in turn (FUN_00590260): its killer takes part, then the count with the ones dying after it
+        // this frame still up.
+        int dying = int(fight.kills.size());
+        for (const auto& death : fight.kills) {
+            if (death.killer > 0) den.took_part(death.killer);
+            const int remaining = left + --dying;
+            const auto kill = den.killed(remaining, every_room_populated(fight.spawning, *level));
+            if (kill == d2d::rules::DenQuest::Kill::few) d2d::log::info("Den of Evil: {}", remaining == 1 ? "one monster left" : std::format("monsters remaining: {}", remaining));
             if (kill == d2d::rules::DenQuest::Kill::cleared) {
                 d2d::log::info("Den of Evil: cleared");
                 music_cue("music_quest_den");

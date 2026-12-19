@@ -32,17 +32,21 @@ struct Move { float x = 0, y = 0; bool fresh = false; };
 // again while the button's held keeps an attack going. `item`: the
 // charged entry's item (its unit id; -1 a skill of the character's own),
 // as the skill select carries the entry's owner (SelectSkillLeft's guid).
-struct UseSkill { int skill = 0; float x = 0, y = 0; int unit = -1; bool left = false; int item = -1; };
+struct UseSkill { int skill = 0; float x = 0, y = 0; int unit = -1; bool left = false; int item = -1; bool stand = false; int unit_type = 1; bool direct = false; };   // direct: touch/controller location cast; stand: shift (stand still) held, the click flag 0x20; unit_type: 0 player, 1 monster, 4 a ground item (Iron Golem's)
 // 0x13: interact with an object or NPC (walk up, then operate / talk), by
 // its Level::npcs index: objects and NPCs come with their rooms and never
 // go, and every machine makes the same list from the map seed.
 struct Interact { int npc = -1; };
 // 0x16: pick up a ground item (walk up, then take it), by its unit id.
-struct Pickup { int item = -1; };
+// to_cursor: the packet's third word, the inventory open (FUN_00480930):
+// into the empty hand (FUN_0055cf50), not the bags.
+struct Pickup { int item = -1; bool to_cursor = false; };
 // 0x41: back in town after dying (let through only when dead).
 struct Resurrect {};
 // 0x4f button 0x18: the Cube's Transmute (FUN_00566ae0 -> FUN_005665f0).
 struct Transmute {};
+// 0x4f button 0x12 / 0x17: the stash / the Cube shut (FUN_00564d50 / FUN_00566ae0): the tome counts rebuilt.
+struct CloseStorage { bool cube = false; };
 // 0x4f button 0x13 / 0x14 (FUN_00564d50): `amount` gold from the stash to
 // the inventory (none over clvl x 10000 carried) / into the stash (up to
 // its 2,500,000).
@@ -66,6 +70,9 @@ struct UseBelt { int slot = 0; bool merc = false; };   // merc: shift held, the 
 struct ToCursor { int item = -1; };
 struct Drop { int item = -1; };                    // the item in hand onto the ground at the player's feet (C→S 0x17)
 struct UseItem { int item = -1; };                 // right-click an item: a potion's drunk (C→S 0x20 / 0x26)
+// 0x3e (FUN_0049ff90 -> FUN_0054bf60): the deciphered Scroll of Inifuss
+// read; the server answers with the stones' order (ev::StoneOrder).
+struct ReadScroll { int item = -1; };
 struct ToGrid { int panel = 1, col = 0, row = 0; };
 struct ToBody { int slot = 0; };
 struct ToBelt { int box = 0; };
@@ -78,20 +85,27 @@ struct Socket { int item = -1; };
 // 0x29 (FUN_0054b710 -> FUN_0055ef20): the held scroll into tome `book`
 // (stored; its quantity under the max).
 struct ScrollToBook { int book = -1; };
+// 0x21 (FUN_0054b300 -> FUN_0055e7c0): the held stack onto the player's
+// item `item` of its kind (rules::stack_takes), stored or worn.
+struct Stack { int item = -1; };
+// 0x2a (FUN_0054b790 -> FUN_005628c0): the held item into stored Horadric
+// Cube `cube`, where the cube's grid has room (rules::put_in_cube).
+struct ToCube { int cube = -1; };
 // NPC deals: 0x38 an NPC's trade / gamble window or hire list (the server
-// rolls the stock / offers); 0x32 buy stock item `stock` (a gamble too);
-// 0x33 sell an item (by unit id; the one in hand too); 0x35 repair one
-// (-1: everything); 0x34 Cain identifies everything; 0x36 hire offer
-// `offer`; closing the window.
-// ponytail: stock and offers by index, not unit id.
+// rolls the stock / offers); 0x32 buy the stock item of unit id `item` (a
+// gamble too: +5, FUN_0054bac0 -> FUN_00577830, found by FUN_00552f60 on any
+// tab); 0x33 sell an item (by unit id; the one in hand too); 0x35 repair one
+// (-1: everything); 0x34 Cain identifies everything; 0x36 hire the entry of
+// name `name` (u16 +5, FUN_0054bbd0 -> FUN_005770e0: HireEntry::name, from
+// NameFirst; npc-menu.md); closing the window.
 struct OpenTrade { int npc = -1; bool gamble = false; };
 struct OpenHire { int npc = -1; };
-struct Buy { int stock = -1; int tab = -1; bool fill = false; };   // the tab the stock index is on (-1: the store's own); fill: shift held on a multibuy item (C->S 0x32's 0x80000000)
+struct Buy { int item = -1; bool fill = false; };   // fill: shift held on a multibuy item (C->S 0x32's 0x80000000)
 struct Sell { int item = -1; };
 struct Repair { int item = -1; };
 struct Identify {};
 struct IdentifyWith { int scroll = -1; int item = -1; };   // a Scroll / Tome of Identify on an item (C→S 0x27, FUN_0054b280)
-struct Hire { int offer = -1; };
+struct Hire { int name = -1; };
 // 0x62 (FUN_00579c00): resurrect the dead merc at hire NPC `npc`.
 struct ResurrectMerc { int npc = -1; };
 struct CloseTrade {};
@@ -105,6 +119,13 @@ struct Caravan { int npc = -1; };
 // service on the item in hand, `item` its id (the server checks it's the
 // cursor item, FUN_00578610).
 struct Imbue { int npc = -1; int item = -1; };
+// 0x44 (FUN_00478700 from the item panel opened by S->C 0x58 kind 0): the
+// item `item` into object `npc` (place, action 3: FUN_004bfaf0) or the
+// panel cancelled (action 2: FUN_004c02f0 / FUN_004c0150, no item).
+struct ObjectItem { int npc = -1; int item = -1; bool place = false; };
+// 0x3d (FUN_00466de0): the door `npc` under the cursor, sent at most each 500 ms
+// (rules::door_hover_sends); the host may switch it between ON and S3 (FUN_005845d0).
+struct DoorHover { int npc = -1; };
 // 0x53 / 0x54: run or walk.
 struct Run { bool running = false; };
 // 0x2f: the NPC the player's talking with (its menu, speech or store open;
@@ -126,16 +147,22 @@ struct Waypoint { int npc = -1, level = 0; };
 // puts the bytes on a D2GS socket. One bag item into head, neck, torso,
 // feet or gloves, the old piece into the bag when a cell is free.
 struct EquipFromBag { int item = -1; };
+// d2d only: the host checks the active player, policy, instance and expiry.
+struct DismissEffect { int kind = 0; std::uint64_t instance = 0; };
 // 0x15: a typed chat line, to everyone in the game (a LAN game's; game.exe's
 // C→S 0x15 carries a whisper's target too).
 struct Say { std::string text; };
+// The Party screen's clicks (C->S 0x5d {action, on, player}: 1 loot, 2 hear,
+// 3 squelch, 4 hostile, `on` the flag's new bits; 0x5e {action, player}: 6
+// invite, 7 cancel, 8 accept, 9 leave). `player` is the row's unit id.
+struct PartyScreen { int action = 0; int player = -1; std::uint32_t bits = 0; };
 }  // namespace cmd
 
 using Command = std::variant<cmd::Move, cmd::UseSkill, cmd::Interact, cmd::Pickup, cmd::Resurrect,
-                             cmd::StatPoint, cmd::SkillPoint, cmd::SelectSkill, cmd::UseBelt, cmd::UseItem,
-                             cmd::ToCursor, cmd::Drop, cmd::ToGrid, cmd::ToBody, cmd::ToBelt, cmd::Socket, cmd::ScrollToBook,
+                             cmd::StatPoint, cmd::SkillPoint, cmd::SelectSkill, cmd::UseBelt, cmd::UseItem, cmd::ReadScroll,
+                             cmd::ToCursor, cmd::Drop, cmd::ToGrid, cmd::ToBody, cmd::ToBelt, cmd::Socket, cmd::ScrollToBook, cmd::Stack, cmd::ToCube,
                              cmd::OpenTrade, cmd::OpenHire, cmd::Buy, cmd::Sell, cmd::Repair, cmd::Identify, cmd::IdentifyWith, cmd::Hire, cmd::ResurrectMerc, cmd::CloseTrade, cmd::Respec,
-                             cmd::Run, cmd::Chat, cmd::QuestMessage, cmd::Waypoint, cmd::Caravan, cmd::Imbue, cmd::Transmute, cmd::StashGold, cmd::DropGold, cmd::SwapWeapons, cmd::MercItem, cmd::AutoBelt, cmd::EquipFromBag, cmd::Say>;
+                             cmd::Run, cmd::Chat, cmd::QuestMessage, cmd::Waypoint, cmd::Caravan, cmd::Imbue, cmd::ObjectItem, cmd::Transmute, cmd::CloseStorage, cmd::StashGold, cmd::DropGold, cmd::SwapWeapons, cmd::MercItem, cmd::AutoBelt, cmd::EquipFromBag, cmd::DismissEffect, cmd::Say, cmd::PartyScreen, cmd::DoorHover>;
 
 // The wire form of a command (what a transport carries): its id byte —
 // game.exe's packet id where there's one to match — then its fields,
@@ -198,10 +225,12 @@ inline constexpr std::uint8_t kToGrid = 0x18;
 inline constexpr std::uint8_t kToCursor = 0x19;
 inline constexpr std::uint8_t kToBody = 0x1a;
 inline constexpr std::uint8_t kUseItem = 0x20;
+inline constexpr std::uint8_t kStack = 0x21;
 inline constexpr std::uint8_t kToBelt = 0x23;
 inline constexpr std::uint8_t kUseBelt = 0x26;
 inline constexpr std::uint8_t kSocket = 0x28;
 inline constexpr std::uint8_t kScrollToBook = 0x29;
+inline constexpr std::uint8_t kToCube = 0x2a;
 inline constexpr std::uint8_t kChat = 0x2f;
 inline constexpr std::uint8_t kCloseTrade = 0x30;
 inline constexpr std::uint8_t kQuestMessage = 0x31;
@@ -215,16 +244,22 @@ inline constexpr std::uint8_t kNpcDeal = 0x38;
 inline constexpr std::uint8_t kStatPoint = 0x3a;
 inline constexpr std::uint8_t kSkillPoint = 0x3b;
 inline constexpr std::uint8_t kSelectSkill = 0x3c;
+inline constexpr std::uint8_t kDoorHover = 0x3d;
+inline constexpr std::uint8_t kReadScroll = 0x3e;
 inline constexpr std::uint8_t kResurrect = 0x41;
+inline constexpr std::uint8_t kObjectItem = 0x44;
 inline constexpr std::uint8_t kButton = 0x4f;      // game.exe's "click button": +1 u16 0x18 Transmute
 inline constexpr std::uint8_t kWaypoint = 0x49;
 inline constexpr std::uint8_t kDropGold = 0x50;
 inline constexpr std::uint8_t kRunOn = 0x53;
 inline constexpr std::uint8_t kRunOff = 0x54;
+inline constexpr std::uint8_t kRelation = 0x5d;     // the Party screen's boxes
+inline constexpr std::uint8_t kPartyButton = 0x5e;  // its party button and LEAVE
 inline constexpr std::uint8_t kSwapWeapons = 0x60;
 inline constexpr std::uint8_t kMercItem = 0x61;
 inline constexpr std::uint8_t kAutoBelt = 0x63;
 inline constexpr std::uint8_t kEquipFromBag = 0x64;   // d2d only; see cmd::EquipFromBag
+inline constexpr std::uint8_t kDismissEffect = 0x65;   // d2d only
 }  // namespace opcode
 
 // 0x38's first byte: which deal (d2d's numbering; game.exe tells Respec,
@@ -233,125 +268,11 @@ namespace npc_deal {
 inline constexpr int kTrade = 0, kGamble = 1, kHire = 2, kRespec = 3, kCaravan = 4, kImbue = 5, kResurrectMerc = 6;
 }  // namespace npc_deal
 
-inline std::vector<std::uint8_t> encode(const Command& command) {
-    wire::Out out;
-    std::visit([&](const auto& message) {
-        using T = std::decay_t<decltype(message)>;
-        if constexpr (std::is_same_v<T, cmd::Move>) out.u8(opcode::kMove).f32(message.x).f32(message.y).u8(message.fresh);
-        else if constexpr (std::is_same_v<T, cmd::UseSkill>) out.u8(message.left ? opcode::kLeftSkill : opcode::kRightSkill).i32(message.skill).f32(message.x).f32(message.y).i32(message.unit).i32(message.item);
-        else if constexpr (std::is_same_v<T, cmd::Interact>) out.u8(opcode::kInteract).i32(message.npc);
-        else if constexpr (std::is_same_v<T, cmd::Pickup>) out.u8(opcode::kPickup).i32(message.item);
-        else if constexpr (std::is_same_v<T, cmd::Resurrect>) out.u8(opcode::kResurrect);
-        else if constexpr (std::is_same_v<T, cmd::SwapWeapons>) out.u8(opcode::kSwapWeapons);
-        else if constexpr (std::is_same_v<T, cmd::MercItem>) out.u8(opcode::kMercItem).i32(message.slot);
-        else if constexpr (std::is_same_v<T, cmd::Transmute>) out.u8(opcode::kButton).u16(0x18);
-        else if constexpr (std::is_same_v<T, cmd::DropGold>) out.u8(opcode::kDropGold).i32(message.amount);
-        else if constexpr (std::is_same_v<T, cmd::StashGold>) out.u8(opcode::kButton).u16(message.deposit ? 0x14 : 0x13).i32(message.amount);
-        else if constexpr (std::is_same_v<T, cmd::StatPoint>) out.u8(opcode::kStatPoint).i32(message.stat).i32(message.count);
-        else if constexpr (std::is_same_v<T, cmd::SkillPoint>) out.u8(opcode::kSkillPoint).i32(message.skill);
-        else if constexpr (std::is_same_v<T, cmd::SelectSkill>) out.u8(opcode::kSelectSkill).i32(message.skill).u8(message.left);
-        else if constexpr (std::is_same_v<T, cmd::UseBelt>) out.u8(opcode::kUseBelt).i32(message.slot).u8(message.merc);
-        else if constexpr (std::is_same_v<T, cmd::UseItem>) out.u8(opcode::kUseItem).i32(message.item);
-        else if constexpr (std::is_same_v<T, cmd::ToCursor>) out.u8(opcode::kToCursor).i32(message.item);
-        else if constexpr (std::is_same_v<T, cmd::Drop>) out.u8(opcode::kDrop).i32(message.item);
-        else if constexpr (std::is_same_v<T, cmd::ToGrid>) out.u8(opcode::kToGrid).i32(message.panel).i32(message.col).i32(message.row);
-        else if constexpr (std::is_same_v<T, cmd::ToBody>) out.u8(opcode::kToBody).i32(message.slot);
-        else if constexpr (std::is_same_v<T, cmd::ToBelt>) out.u8(opcode::kToBelt).i32(message.box);
-        else if constexpr (std::is_same_v<T, cmd::AutoBelt>) out.u8(opcode::kAutoBelt).i32(message.item);
-        else if constexpr (std::is_same_v<T, cmd::EquipFromBag>) out.u8(opcode::kEquipFromBag).i32(message.item);
-        else if constexpr (std::is_same_v<T, cmd::Socket>) out.u8(opcode::kSocket).i32(message.item);
-        else if constexpr (std::is_same_v<T, cmd::ScrollToBook>) out.u8(opcode::kScrollToBook).i32(message.book);
-        else if constexpr (std::is_same_v<T, cmd::OpenTrade>) out.u8(opcode::kNpcDeal).u8(message.gamble ? npc_deal::kGamble : npc_deal::kTrade).i32(message.npc);
-        else if constexpr (std::is_same_v<T, cmd::OpenHire>) out.u8(opcode::kNpcDeal).u8(npc_deal::kHire).i32(message.npc);
-        else if constexpr (std::is_same_v<T, cmd::Respec>) out.u8(opcode::kNpcDeal).u8(npc_deal::kRespec).i32(message.npc);
-        else if constexpr (std::is_same_v<T, cmd::ResurrectMerc>) out.u8(opcode::kNpcDeal).u8(npc_deal::kResurrectMerc).i32(message.npc);
-        else if constexpr (std::is_same_v<T, cmd::Buy>) out.u8(opcode::kBuy).i32(message.stock).i32(message.tab).u8(message.fill);
-        else if constexpr (std::is_same_v<T, cmd::Sell>) out.u8(opcode::kSell).i32(message.item);
-        else if constexpr (std::is_same_v<T, cmd::Repair>) out.u8(opcode::kRepair).i32(message.item);
-        else if constexpr (std::is_same_v<T, cmd::Identify>) out.u8(opcode::kIdentify);
-        else if constexpr (std::is_same_v<T, cmd::IdentifyWith>) out.u8(opcode::kIdentifyWith).i32(message.scroll).i32(message.item);
-        else if constexpr (std::is_same_v<T, cmd::Hire>) out.u8(opcode::kHire).i32(message.offer);
-        else if constexpr (std::is_same_v<T, cmd::CloseTrade>) out.u8(opcode::kCloseTrade);
-        else if constexpr (std::is_same_v<T, cmd::Run>) out.u8(message.running ? opcode::kRunOn : opcode::kRunOff);
-        else if constexpr (std::is_same_v<T, cmd::Chat>) out.u8(opcode::kChat).i32(message.npc);
-        else if constexpr (std::is_same_v<T, cmd::Say>) out.u8(opcode::kSay).str(message.text);
-        else if constexpr (std::is_same_v<T, cmd::QuestMessage>) out.u8(opcode::kQuestMessage).i32(message.npc).i32(message.string);
-        else if constexpr (std::is_same_v<T, cmd::Caravan>) out.u8(opcode::kNpcDeal).u8(npc_deal::kCaravan).i32(message.npc);
-        else if constexpr (std::is_same_v<T, cmd::Imbue>) out.u8(opcode::kNpcDeal).u8(npc_deal::kImbue).i32(message.npc).i32(message.item);
-        else if constexpr (std::is_same_v<T, cmd::Waypoint>) out.u8(opcode::kWaypoint).i32(message.npc).i32(message.level);
-        else static_assert(!sizeof(T), "a command without a wire form");
-    }, command);
-    return out.bytes;
-}
+std::vector<std::uint8_t> encode(const Command& command);
 
 // A command back from its wire form; nullopt for anything malformed (the
 // server drops it: what comes over a transport is untrusted).
-inline std::optional<Command> decode(std::span<const std::uint8_t> bytes) {
-    if (bytes.empty()) return std::nullopt;
-    wire::In input{ bytes };
-    auto i32 = [&] { return int(input.get<std::int32_t>()); };
-    auto f32 = [&] { return input.get<float>(); };
-    auto byte = [&] { return int(input.get<std::uint8_t>()); };
-    std::optional<Command> command;
-    switch (bytes[0]) {
-        case opcode::kMove: { const float x = f32(), y = f32(); command = cmd::Move{ x, y, byte() != 0 }; break; }
-        case opcode::kLeftSkill: case opcode::kRightSkill: { const int skill = i32(); const float x = f32(), y = f32(); const int unit = i32(); command = cmd::UseSkill{ skill, x, y, unit, bytes[0] == opcode::kLeftSkill, i32() }; break; }
-        case opcode::kInteract: command = cmd::Interact{ i32() }; break;
-        case opcode::kPickup: command = cmd::Pickup{ i32() }; break;
-        case opcode::kResurrect: command = cmd::Resurrect{}; break;
-        case opcode::kSwapWeapons: command = cmd::SwapWeapons{}; break;
-        case opcode::kMercItem: command = cmd::MercItem{ i32() }; break;
-        case opcode::kButton: {
-            const auto button = input.get<std::uint16_t>();
-            if (button == 0x18) command = cmd::Transmute{};
-            else if (button == 0x13 || button == 0x14) command = cmd::StashGold{ i32(), button == 0x14 };
-            else return std::nullopt;
-            break;
-        }
-        case opcode::kStatPoint: { const int stat = i32(); command = cmd::StatPoint{ stat, i32() }; break; }
-        case opcode::kSkillPoint: command = cmd::SkillPoint{ i32() }; break;
-        case opcode::kSelectSkill: { const int skill = i32(); command = cmd::SelectSkill{ skill, byte() != 0 }; break; }
-        case opcode::kUseBelt: { const int slot = i32(); command = cmd::UseBelt{ slot, byte() != 0 }; break; }
-        case opcode::kUseItem: command = cmd::UseItem{ i32() }; break;
-        case opcode::kToCursor: command = cmd::ToCursor{ i32() }; break;
-        case opcode::kDrop: command = cmd::Drop{ i32() }; break;
-        case opcode::kToGrid: { const int panel = i32(), col = i32(); command = cmd::ToGrid{ panel, col, i32() }; break; }
-        case opcode::kToBody: command = cmd::ToBody{ i32() }; break;
-        case opcode::kToBelt: command = cmd::ToBelt{ i32() }; break;
-        case opcode::kAutoBelt: command = cmd::AutoBelt{ i32() }; break;
-        case opcode::kEquipFromBag: command = cmd::EquipFromBag{ i32() }; break;
-        case opcode::kDropGold: command = cmd::DropGold{ i32() }; break;
-        case opcode::kSocket: command = cmd::Socket{ i32() }; break;
-        case opcode::kScrollToBook: command = cmd::ScrollToBook{ i32() }; break;
-        case opcode::kNpcDeal: {
-            const int kind = byte(), npc = i32();
-            // Assigned per arm. A ternary of Command temporaries makes GCC 15
-            // warn that the variant is used uninitialized (-Werror).
-            if (kind == npc_deal::kImbue) command = cmd::Imbue{ npc, i32() };
-            else if (kind == npc_deal::kCaravan) command = cmd::Caravan{ npc };
-            else if (kind == npc_deal::kRespec) command = cmd::Respec{ npc };
-            else if (kind == npc_deal::kResurrectMerc) command = cmd::ResurrectMerc{ npc };
-            else if (kind == npc_deal::kHire) command = cmd::OpenHire{ npc };
-            else command = cmd::OpenTrade{ npc, kind == npc_deal::kGamble };
-            break;
-        }
-        case opcode::kBuy: { const int stock = i32(), tab = i32(); command = cmd::Buy{ stock, tab, byte() != 0 }; break; }
-        case opcode::kSell: command = cmd::Sell{ i32() }; break;
-        case opcode::kRepair: command = cmd::Repair{ i32() }; break;
-        case opcode::kIdentify: command = cmd::Identify{}; break;
-        case opcode::kIdentifyWith: { const int scroll = i32(); command = cmd::IdentifyWith{ scroll, i32() }; break; }
-        case opcode::kHire: command = cmd::Hire{ i32() }; break;
-        case opcode::kCloseTrade: command = cmd::CloseTrade{}; break;
-        case opcode::kRunOn: case opcode::kRunOff: command = cmd::Run{ bytes[0] == 0x53 }; break;
-        case opcode::kChat: command = cmd::Chat{ i32() }; break;
-        case opcode::kSay: command = cmd::Say{ input.str() }; break;
-        case opcode::kQuestMessage: { const int quest = i32(); command = cmd::QuestMessage{ quest, i32() }; break; }
-        case opcode::kWaypoint: { const int npc = i32(); command = cmd::Waypoint{ npc, i32() }; break; }
-        default: return std::nullopt;
-    }
-    if (!input.ok || input.offset != bytes.size()) return std::nullopt;
-    return command;
-}
+std::optional<Command> decode(std::span<const std::uint8_t> bytes);
 
 // The in-process transport (docs/design/multiplayer.md rule 3): the
 // client's commands go over as their wire form, in order, and come out
@@ -362,12 +283,7 @@ struct LocalTransport {
     std::vector<std::uint8_t> to_client;   // the World's latest View, as its wire form (replication.hpp)
     void send(const Command& command) { to_server.push_back(encode(command)); }
     // What the server has been sent since it last looked.
-    std::vector<Command> receive() {
-        std::vector<Command> out;
-        for (const auto& message : to_server) if (auto command = decode(message)) out.push_back(*command);
-        to_server.clear();
-        return out;
-    }
+    std::vector<Command> receive();
 };
 
 }  // namespace d2d::game

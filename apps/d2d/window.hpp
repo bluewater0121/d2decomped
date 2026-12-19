@@ -3,7 +3,7 @@
 #pragma once
 
 #include "common.hpp"
-#include "hw_cursor.hpp"
+#include "input/hw_cursor.hpp"
 #include "platform.hpp"
 #include "ui.hpp"
 
@@ -67,6 +67,17 @@ struct Window {
         // window appearing to freeze right after launch. Also request
         // high-DPI so the renderer picks up the true screen scale.
         SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
+#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
+        // A phone or tablet: the whole screen, no system bars (SDL's immersive
+        // mode is its fullscreen), and landscape either way up. Without the
+        // hint SDL lets a resizable (widescreen) window turn to portrait,
+        // whatever the manifest says.
+        fullscreen = true;
+        SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
+#if defined(SDL_PLATFORM_IOS)
+        SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "1");   // fullscreen alone only dims it
+#endif
         view_w = width_;
         window = SDL_CreateWindow("d2d", (window_width > 0 ? window_width : width_) * scale, height_ * scale,
                                   SDL_WINDOW_HIGH_PIXEL_DENSITY | (fullscreen ? SDL_WINDOW_FULLSCREEN : 0) | (resizable ? SDL_WINDOW_RESIZABLE : 0));
@@ -128,6 +139,7 @@ struct Window {
                                 : scale_mode == SDL_SCALEMODE_NEAREST ? CursorScaleMode::nearest
                                                                       : CursorScaleMode::pixelart;
         auto image = cursor_image(frame, pal, pixels / density, cursor_scale);
+        d2d::palette::Palette::ramp_rgba(image.rgba);                  // shown as the frame is: through the display ramp
         if (!cursor || image != cursor_points) {
             const auto surface_of = [](CursorImage& made) {
                 return SDL_CreateSurfaceFrom(made.width, made.height, SDL_PIXELFORMAT_RGBA32, made.rgba.data(), made.width * 4);
@@ -135,6 +147,7 @@ struct Window {
             SDL_Surface* base = surface_of(image);
             if (!base) return false;
             auto dense = density > 1 ? cursor_image(frame, pal, pixels, cursor_scale) : CursorImage{};
+            d2d::palette::Palette::ramp_rgba(dense.rgba);
             if (SDL_Surface* sharp = dense.width > 0 ? surface_of(dense) : nullptr) {
                 SDL_AddSurfaceAlternateImage(base, sharp);
                 SDL_DestroySurface(sharp);   // base holds its own reference

@@ -75,12 +75,22 @@ state}; then, with a Reset (row +0x10), timer 5 at frame + Reset x 1200 + 1
 | 14 | 0x583a70 | 0xa2/0x88 | stamina to max, then 10 = 2 x value, 28 = 1000; its end (`FUN_00583a40`) stamina to max again |
 | 16..22 | 0x582a00 .. 0x583410 | | magic shrines |
 
-A booster's state goes on through `FUN_00582800` -> `FUN_0056e970`: the
-shrine states 128..137 are States.txt curse = 1, which first removes any
-state list flagged 0x20, so one shrine state at a time; the same state again
-only moves its expiry (and `FUN_006270b0` sets, not adds, its stats).
-Curse resistance (stat 109) and state 57 would shorten / block it (not on
-players in Act 1).
+A booster's state goes on through `FUN_00582800` -> `FUN_0056e970` (skill
+shrine `FUN_00583bf0` calls `FUN_0056e970` directly with callback
+`FUN_00583bd0`): the shrine states 128..137 are States.txt curse = 1, so
+`FUN_0056e970` checks curse resistance (stat 109: `>= 100` refuses the
+state before touching any existing 0x20 list; positive values below 100
+shorten its duration by `FUN_00483360`, while negative values lengthen
+it) and first removes any state list flagged 0x20
+(`FUN_00625760` -> `FUN_006277e0` -> `FUN_006269f0`, invoking its removal
+callback, e.g. `FUN_00583a40` refilling stamina when a stamina shrine is
+evicted by another shrine or a monster curse), so a booster shrine and a
+monster curse are mutually exclusive on the player; the same state again
+only moves its expiry (and `FUN_006270b0` sets, not adds, its stats). For
+a stamina shrine (`FUN_00583a70`), the initial stamina refill at `0x583ac9`
+runs before `FUN_00582800`, so stamina still fills even when curse
+resistance `>= 100` refuses the boost state. Verified by
+`tools/emu/shrine_curse_slot.py` (`--mutation-check`).
 
 The client (table 0x6da8c0, 20-byte rows {fnA, fnB, overlay, overlay,
 sound}, by Code): object event 0x15 (`FUN_004bd6d0` from `FUN_00480c10`)
@@ -93,14 +103,39 @@ shrine object's own icon overlays (Overlay.txt 0x3b..0x44 and a shimmer,
 0x39 / 0x3a) on it at init (`FUN_004bd6b0`) and event 3. The player's look
 is the state's (overlay1 shrine_*, overlay2 shrine_shimmer00 / 01).
 
-d2d: `rules::shrine_boost` / `shrine_recharge` / `shrine_sound` /
+fnB runs as `fnB(ECX object, EDX the player the event names,
+FUN_00463990(id, 0); the stack argument the object's data)`. Three
+rows make client missiles (`FUN_004cd540`, a zeroed 0x5c-byte block),
+each at the level stat (12) of that player / 5, clamped 1..8, at the
+object's spot (`FUN_006488c0` / `FUN_00648900`, or the static path's
+`+0xc` / `+0x10` for types 2, 4 and 5):
+
+- storm 19, `FUN_004bd0c0`: 16 of Missiles.txt row 62 (fireball),
+  flags 3, owner the player, offsets x and y each from 5, −10, 15, −20.
+- exploding 21, `FUN_004bd220`: 6 of row 45 (explosivepotion), flags
+  0x520, owner the player, the object as `[2]`, `[9]` = 1, targets the
+  spot + (−6, 6), (−6, −6), (0, 6), (0, −6), (6, 6), (6, −6).
+- poison 22, `FUN_004bd360`: the same with row 48 (chokinggaspoition).
+
+**The combat shrine's rating** (`FUN_005839b0` -> `FUN_00583840` with
+stat 0x13 -> `FUN_00583740`), not the panel's: `FUN_00622560` (tohit +
+(dexterity - 7) x 5 + the class's ToHitFactor, CharStats +0x3c), 0 when the
+weapon in hand (`FUN_0063bef0`) is a throwing potion (ItemTypes row 0x26);
+plus that times (the weapon's mastery for Attack, `FUN_00645830`, + stat
+0x77 + Attack's ToHit, 0) / 100; plus the ToHitFactor **again** (0x583823;
+bugs.md #145). The boost's tohit is Arg0 % of that. The exchanges move
+life in whole points (`FUN_00582940`: stat 6 >> 8) and mana in 256ths
+(`FUN_005829a0`). `tools/emu/shrine_stats.py` runs all three on 2,000 cases
+(2026-11-30); `tests/test_shrine_stats.cpp` checks d2d on the same.
+
+d2d: `rules::shrine_boost` / `shrine_rating` / `shrine_recharge` / `shrine_sound` /
 `shrine_state` / `shrine_reset_frames` (shrines.hpp), `World::operate` and
 its frame (the state's end, the reset, `UnitState::says`), the state's
 overlays through `player_states`, the message drawn in ingame.cpp.
 ponytail: the timer 5 / 6 handlers aren't traced (5 taken as the reset);
 stat 162 (skill_staminapercent, 0 without the skill) left out; the shrine
-object's icon overlays (fnA) not drawn; the overhead chat's font, colour
-and height guessed.
+object's icon overlays (fnA) not drawn. The overhead box: chat.md
+"Drawing an overhead message".
 
 **Chest init** (InitFn 3, `FUN_0054fcb0`), stored in
 the object's flag byte:
@@ -138,7 +173,9 @@ the object's flag byte:
   and queues event 1 at FrameCnt1 + 1 (`objects.bin +0xdc >> 8`), which
   takes it to mode 2 (`FUN_00581490`, Mode2 1). In mode 1 it does nothing
   and queues nothing (bugs.md #52). It sets modes only: no missile, no
-  damage in this code.
+  damage in this code. The init runs as the object is made, with its room
+  (the game frame at +0xa8 then); d2d starts a fissure's clock on the
+  first frame its room is up (`World::fissure_frame`).
 - Object events go through the table at 0x6e19b0 (event 1
   `FUN_00581490`: only if the unit is still in mode 1 and has Mode2, then
   mode 1 → 2 and the footprint changes when Mode2's collision differs;
@@ -164,7 +201,8 @@ the object's flag byte:
     (`FUN_00584330` 0x58438c), 15 (`FUN_00584870` 0x584c79), 18
     (`FUN_00583ff0` 0x58403e), 29 (`FUN_005821a0` 0x58223c), 33
     (`FUN_00583e70` 0x583edb), 34 (`FUN_005846b0` 0x5846ff), 47
-    (`FUN_00581f60` 0x582068), 48 (`FUN_005869f0` 0x586a9d), 61
+    (`FUN_00581f60` 0x582068), 48 (`FUN_005869f0` 0x586a9d), 51
+    (LAB_00583f10 0x583f65), 61
     (`FUN_00582080` 0x58216c), 68 (`FUN_00586520` 0x5865a1);
   - FrameCnt1: 6, 31 (above) and 10 (`FUN_00593480` 0x593535), 42
     (`FUN_0059b970` 0x59b9ad), 45 (`FUN_005b8530` 0x5b85a3), 49
@@ -187,18 +225,77 @@ the object's flag byte:
 **Trap monsters** (`FUN_00582420`): the monster at the chest's subtile
 (`FUN_005b3090` → `FUN_005b2a00`, mode 1, flags 0x88); if that fails, the
 first spot clear of collision mask 0x3f11 (`FUN_0064e840`), then
-`FUN_005b2f20` (radius 3, mode 8). Their AIs (the server AI table at
+`FUN_005b2f20` (radius 3, mode 8).
+
+`FUN_0064e840(ECX room, EDX &{x, y}, size, mask, &out_room)`, `ret 0xc`:
+an expanding square-ring search outward from `{x, y}`. Ring `r` = 1..49
+(`d0 = -r`, `c = r`, 0x64e866..0x64e9d9; giving up once `d0` would reach
+-50: `*out_room = 0`, fails): each ring tests Y-offsets `m` then
+X-offsets `i`, both ascending over `{d0, d0+2, .., c-2}` (step 2,
+Y-outer / X-inner — 0x64e888 the Y loop, 0x64e8d3 the X one nested
+inside it), the candidate cell `{x+i, y+m}`. A Y-row's room is cached
+across its X-offsets, re-found with `FUN_00463740(room, x, y)`
+(collision.md "Box") only when `y+m` strays outside the room's rect
+from `FUN_00619730`; a row whose room comes up empty skips straight to
+the next `m`, trying no X-offsets. Each cell re-checks the X side the
+same way, then tests it: `size` `-1` reads the room's grid word
+directly (`FUN_0061a010`, `word[(y-y0)*w - x0 + x]`, same indexing as
+collision.md "Plus") and ANDs it with `mask`, a missing room/grid/words
+answering a fixed "blocked" `0x27`; any other `size` builds a `{x + i -
+(size+2)/2 .. x + i - (size+2)/2 + size + 1}`-square box
+(0x64e956..64e97f, `size` 0 giving the two cells `{x+i-1 .. x+i}`) and
+asks `FUN_0064ceb0` (collision.md "splits a rect across rooms") with it
+and `mask`. The first zero answer from either path wins: `*out_room` is
+that cell's room, `{x, y}` is left holding the candidate cell itself
+(`{x+i, y+m}` — the box path's own far corner, not its near corner,
+and not the original `{x, y}` plus a clean offset).
+The chest-trap caller (`0x582469`) passes `size` 0 and mask `0x3f11`,
+taking the box path; the function's other two callers (`0x542789`,
+`0x5a0b2a`, both unrelated to chest traps) pass `size` 1 and mask
+`0x3c01` instead — not traced further here. Run for real — `tools/emu/trap_fallback_spot.py`, which hooks
+`FUN_00463740`/`FUN_0061a010`/`FUN_0064ceb0` and checks, from the real
+call log rather than a hand-derived expected position: a clear first
+try is taken at once; with a small clear patch surrounded by every
+other cell blocked out to the ring bound, every try before the hit
+answered blocked, the hit is the one reported back, and the box it
+answered for sits inside the planted patch, not some other clear spot
+outside the blocked area entirely; a fully blocked area out to the
+ring bound reports failure with no try ever answering clear; a
+transpose pair at ring 3 (`{m, i}` of `{-1, 1}` against `{1, -1}`,
+equidistant from `{x, y}`) settles the Y-outer/X-inner order — `{-1,
+1}` wins, with exactly the 11 `FUN_0064ceb0` calls the derived nesting
+predicts (rings 1 and 2 in full, 1 + 4, then ring 3's first two rows
+before the hit, 3 + 3); and `size` 2's reported box (the `{x+i-2 ..
+x+i+1}` square) matches the derived formula too. The grid-word (`size`
+`-1`) path and `FUN_00463740`/`FUN_0061a010`/`FUN_0064ceb0` themselves
+are not re-verified here. d2d: ported (`World::trap_fallback_spot`,
+the box path only, `size` 0 — the only value the chest-trap caller
+uses) against the level's static grid and the units standing there
+(`Crowd`: the grid words carry their stamps, so one whose bit is in
+`0x3f11` refuses the box).
+Then, with a spot found (`0x582475`), `FUN_005b2f20` -> `FUN_005b2a00`
+round it: that spot and the room `FUN_0064e840` gave (ECX game, EDX
+room; stack x, y, class, mode 1, radius 3, flags 8, so its ground is
+asked, unlike the first try's 0x88). Not the monster at the spot itself:
+d2d's `make_trap_monster` calls `spawn_spot` with radius 3 there. Their AIs (the server AI table at
 0x73ca20, 16-byte rows; MonStats +0x1e is the AI, +0x56 / +0x5c / +0x62 are
-aip1..3 by difficulty) all run the same way:
+aip1..3 by difficulty) first run two frames after placement: mode 1 makes
+`FUN_00573780` queue event 2 at game frame + 2. The driver runs
+`FUN_005dd7f0` before the AI; for an evil trap this walks each player list
+(player, then that player's pets), choosing the nearest live entry under
+the default Aidist 35. The AIs then run the same way:
 
 - While there's a target within aip1 subtiles and it has acted fewer than
   aip2 times: on one think it acts (count + 1), on the next it idles
-  aip3 frames.
-- Otherwise it flags the target (0x20000 at +0xc4) and goes to mode 0,
-  death. aip2 is 1 for all four, so each trap acts **once** and is gone. A
-  player out of range when it's made gets nothing.
+  aip3 frames. The latter branch is reachable only while the count remains
+  below aip2.
+- Otherwise it flags itself (0x20000 at +0xc4: no drop) and goes to mode 0,
+  death. aip2 is 1 for these chest rows, so each trap acts **once**, then its next
+  think takes this death branch without an idle. A target outside aip1 when
+  that first think runs gets nothing.
 - Trap-Missile (77, `FUN_005fb5b0`; trap-firebolt, trap-lightning): mode 4
-  (A1) at the target, aip1 25, aip3 15. With no skill set, A1 fires the
+  (A1) at the target, aip1 25 / 30 / 32 by difficulty, aip3 15. With no
+  skill set, A1 fires the
   mode's missile (`FUN_005a7670` → `FUN_005a6d50`: `FUN_0063e6b0`, MonStats
   +0x3a MissA1) through `FUN_0056ecb0` with skill 0 at level
   **MonsterSkillBonus + 1**, or the monster's level when +0xc4 has 0x200
@@ -209,6 +306,9 @@ aip1..3 by difficulty) all run the same way:
   (`FUN_005dead0`); aip1 20, aip3 15. Monster skills are given at Sk*lvl
   (+0x198) + MonsterSkillBonus (`FUN_00573cb0` with `FUN_00573930`): level
   1 / 4 / 8 again.
+- d2d: `rules::trap_target`, `World::spring_trap` and `World::trap_think`.
+  The object event makes the implicit trap at frame 35 and the pending think
+  runs two frames later, using the player-and-pet search order above.
 - Trap-Melee (87, `FUN_005fba60`; trap-melee, an Act 3 MonPreset row, no
   chest makes it): search type 1; out of melee stand 40, in melee a step of
   its seed % 100 under aip1 an A1 at the target, else stand aip2. d2d:
@@ -245,6 +345,14 @@ type 0 then 1 on its opener, in mode 0 only) and the exploding barrel
 (`FUN_00584330` → `FUN_00584240`: type 0 on every unit of the barrel's
 room within 3 subtiles, players not in mode 0x11 and monsters not in
 mode 0xc; other barrels (class 0xb, mode 0) under 3 go off in turn):
+the walk is that one room's list (room +0x74, next +0xe8: newest
+first), so a unit just over the room's edge isn't struck, the seed's
+draws go in that order, and a barrel met in it goes off there and then
+(its blast before the rest of the list's). d2d: `World::explode` by room
+stamp, life in 256ths, the other barrels last: objects keep no stamp.
+That differs from the newest-first walk when a barrel came into the room
+after a unit in it (an object group's barrel is made after the room's
+preset monsters, and anything that walks in later is newer still).
 
 - Nothing in town (`FUN_0061ab00`) or through a wall (`FUN_00622b50`,
   mask 0x804, each unit's own footprint lifted).
@@ -268,9 +376,15 @@ mode 0xc; other barrels (class 0xb, mode 0) under 3 go off in turn):
   capped 50 for a player; fire 39 with the difficulty penalty), then
   absorb (`FUN_0057bf10`: fire 142 % / 143 flat). `FUN_0057c060` gives
   100 % for an object on a player (17 % is player on player).
-- d2d: `rules::object_blast` / `blast_taken`, `World::blast`.
-  `tools/emu/blast.py` runs game.exe's own function (helpers hooked)
-  against the port: 5000 cases, 3525 hits, every damage and seed alike.
+- d2d: `rules::object_blast` / `blast_taken` (clamped `[-100, 100]` resist
+  with 64-bit `mul_div`), `World::blast`, `take_fire_blast` (MDR before fire
+  resist, `%` absorb capped at 40%, flat absorb, heal-before-damage capped at
+  max life for `kTrapObject` and `World::soul_burn`), and `rules::area_reach`
+  (`FUN_00641890`) in `World::explode` (reading cursed monster/pet physical DR
+  and defense via `target_of` / `pet_foe`). `tools/emu/blast.py` runs
+  game.exe's own function (helpers hooked) against the port: 5000 cases, 3525
+  hits, every damage and seed alike; `tools/emu/object_blast.py` +
+  `test_object_blast` verify `FUN_00641890` and `FUN_0057c1e0` → `FUN_0057c6c0`.
 
 `tools/emu/ai_object_blast_damage.py` separately compares FUN_005df990 with
 compiled `object_blast` over 384 rolls at 100 percent damage. The fixture
@@ -281,7 +395,7 @@ stock 1.14d:
 ```sh
 mkdir -p build/ai-object-blast
 uv run --no-sync --project tools/emu python tools/emu/ai_object_blast_damage.py --cpp > build/ai-object-blast/cases.cpp
-c++ -std=c++23 -Icomponents -Icomponents/d2s -Icomponents/txt build/ai-object-blast/cases.cpp -o build/ai-object-blast/cases
+c++ -std=c++23 -Icomponents -Icomponents/d2s -Icomponents/txt build/ai-object-blast/cases.cpp build/components/rules/librules.a -o build/ai-object-blast/cases
 build/ai-object-blast/cases > build/ai-object-blast/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_object_blast_damage.py --cases build/ai-object-blast/cases.txt --exe "$GAME_EXE"
 ```
@@ -312,7 +426,7 @@ act's two marker levels at 0x6e1988: (2, 37), (41, 73), (76, 102),
 (104, 108), (109, 136). With `third = (|hi - lo| + 1) / 3`: under
 `lo + third` A, under `lo + 2 third` B, else C.
 
-In d2d: `components/rules/shrines.hpp`, `Town::operate`.
+In d2d: `components/rules/world/shrines.hpp`, `ClientSession::operate`.
 
 - Proven: the tables and branches above, read from the decompile. The
   opening (`open_container`) is emulator-checked; the traps aren't.
@@ -325,18 +439,70 @@ In d2d: `components/rules/shrines.hpp`, `Town::operate`.
   first inventory gem with a misc.txt BetterGem goes up one, else a
   chipped gem, `rand(6)`: gcw gcr gcg gcb gcy gcv), warping (20: see
   monsters.md), locked chests and keys, the empty quarter, and all eight
-  traps (`Town::spring_trap`; rules in shrines.hpp: `kTrapMissile`,
-  `kTrapLevel`, `kPoisonNova`, `trap_undead`). The trap monster isn't
-  made: its one shot leaves the chest at once. A ring's missiles strike
-  each foe once.
-- Simplified: no aip1 range check (whoever opens the chest is close);
-  chainlightning doesn't hop; trapfirebolt's fireexplode isn't spawned;
-  the fires last until a new game; trap 8's monsters stand up aware,
+  traps (`ClientSession::spring_trap`; rules in shrines.hpp: `kTrapMissile`,
+  `kTrapLevel`, `kPoisonNova`, `trap_undead`). Of the trap monster d2d
+  keeps only its unit seed (`World::make_trap_monster`: its room seed's
+  three draws at the chest's subtile, flags 0x88; a game seed step; its
+  stat init's draws), which its shots' to-hit rolls on (FUN_0057d9b0, ECX
+  the owner): its one shot leaves the chest. A ring's missiles strike
+  each foe once. The shrine rolls: gem (`FUN_00582c40`) on the player's
+  unit seed (ctx +8), the exploding and poison counts (`FUN_005830e0`,
+  `FUN_00583410`) on the shrine's own (ctx +4), warping on the monster's.
+- Simplified: the fires last until a new game; trap 8's monsters stand up aware,
   without mode 8, one step apart; the variant comes from the level's
   region rows (Levels' mon list and `FUN_006510c0` not read).
+- Traced: trap 1's chainlightning doesn't hop in game.exe either. Its hop
+  count (missile data +0x28) is set only through `FUN_0064a710`, which the
+  mode's missile path (`FUN_005a6d50`, `FUN_0056ecb0`, `FUN_0059fa30`)
+  never calls, so hit function 12 (`FUN_005aa730`, hops over 1) has none.
 - Traced but not emulator-checked: everything under "Trap monsters" and
   "Trap 8". Open: unit flag 0x200's source, `FUN_006510c0`'s variant step,
   the AI's target pick.
+
+## Trapped souls, stashes, evil urns (2026-11-30)
+
+Three objects a click sets off in mode 0 only, by the tables at 0x732d18
+(OperateFn) and 0x6e19b0 (the objects' events). A round is `FUN_00585b90`
+with EDX 0 (nothing forced) off the object's unit seed, at the area level.
+
+- **Trapped soul** (objects 380 / 381, OperateFn 48, `FUN_005869f0`;
+  ObjGroups 47 and 77, the Outer Steppes to the City of the Damned). One
+  step of the object seed % 100: under 90 a round, and mode 5 if it dropped
+  anything (else it stays in mode 0, to try again). Else mode 1, event 1 at
+  FrameCnt1 + 1 (to mode 2) and event 9 at 20 frames.
+  - Event 9 (`FUN_00585ce0`): in mode 1 again in 10 frames. In mode 2 its
+    data's byte +4 counts up: the first time (<= 1) `FUN_00581680` burns and
+    the event comes again in 25 frames; the next time a round, and if it
+    dropped anything mode 3 and the event at FrameCnt3 + 1. In mode 3, mode 4.
+    A round that drops nothing queues no more: it burns on in mode 2.
+  - The burn: every player of the soul's room (room +0x74's list) not in
+    mode 0x11, within Parm0 + 1 (2) subtiles (`FUN_006416d0`), takes a fire
+    blast (`FUN_005dfa00` type 1, "Blasts" above) on the soul's seed.
+  - InitFn 51 (LAB_005501f0) queues event 9 at 35 frames for one made in
+    mode 1 or 2; a soul has no PreOperate, so d2d makes none so.
+- **Stash** (objects 185..188, OperateFn 51, LAB_00583f10; ObjGroups 40,
+  42, 52, 64 and 69: Act 3's wilds, Travincal, sewers and dungeons). Mode 1,
+  event 1 at FrameCnt1 + 1, event 10 at Parm1 + 1 (Parm1 11, 34, 13, 33),
+  the InitFn 2 trap armed (`FUN_00582510`). Event 10 (LAB_00586850): a
+  round for whoever opened it (`FUN_00552af0` / `FUN_00552b10` keep their id).
+- **Evil urn** (object 466, OperateFn 68, `FUN_00586520`; ObjGroup 107, the
+  ice caves 113..116, 118, 119). A round first: nothing dropped, nothing
+  else happens. Else mode 1, event 1 at FrameCnt1 + 1; a step of the object
+  seed % 255 not over Parm7 (255: always) raises a pack; then its trap
+  (InitFn 3). The pack: the first of the level's region types
+  (`FUN_00547bb0`: +0x10 of them, 0x34 bytes each from +0x14) that walks
+  (`FUN_0046c140`, mode 2), through `FUN_005a43e0` with champions allowed, no
+  unit and no spot: a random spot of the urn's room (`FUN_0054dc40`), a
+  champion alone or a unique with its 3..6 minions (monsters.md).
+
+`tools/emu/clickables.py` runs the five handlers with their callees hooked,
+1,400 cases; `tests/test_clickables.cpp` checks `rules/world/clickables.hpp`
+on the same.
+
+d2d: `World::operate_clickable`, `object_events_frame`, `soul_burn`,
+`raise_pack` (world/clickables.cpp), `room_pack` (objgroups.cpp). Not ported: the obelisks (objects 80 / 90, OperateFn
+17, `FUN_00582610`), in no object group and no row of the preset tables
+(components/drlg/obj_preset.hpp).
 
 ## Magic shrines (2026-09-27)
 
@@ -351,10 +517,17 @@ indexed by Shrines.txt Code, run from `FUN_00583c70`.
   - Arg0 + rand(Arg1 − Arg0) potions (`opm` exploding / `gpm` choking gas), each with quantity 1 (stat 70), drop at the operator.
   - Then 6 missiles, 45 explosivepotion / 48 chokinggaspoition, fly at offsets (±6 / 0, ±6) at level clvl / 5.
 
-d2d: `World::operate` and `Fight::shrine_missiles`. The potions are
-friendly missiles that burst their row damage over sHitPar1 subtiles.
-ponytail: the missiles hit monsters only, the poison cloud is a single
-burst, and "everyone" means everyone within 30 cells.
+Every one of them is the operator's (the maker's params +4, `param_1[2]`:
+`FUN_0059fa30` takes only a player or monster there; +8, the shrine, is
+where it starts), so it strikes what that player's missiles strike.
+Both potion rows AlwaysExplode: their hit function runs on a monster or
+where the Range runs out. 3 (explosivepotion): the row's damage over
+sHitPar1 subtiles; 2 (chokinggaspoition, `FUN_005a9d80`): a ring of
+chokinggascloud, 16 a potion, each poisoning a monster it reaches once.
+
+d2d: `World::operate`, `Fight::shrine_missiles`, `Fight::shrine_potion_burst`
+(`test_shrine_potions`). ponytail: "everyone" means everyone within 30
+cells.
 
 ## Town portals
 
@@ -377,9 +550,57 @@ burst, and "everyone" means everyone within 30 cells.
   mode 2. The Cairn Stones' portal (object 60, `FUN_0056d130` to level 38)
   takes the same path: Tristram's twin stands by Tristram's one spawn tile
   (type 11; drlg.md "Spawn tiles and the start spot"), not at a preset.
-- **The object:** OP 15 frames at FrameDelta 200 (768 ms), then ON looping
+- **The object:** OP 15 frames at nominal FrameDelta 200, then ON looping
   (CycleAnim2); Lit1 18 / Lit2 19, (120, 120, 255); its COF's HD layer is
   transparent with draw effect 3 (additive), TR opaque. OperateRange 2.
+- **Client seed (object 59).** The sender takes the current mode at
+  `0x57204a`. The cast side starts in OP (`0x56d259`), its town twin in
+  ON (`0x56d104`). Packet 0x51 carries no seed. The handler at `0x45cbd0` calls
+  `FUN_00466300` and `FUN_00465fd0` advances the room1 pair at +0x6c
+  once. Its new low word and 666 start the unit's own stream. Each step
+  is low × 0x6ac690c5 + high, split into low and high 32-bit words.
+  `FUN_004bc720` calls `FUN_00624390` at 0x4bc7e1. With Sync 0 the
+  first mode gets 188 + (next low % 25). `FUN_004bcbb0` tests the counter
+  before adding the delta. On the tick after reaching frame 14, the
+  transition at 0x4bcc97 draws again. An assignment already in ON uses
+  only the first roll. The looping frames consume no further rolls.
+  Run `uv run python portal_seed.py` from tools/emu with 1.14d data.
+  From room {1, 666} the first unit seed is {0x6ac6935f, 666}, OP 210,
+  ON 193 on tick 19. A direct ON assignment instead gets 210.
+  d2d keeps these rates across snapshots. Its view has no server mode
+  byte, so a newly seen field end uses its nominal age to infer OP or ON.
+  The room stream depends on client unit arrival order (units.md), which
+  can differ from d2d's order, especially in the camp without placed-unit draws.
+  For deterministic runs set `D2D_PORTAL_RECORD` to a fresh file path.
+  The client appends one line per assignment, including re-entry. On a
+  separate run set only `D2D_PORTAL_REPLAY` to that file. Keep the same
+  map, positions and portal assignment order. Missing, malformed or mismatched
+  assignments stop playback. A shorter run can leave unused rows.
+  The space-separated columns are `TP1 mapSeed level slot x y mode
+  unitLowHex`. Time starts at the local assignment tick. Mode 1 starts
+  opening and 2 starts open. The final word is the unit's initial +0x28
+  seed in hex. Replay still advances the local room once per new portal.
+
+  To use original room captures, keep the matching d2d identity
+  columns, use the actual 0x51 mode and replace the last word with both
+  pre-assignment room words (+0x6c, +0x70) in hex. Change TP1 to ROOM1.
+  For example, `ROOM1 3 2 0 2 3 1 1 29a` gives
+  `TP1 3 2 0 2 3 1 6ac6935f` via
+  `uv run python portal_seed.py --rooms rooms.txt > portals.txt`.
+  This runs the original handler on each supplied state. Recording d2d
+  alone preserves its inferred values and cannot recover missing game history.
+  To measure prior draws, set only `D2D_PORTAL_HISTORY` to a fresh path.
+  Each RNG1 line contains the same map, level, slot, position and mode,
+  followed by the room index and four hex words (unit low, room start,
+  room low and high after assignment). Run
+  `python tools/portal_history.py history.txt --draws draws.csv > rooms.txt`
+  then convert rooms.txt as above. Each CSV group starts at the room's
+  initial state (start, 666) and lists each successive state through
+  the portal draw. Separate groups can overlap. Do not sum their counts.
+  The first full pair match within --limit (default one million) determines
+  the draw number. Missing room state or a failed match stops conversion.
+  This recovers the room sequence for the recorded client. It cannot
+  identify earlier consumers or recover a different client's unseen draws.
 - **Going through** (OperateFn 15, `FUN_00584870`): out by the linked portal.
   Refused within 5 s of the player's hostility time (player data +0x160; not
   in single player) and to other parties' portals. Arriving at the portal
@@ -388,7 +609,7 @@ burst, and "everyone" means everyone within 30 cells.
   else's keeps it, as does a red portal (0x3c).
 
 d2d: `World::read_portal` / `open_portal_at` / `use_portal` (server.hpp),
-the View's `portals`, drawn and lit as object 59 (town.hpp `view_units`,
+the View's `portals`, drawn and lit as object 59 (session.hpp `view_units`,
 `frame_light`); the client names them -2000 - which for Interact.
 ponytail: the caster-side spot is the nearest free 0.6 cells south of the
 player, not game.exe's search; hover names are the destination level's
@@ -457,11 +678,19 @@ LCG step is `s = s * 0x6ac690c5 + high`, standard drlg step):
 | 2 | 00552b50 | |
 | 3 | 00551470 | |
 | 4 | 00551850 | |
-| 5 | 00551c00 | |
+| 5 | 00551c00 | scatter populate: rect spots, walk to a free one (objgroup-scatter-populate.md) |
 | 6 | 00551690 | |
-| 7 | 00551200 | |
+| 7 | 00551200 | CorpseOnStick 0x39 or 0x3a (the object seed's low bit) at the points of one of 4 layouts: (dx, dy) lists at 0x731d9c (6), 0x731dd0 (5), 0x731dfc (5), 0x731e28 (7), paired with their counts at 0x731eb4; the file's counts are 0 and LAB_006caf30 copies them in at startup from the word after each list |
 | 8 | 005516c0 | |
 | 9 | 00551580 | |
+
+`tools/emu/population_entered.py` checks the population end to end: every
+level but the towns, seeds 1-2, Normal, each on a fresh boot, game.exe's
+object groups, their drops, monsters and collision against d2d's
+`drlg-dump` (`diff_drlg.compare`), with a code hook on each ported
+population function in its `ENTERED` table; each must be entered outside
+the table load and every run must match. It shows equal end results for
+those seeds, not each body step by step.
 
 Each PopulateFn draws from the **object seed** (game+0x10f0, `objrgn.cpp`,
 FUN_00546c60) — not the room seed — to pick a subtile and place the unit
@@ -530,16 +759,27 @@ Findings along the way:
   own column, not a count of the layers present.
 - Blood Raven's and the flying scimitar's oninit MonEquip items
   (FUN_005d6b60, skills.md "Summons"): one own-seed roll a row, then two
-  game-seed steps for each item made (`FUN_00559ce0`).
+  game-seed steps for each item made (`FUN_00559ce0`). Made with the
+  monster (FUN_00573cb0, oninit), so every stat the items carry is the
+  unit's (FUN_00625480 sums the lists): resistances, max life and its
+  percent, the attack rating and its percent, elemental damage on each
+  blow, poison. A boss's life scaling (FUN_005a0d20, from hpmultiply and
+  the champion kinds) then reads the whole max life (FUN_00625d10), the
+  items' share in it, writes it back scaled as the base stat 7, and the
+  items' list still adds on top. d2d: `wear_gear_stats`, `boss_life_fine`.
 - A MonPlace champion (FUN_0054e1e0): the leader and its MonStats party
   (FUN_005b2830), one unused own roll (FUN_005a48c0 -> FUN_005a0c00),
   then own(3) + 1 more champions at radius 4, each with its own party.
 - Gold piles (InitFn 28, FUN_0054f8c0 -> FUN_00559300): the spot nearest
   (x + 2, y + 3) clear of 0x3e01 whose walk back to the pile's try is
   clear of 0x801 (FUN_0064dea0 -> FUN_0066a670). The walk steps by
-  `data\global\expfield.d2` (FUN_0066a2a0 loads it: a 10-byte header,
-  then 256 x 256 directions 0..7 toward the centre, 8 at it; dx/dy tables
+  `data\global\expfield.d2` (FUN_0066a700 reads it into FUN_0066a2b0: a
+  10-byte header, width at +2 and height at +6, then 256 x 256 directions 0..7 toward the centre, 8 at it; dx/dy tables
   at 0x749780 / 0x7497a4).
+  Each pile is item `gld ` (0x20646c67, cached at 0x88c6f8) made by
+  FUN_00558d90 at ilvl the area level (less 1 above 1), its coins the
+  first draw on its unit seed (rules::gold_amount). d2d: ObjectRooms::piles,
+  then World::drop_new_gold puts them on the floor.
 - An object's footprint takes its start mode's HasCollision, and that
   mode is ON only when preoperated. A lit Mode2 doesn't count: Tristram's
   bodies (239) start NU and block.
@@ -630,11 +870,38 @@ from Selectable2 and its light at Lit2 (`FUN_004bc580`, Red/Green/Blue),
 and its footprint off (`FUN_00623830`) when HasCollision1 is set and
 HasCollision2 isn't. Object 0xbd steps 2 → 3 → 4 the same way.
 
+A door's end is `FUN_004bca90` (ESI the object; called at `0x4bcb44`):
+mode 1 (opening) → 2, its footprint off (`FUN_00623830`), the counter at
+Start2 (+0x12b); mode 3 (closing) → 0, the counter at Start0 (+0x129);
+then `FUN_00470610(object, 0)`, the mode set `FUN_00624390` and the
+selectable bit (+0xc4 bit 1) from Selectable[mode] (+0xc4 + mode). Any
+other mode is the internal error, line 0x11f.
+
+A new mode from the server (S->C object mode, `FUN_004bcf60` →
+`FUN_004bcde0`, EDI the mode, below 8 or line 0x210; ESI the object; a
+stack flag): 0 while in mode 2 with FrameCnt3 (+0xe4) not 0x100 plays the
+close instead (mode 3, `FUN_00624690(object, 3)`, counter at Start0, not
+selectable, footprint back on through `FUN_00620bb0` / `FUN_00620a70` at
+its x, y); 2 while in mode 0 with FrameCnt1 (+0xdc) not 0x100 plays the
+open (mode 1, not selectable, counter at Start2). Any other: the
+selectable bit from the flag; when the mode changes, entering 2, 4 or 5
+from a mode not among them takes the footprint off and entering 0 from
+another puts it back; `FUN_00624690(object, mode)`, `FUN_00470610`, the
+counter at Start[mode]. Last, unit flag 0x20 (+0xc4) is set when
+BlocksLight[mode] (+0x118 + mode, field table in `FUN_0063f690`) is 0,
+cleared otherwise.
+
 d2d: `Npc::frame_delta`, `object_elapsed` (world_view.cpp) runs the
 counter; `World`'s operated objects go ON at the earlier applicable client
-counter or operate-function-specific server event (`object_op_ticks`, world/tick.cpp), with ON's footprint; the drawn unit takes
-ON's selectable bit and light from its mode. Not ported: the rate's roll (no client unit seed), OrderFlag2
-and Parm7.
+counter or operate-function-specific server event (`object_op_ticks`, world/tick.cpp; the quest portals their
+InitFns put in mode 1, 563 / 565 / 566 / 569, at the client counter alone: `slime_doors_on`), with ON's footprint
+(one on a level with no player swaps its footprint at that time too: the
+server's event runs while its room is up, and d2d's rooms stay up); the drawn unit takes
+ON's selectable bit and light from its mode. `Npc::client_seed` is separate
+from the server unit seed and advances once when the object's mode changes;
+the renderer and `object_op_ticks` cache and share that mode's roll. Its first
+seed is its room's client stream stepped once (`FUN_00465fd0`; units.md
+"Client unit initialization"). Not ported: OrderFlag2 and Parm7.
 
 23 object layers have a DCC shorter than their COF (the Tree of Inifuss:
 COF and AnimData 2 frames, DCC 1, FrameCnt0 1); FrameCnt keeps most of
@@ -648,6 +915,48 @@ magic shrine `qo` (1 frame of 13), the jungle shrines' glows `jy` / `js`
 (8 of 13) and `jr` opening (1 of 13), the Baal temple magic shrine `5h`
 (13 of 20). d2d draws nothing there too, also where the frame is past
 the COF's own frames (`render_world`).
+
+## A door under the cursor (C->S 0x3d)
+
+The client's cursor unit set (`FUN_00466de0`, EAX the unit) runs each
+frame the pick keeps a unit (cursor-units.md). For an object whose IsDoor
+holds (`FUN_00621a70`: Objects.txt +0x13a), not in mode 4, it sends C->S
+0x3d {u32 the object's id} (`FUN_00478680`, CL 0x3d, EDX the id) when the
+client unit's +0xd4 is more than 500 ms back (unsigned; `JBE 0x1f4` at
+0x466f49), logs "msg at %d" (OutputDebugStringA) and stamps +0xd4. So a
+door under a still cursor is sent about twice a second. `+0xd4` here is
+the client's own unit, not the server's.
+
+On the host, 0x3d's handler `FUN_0054bf10` (size 5, else 3) runs
+`FUN_00548f80` with range 10: the object by id (none: 1), the player's and
+the object's act (`FUN_006427f0` of their levels; different: 2), then
+`FUN_00548ef0` (EAX the player, EBX the range, stack the object's x and y
+words): |dx| and |dy| (each made positive by NEG, signed compare) at most
+the range, else 1. Only 0 goes on, to `FUN_005845d0`: the object by id
+(`FUN_00552f60`, none is fatal 0xd37), its room, place and size, then in
+modes 0, 2 and 5 the doorway test `FUN_0064d800(room, x, y, SizeX, SizeY,
+0x8180)` (collision.md), read as a short. Mode 2 with it taken goes to 5,
+mode 5 with it clear back to 2 (`FUN_00624690`: the mode, its animation
+from the start, the unit marked for update); mode 0 throws the answer
+away. Unlike the click (`FUN_00581d40`) there is no 500 ms gate, +0xd4
+isn't stamped and the footprint isn't moved (`FUN_00623830` /
+`FUN_00620a70`). The handler doesn't check IsDoor: the client sends 0x3d
+only for doors.
+
+So an open door with someone in its doorway shows S3 (mode 5) while a
+player's cursor is on it, and goes back to ON once the doorway is clear,
+without a click. A click on a door in 5 with the doorway still taken does
+nothing (`door_mode`).
+
+d2d: `rules::door_hover_sends`, `rules::in_square_reach`,
+`rules::door_hover_mode` (shrines.cpp). Verified: `tools/emu/door_hover.py`
+runs all three on stock game.exe (`test_door_hover` on the frozen cases prints their count).
+The client sends `cmd::DoorHover` from the frame's hovered object
+(session/draw.cpp, `door_hover_sent` per door); a joined game sends 0x3d
+for the host's object. `World::door_hover` takes IsDoor objects only (d2d
+keeps their modes in `doors`); the hover's change restarts the animation
+(`Door::hovered`) but not `Door::when`. Its doorway is `World::doorway`, the
+click's (`test_door_hover_world`).
 
 
 ## Traced by oracle: region data and ObjMode handlers (game.exe 1.14d)
@@ -774,3 +1083,29 @@ region, region +0x1110 = pending list, +0x1c of game = allocator pool):
 - 0x585ce0 (ECX game, EDX unit; void): object event 9. Mode 1: re-queue in 10 frames. Mode 2:
   counter byte data +4 += 1; <= 1: `0x58_1680`, re-queue in 0x19 frames; else the drop
   `0x58_5B90`, on success mode 3 and a re-queue; mode 3: mode 4.
+
+### ClientFn handlers (table 0x7277f0)
+
+`FUN_004bdee0` dispatches the object's `+0x1b4` byte through the 19-entry
+table at `0x7277f0` (function-ids.md); entry 0 is 0 and five more addresses
+sit inside other rows' ranges. Eleven handlers had no name, no doc row and
+no oracle. Each one arrives fastcall on the object in `ECX`, answers in `AL`,
+keep their state in `+0x10`, their 64-bit seed in `+0x20`/`+0x24`, their
+stamp in `+0xd4`, their compare word in `+0x44` and their handle in `+0xc`,
+and drive the mode pair `FUN_00624690(object, word)` then
+`FUN_00470610(object, word)`. Each row names the handler and what its body
+does; `tools/emu/<name>.py` is the oracle.
+
+| ClientFn | Handler | Name | Reading | Oracle |
+|---|---|---|---|---|
+| 1 | `FUN_004bdb90` | `clientfn_answer_one` | `MOV AL,1; RET`: no read, no call, no write | `clientfn_answer_one.py` |
+| 2 | `FUN_004bd730` | `clientfn_seed_start` | one seed advance behind the one-shot `+0xc8`, stamp `seed & 0x3f`, state 1 plus the mode call when the stamp's low six bits are clear, `+0xd4 += 1`, and in state 2 a second advance adds `seed & 0x3f` and returns to state 0 | `clientfn_seed_start.py` |
+| 3 | `FUN_004bd7c0` | `clientfn_seed_start_reset` | the same body, then `FUN_004cb460(object)` on each of its paths | `clientfn_seed_start_reset.py` |
+| 4 | `FUN_004bd860` | `clientfn_phase_draw` | past the stamp, a draw in `[0x1b58, 0x2ee0)`, the record's `+0x12e` into `+0x44`, the pair with 3 then 0; in state 3, `+0x44` against `record->+0xe4 - 0x100` (signed) copies `+0x129` and calls the pair with 0, then the state reset | `clientfn_phase_draw.py` |
+| 5 | `FUN_004bd900` | `clientfn_phase_bits` | past the stamp, a draw in `[0x59d8, 0x80e8)`, the record's `+0x12e` into `+0x44`, then a second seed advance whose low bit picks the pair word (3 or 4); in states 3 and 4, `+0x44` against `record->+0xd8 + state*4 - 0x100` (signed) copies `+0x129` and calls the pair with 0, then the state reset | `clientfn_phase_bits.py` |
+| 6 | `FUN_004bd9c0` | `clientfn_phase_gap` | the same shape with `[0x4e20, 0x7530)`, the pair word fixed at 3, no second draw, and the tail test an equality from state 3 up | `clientfn_phase_gap.py` |
+| 7 | `FUN_004bda60` | `clientfn_rearm_10s` | state 0 past the stamp re-arms at `time + 0x2710` with the record's `+0x12a` in `+0x44` and the pair (1, 0); later states draw in `[0x1194, 0x1d4c)` and call the pair with 0 | `clientfn_rearm_10s.py` |
+| 9 | `FUN_004bdba0` | `clientfn_elapsed_gate` | a zero stamp or a gap of `0x3e8` ms or less answers 1; past that, the distance `FUN_006416d0(object, player)` above `0x19` calls `FUN_00465f00(object->+0xc, 2)` and answers 0 | `clientfn_elapsed_gate.py` |
+| 10 | `FUN_004bdb00` | `clientfn_rearm_3s` | the same body as ClientFn 7 with `time + 0xbb8` and `[0x9c4, 0x1d4c)` | `clientfn_rearm_3s.py` |
+| 13 | `FUN_004bdc10` | `clientfn_release_object` | five gates (a busy state, a null client player, the two `0x4b32d0(0x27, 0/4)` handles, and a `0x6416d0` distance of 0x19 or more), then the player's `+0x2c` freed, `0x481030(0x13, player, 2, handle, 0)` and the pair with 2 | `clientfn_release_object.py` |
+| 16 | `FUN_004bde00` | `clientfn_compare_advance` | in state 1 only, `+0x44` equal to the record's `+0x12a` shifted into the high byte moves the object to state 2, clears `+0x44` and calls the pair (0, then the mode call) | `clientfn_compare_advance.py` |

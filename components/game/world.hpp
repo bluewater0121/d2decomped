@@ -8,7 +8,7 @@
 // net-host.md's section 1.
 #pragma once
 
-#include "ai.hpp"
+#include "ai/units.hpp"
 #include "character.hpp"
 #include "character_store.hpp"
 #include "cues.hpp"
@@ -18,12 +18,19 @@
 #include "loot.hpp"
 #include "protocol.hpp"
 
+#include <click_spot.hpp>
 #include <d2s.hpp>
 #include <d2s_items.hpp>
+#include <drops.hpp>
+#include <hire.hpp>
+#include <hostile_toggle.hpp>
 #include <level_ids.hpp>
 #include <light.hpp>
 #include <monsters.hpp>
+#include <npc_talkers.hpp>
 #include <object_ids.hpp>
+#include <overlays.hpp>
+#include <player_relations.hpp>
 #include <quest_clock.hpp>
 #include <quests.hpp>
 #include <quests_act3.hpp>
@@ -32,6 +39,7 @@
 #include <rules.hpp>
 #include <sequences.hpp>
 #include <shake.hpp>
+#include <vendor.hpp>
 
 #include <algorithm>
 #include <array>
@@ -67,8 +75,10 @@ int object_op_ticks(const Npc& npc);
 // What the server tells the client (the S -> C side, network.md).
 namespace ev {
 // The player's level changed (`from`): a crossing or warp (`keep_map`:
-// the automap stays open) or a respawn.
-struct LevelChanged { const Level* from = nullptr; bool keep_map = false; };
+// the automap stays open) or a respawn. `warp`: put there at once, as the
+// host's S->C 0x15 with flag 1 (FUN_00554ea0's 0x10000), not a walk over an edge.
+// warp_skill: the player's current skill (skill list +0x10) has Skills.txt warp, which skips the warp's fade.
+struct LevelChanged { const Level* from = nullptr; bool keep_map = false; bool warp = false; bool warp_skill = false; };
 // The player put somewhere at once in its level (a Teleport, Dragon Flight:
 // FUN_00554ea0's flag 0x10000, the host's S->C 0x15).
 struct Reassigned {};
@@ -86,57 +96,86 @@ struct OpenUI { enum Kind { stash, waypoint, talk, trade, hire } kind = stash; i
 // 127): the speech box plays it, and the client answers it heard.
 struct Speech { int npc = -1; int string = 0; };
 // A quest's log state sent again (S->C 0x5d, no flags): the Quest Log button.
-struct QuestNews { int quest = 0; };
+struct QuestNews { int quest = 0; int state = -1; };   // S->C 0x5d's quest and state byte (the record's log); -1 the View's
 // A quest's music sequence (rules::QuestMusic): the level's song fades out
 // now, `sound` plays `jingle_ms` on, the song comes back `back_ms` on (from
 // its Block 1 cue with `from_block`); 0 / 0: the sound at once, the song on.
 struct MusicCue { int sound = 0; int jingle_ms = 0, back_ms = 0; bool from_block = false; };
-// A store buy or sale the server refused (S->C 0x2a's result, rules::Trade).
-struct TradeRefused { d2d::rules::Trade result = d2d::rules::Trade::no_gold; };
+// A store buy or sale the server refused, or a merc resurrect's answer (S->C 0x2a's
+// result, rules::Trade); `npc` the resurrect's NPC (-1: the store's).
+struct TradeResult { d2d::rules::Trade result = d2d::rules::Trade::no_gold; int npc = -1; };
 // The ambient's dip to black starts (FUN_0046ae50, rules::AmbientDip): its
 // frames and the level it's for.
 struct AmbientDip { int fade_in = 0, hold = 0, back = 0, level = 0; };
-// An NPC's service on the item in hand answered (S->C 0x58 {npc, 6 done /
-// 7 refused}, FUN_00579d60): the client shuts its item panel.
-struct ServiceResult { int npc = -1; bool done = false; };
+// The item panel (S->C 0x58 {unit, kind}, FUN_004c0550): 0 an object's
+// opens (the orifice, FUN_0059dc70); for an open one 1 shuts it, 4 takes
+// the wait box down, 5 the item's gone in (FUN_005852e0), 6 an NPC's
+// service done / 7 refused (FUN_00579d60).
+struct ServiceResult { int npc = -1; int kind = 1; };
+// The Cairn Stones' order, each stone 0..4 (StoneAlpha..StoneLambda), for
+// the deciphered scroll (S->C 0x50 subtype 4, FUN_00593cb0).
+struct StoneOrder { std::array<int, 5> order{}; };
 // A line for everyone in the game, wherever they are (a LAN game's chat
-// and news): typed chat, who joined or left, who was slain.
-struct Message { enum Kind : std::uint8_t { chat, joined, left, slain } kind = chat; std::string name, text; };
+// and news): typed chat, who joined or left, who was slain; or for one
+// player, a party line (S->C 0x5a event 7, FUN_005a5690: `sub` its type,
+// FUN_0049e8f0's table; `name` the player it names) or the hostility
+// cooldown notice (S->C 0x5a event 0x10, FUN_00566d90).
+// speaker: a chat line's player id on the host (World::hand_out_announced), not on the wire.
+struct Message { enum Kind : std::uint8_t { chat, joined, left, slain, party, hostile_cooldown } kind = chat; std::string name, text; int sub = 0, speaker = -1; };
+// A unique event (S->C 0x89 {event}, FUN_00545760 to every client): the
+// client's quest event table 0x7129d8 runs it; 3, the staff in the orifice
+// (FUN_0059dd80): its light show (0x46b100).
+struct UniqueEvent { int event = 0; };
+// An item's use cursor (S->C 0x3f, FUN_005be130: books.txt pSpell 1's first step): an Identify scroll or tome
+// read through its skill; the client picks the item to identify with it (C->S 0x27, FUN_005be230).
+struct UseCursor { int item = -1; };
 }  // namespace ev
-using Event = std::variant<ev::LevelChanged, ev::Reassigned, ev::Lightning, ev::QuestQuake, ev::OpenUI, ev::Speech, ev::QuestNews, ev::MusicCue, ev::TradeRefused, ev::AmbientDip, ev::ServiceResult, ev::Message>;
+using Event = std::variant<ev::LevelChanged, ev::Reassigned, ev::Lightning, ev::QuestQuake, ev::OpenUI, ev::Speech, ev::QuestNews, ev::MusicCue, ev::TradeResult, ev::AmbientDip, ev::ServiceResult, ev::Message, ev::StoneOrder, ev::UniqueEvent, ev::UseCursor>;
 
 // What a client is told after each tick (the S -> C side, network.md):
-// everything it draws and clicks on. In-process these are copies; a TCP
-// transport sends them as bytes.
-// ponytail: monsters go whole (the fields a client needs aren't picked yet);
-// the character (cc), the store and the item in hand are still shared with
-// the World; levels are pointers into the shared GameData (the same on every
-// machine, from the map seed). Waits for networking.
+// everything it draws and clicks on. In-process these are copies; a LAN
+// host sends them as bytes (encode_view, replication.cpp): a monster's
+// look and state only (wire::monster_look / monster_state); the character
+// in sections: its header (5), its stats and skills (7), and one for its
+// items, the item in hand and the store (6), resent whole when any of them
+// changes. Levels are pointers into the shared GameData: the map seed gives
+// every machine the same map, but a joiner's rooms (and so its NPC lists)
+// may come up otherwise (npc_keys).
 struct View {
     const Level* level = nullptr;
     UnitState player;
+    float path_target_x = 0, path_target_y = 0;  // player's path +0x10 / +0x12 (SP1), for FUN_006238c0's facing
     bool running = false, dead = false;
     bool poisoned = false;                 // a monster's poison on the player (the life globe's green, state 2)
     bool chilled = false;                  // a monster's cold on the player (state 11, its blue)
     bool stamina_blue = false;             // a stambarblue state on the player (staminapot, shrine_stamina): the stamina bar full and blue (FUN_004975b0)
     bool stamina_shrine = false;           // state 0x88 (shrine_stamina) on it: the stamina text blue too
+    bool uninterruptable = false;          // state 0x36 on it (Fight::uninterruptable: a whirl, a leap): the grid's items red
     // With a healthpot / manapot (state 100 / 0x6a) on the player: the
     // client's stat 0x4a / 0x1a, the percent of the max at the potion's end
     // plus the gear's regen, for the globes' preview (FUN_00496f80 /
     // FUN_00497110; rules::life_end_percent); 0 without.
     int life_preview = 0, mana_preview = 0;
     int curse = -1;                        // a monster's curse on the player (Fight::curses): its skill, -1 none
-    int flash_overlay = -1;                // a one-shot overlay on the player (Fight::flash_overlay: an Overlay.txt row), from flash_at
-    std::uint32_t flash_at = 0;
+    d2d::rules::OneShots one_shots;        // the player's one-shot overlays (Hero::one_shots)
     bool stunned = false;                  // a monster's Smite on the player (state 21)
     int pmode = -1;                        // Fight::pmode: A1, GH, BL, DT, DD ... (-1 none)
     float prate = 1.f;
+    // A get-hit as the client draws it (FUN_00463390): the server's end, a knockback slide (drawn GH, not stepped), the FHR.
+    std::uint32_t pmode_until = 0;
+    bool knocked = false;
+    int fhr = 0;
     int walk_percent = 100;                // a walk's / run's % (World::walk_percent): its animation's rate
+    bool hostile_to_us = false;            // a player in the game hostile to ours (relation bit 8 their way: FUN_0047a560's roster walk)
+    int armor_pool = 0, armor_max = 0;    // Bone / Cyclone Armor's stats 0x84 / 0x85 (256ths): its layers' tier (rules::ArmorOverlays)
+    int stance_rate = 100;                 // a stand's (NU, TN) animation %: Hero::other_rate, 15..175 (FUN_00623f50)
     std::vector<d2d::rules::SeqFrame> seq;   // an SQ skill's frames while it plays
     std::uint32_t seq_frame_ms = 40;
     bool seq_loop = false;
     GameData::Appearance gfx{};               // what the character wears
-    struct Merc { UnitState unit; const Npc* npc = nullptr; std::string_view mode; int fhr = 0; int flash_overlay = -1; std::uint32_t flash_at = 0; };   // fhr: its faster hit recovery (merc_fighter), for its get-hit's drawn frame
+    // fhr: its faster hit recovery (merc_fighter), for its get-hit's drawn frame; states: its aura states (Fight::aura_states_on)
+    // id: its Monster::id; type: its MonStats row (the client's searches, input.cpp)
+    struct Merc { UnitState unit; const Npc* npc = nullptr; std::string_view mode; int fhr = 0; d2d::rules::OneShots one_shots; std::vector<std::string_view> states; int id = -1, type = -1; };
     std::optional<Merc> merc;
     // The Hireling screen's numbers (FUN_0048a990): level, experience and the
     // next level's, strength, dexterity, damage, defense, the resistances
@@ -148,12 +187,20 @@ struct View {
     };
     std::optional<MercSheet> merc_sheet;
     // pettype: its skill's Skills.txt pettype (PetType.txt row); life: percent.
-    struct Pet { Npc npc; UnitState unit; std::string_view mode; std::string_view pettype; int life = 100; int flash_overlay = -1; std::uint32_t flash_at = 0; int fhr = 0; };   // fhr: a party merc's (its items', merc_gear), for its get-hit
+    struct Pet { Npc npc; UnitState unit; std::string_view mode; std::string_view pettype; int life = 100; d2d::rules::OneShots one_shots; int fhr = 0;
+                 std::vector<std::string_view> states; int id = -1; std::uint32_t owner = 0; int type = -1; };   // fhr: a party merc's (its items', merc_gear), for its get-hit; states: its own aura's and the friendly auras' over it; id: its Monster::id (a merc's may be -1); owner: its player's id; type: its MonStats row
     std::vector<Pet> pets;                 // the player's summons on this level
     std::vector<Pet> party_pets;           // the other players' mercs ("hireable") and summons on it (local co-op; life unused)
     std::vector<Monster> monsters;         // the level's
-    struct Shot { const GameData::MissileInfo* info = nullptr; float x = 0, y = 0; int dir = 0; std::uint32_t born = 0; int sound = 0; int anim_rate = 0; };
+    // motion_z: in pixels, negative up (gfx.md "The motion record": draw z = -z); a client spark's (client_sparks.hpp).
+    struct Shot { const GameData::MissileInfo* info = nullptr; float x = 0, y = 0; int dir = 0; std::uint32_t born = 0; int sound = 0; int anim_rate = 0; int motion_z = 0;
+                  std::uint32_t dies = 0;      // when its Range runs out (a ground fire's frames left, rules::ground_fire_frame), 0 unknown
+                  std::optional<d2d::rules::Rng> client_seed;   // its client unit's seed as made (Missile::client_seed), none yet
+                  d2d::rules::MotionRecord motion;              // its motion record as launched (Missile::motion)
+                  int light = -1;                               // its light radius now (Missile::light), -1 its row's
+                  std::uint32_t host_born = 0; };               // `born` as the host stamped it: a LAN joiner moves `born`, not this
     std::vector<Shot> missiles;
+    std::uint32_t clock_ms = 0;            // the host's World clock the missiles' born / dies are on (a LAN joiner moves them onto its own)
     int attack = -1, attack_skill = 0;     // the monster the player's attacking (unit id), with what
     std::vector<Loot::GroundItem> ground;  // the level's floor
     struct Fire { float x, y; const Npc* npc; std::uint32_t born = 0; };   // born: its mode's start (0: from the clock)
@@ -161,7 +208,18 @@ struct View {
     // The player's town portal where they stand (which 0: where it was cast,
     // 1: its twin in town), leading to level `to`.
     // closed_ms: an object 189's mode 4 (rules::CainQuest::portal_mode), 0 not due.
-    struct Portal { float x = 0, y = 0; int destination = 0; std::uint32_t born = 0; int which = 0; std::uint32_t closed_ms = 0; };
+    struct Portal {
+        float x = 0, y = 0;
+        int destination = 0;
+        std::uint32_t born = 0;
+        int which = 0;
+        std::uint32_t closed_ms = 0;
+        // Client only, never sent. A new assignment starts its own animation.
+        struct Animation {
+            std::uint32_t start = 0, opening_ms = 0;
+            std::uint16_t opening = 0, open = 0;
+        } animation{};
+    };
     std::vector<Portal> portals;
     // The player's corpses where they stand: their look when they fell.
     struct Corpse { float x = 0, y = 0; int dir = 0; GameData::Appearance gfx{}; int which = 0; };
@@ -169,8 +227,16 @@ struct View {
     // A joined game's other players (a game.exe host's 0x59 / 0x0f): not
     // replicated, the client sets them after each View (apps/d2d netgame).
     struct OtherPlayer { UnitState unit; int cls = 0; std::string name; std::uint32_t id = 0; GameData::Appearance gfx{}; int mode = -1; bool running = false;
-                        std::vector<std::string_view> states; bool ghost = false; int walk_percent = 100; int flash_overlay = -1; std::uint32_t flash_at = 0; };   // id: the host's unit; mode: an act, -1 walk / stand; states: the host's on it (States.txt names); ghost: local co-op's dead; walk_percent: as View's (a joined game's: its class's run or walk and chill, no FRW); flash: as View's
+                        std::vector<std::string_view> states; bool ghost = false, hostile = false, dead = false; int walk_percent = 100; d2d::rules::OneShots one_shots; };   // id: the host's unit; mode: an act, -1 walk / stand; states: the host's on it (States.txt names); ghost: local co-op's dead; hostile: relation flag 8 from this client; dead: a joined game's, dying or dead on the host (0x0d command 8 / 9; not replicated); walk_percent: as View's (a joined game's: its class's run or walk and chill, no FRW); flash: as View's
     std::vector<OtherPlayer> others;
+    // The Party screen's roster: every other player in the game, on any level, as game.exe's
+    // client keeps them (S->C 0x5b, 0x8b, 0x8c, 0x8d; party.md "The roster"): the party button's
+    // state toward them (0x8b), our relation flags toward them (0x8c: 1 loot, 2 not heard, 4
+    // squelched, 8 hostile), and a party member's level and life % (0x7f goes to the party alone,
+    // FUN_005406a0), for the portraits.
+    struct RosterRow { std::uint32_t id = 0; std::string name; int cls = 0, level = 0, party = -1, area = 0, button = 0, life = 100; std::uint32_t flags = 0; };
+    std::vector<RosterRow> roster;
+    int party = -1;                        // our own party (-1 none)
     // Local co-op's death (docs/design/local-coop.md): the screen's player a
     // ghost; everyone dead (the death screen, Esc back to town); the bodies
     // on the level (a player's id, what they wore, the Resurrect channel's
@@ -184,13 +250,18 @@ struct View {
     // Who each npc_states entry is: the host's Level::npcs in its order (the
     // level's, then each nearby level's). A machine drawing another's game
     // (a LAN joiner) lays its own lists out as these say: its rooms came up
-    // in another order, or not at all (Town::lan_take_npcs, lan-host.md).
+    // in another order, or not at all (ClientSession::lan_take_npcs, lan-host.md).
     struct NpcKey { int level = 0, hc_idx = -1, object_id = 0; float x = 0, y = 0; int palace = 0, quest = 0; };
     std::vector<NpcKey> npc_keys;
     std::vector<std::pair<int, int>> boost;   // the shrine boost's stats while it lasts
+    struct Effect { int kind = 0, code = 0; std::uint64_t instance = 0; std::uint32_t remaining_ms = 0; bool dismissible = false; };
+    std::vector<Effect> effects;
     int boost_code = 0;                    // ... its Shrines.txt Code (its state: rules::shrine_state)
+    std::vector<std::pair<int, int>> tome_counts;   // the player's scroll and tome skills and their counts (Hero::tomes, S->C 0x22)
     int aura = 0;                          // the aura that's on
+    std::vector<std::string_view> aura_states;   // the player's aura states: its own aura's, then those it stands in (Fight::aura_states_on)
     int gold_lost = 0;                     // goldlost (175) of the last death: the death screen's line
+    std::array<int, 2> hand_status{};      // the left / right skill's status (Player::hand_status)
     std::vector<int> buffs;                // skills whose state is on the player (their aurastate: Frozen Armor, Shout ...)
     d2d::rules::Day day;                   // the time of day (lighting, day/night sounds)
     bool den_cleared = false;              // the Den of Evil cleared in this game (its quest state, S→C 0x02)
@@ -201,6 +272,7 @@ struct View {
     d2d::rules::QuestLogStates quest_log{};      // log states as the server sends them, by quest (FUN_00544190)
     d2d::rules::QuestGameFlags game_quests{};    // the game's quest flags (FUN_00544720): 13 done in this game, 15 closed at the first join
     int den_left = 0;                            // the Den's monsters left (the quest log)
+    int arreat_left = 0;                         // Rescue on Mount Arreat's soldiers left (the quest log)
     // The player's own character (what only its owner is told): header,
     // stats, items with their unit ids, the item in hand; the open store's
     // stock and the hire list.
@@ -208,6 +280,8 @@ struct View {
     d2d::d2s::Header header;
     d2d::d2s::Stats stats;
     std::vector<d2d::d2s::Item> items;
+    // FUN_004680a0 returns stock's raw client cursor-item pointer; the typed
+    // optional is its d2d counterpart, tested directly at each call site.
     std::optional<d2d::d2s::Item> held;
     std::optional<Store> store;
     std::vector<d2d::rules::MercOffer> hire_offers;
@@ -232,7 +306,6 @@ struct World {
     // unit, character, merc, combat), where they're headed, what they hold
     // and have open, what the World told them.
     struct Player : Fight::Hero {
-        float target_x = 0, target_y = 0;      // where the player is walking to
         bool  running = false;                 // run / walk (game.exe's 0x53 / 0x54)
         int   take_warp = -1;                  // the warp of `level` the player is walking to
         bool  walk_pending = false;            // a walk to an item or warp may be issued once more when it ends (unit +0x150, FUN_00548a50)
@@ -240,13 +313,20 @@ struct World {
         bool  own_screen = false;              // a LAN joiner: drawn on its own machine, so it travels alone; the host's screen's party (pad partners) goes together
         int   interact_npc = -1;               // the object / NPC being walked to
         int   pick_item = -1;                  // the ground item being walked to (its unit id)
+        bool  pick_to_cursor = false;          // ...into the hand (cmd::Pickup::to_cursor)
         int take_portal = -1;                  // the portal (0..3) the player is walking to
         // The player's corpses (FUN_0057f700): where they fell, what they wore
-        // and had in hand, 75% of the experience the death took; at most 16.
+        // and had in hand, 75% of the experience the death took; at most 16
+        // (a death past that makes none: World::make_corpse).
         struct Corpse { const Level* level = nullptr; float x = 0, y = 0; int dir = 0; std::vector<d2d::d2s::Item> items;
                         std::int64_t exp = 0; GameData::Appearance gfx{}; };
         std::vector<Corpse> corpses;
         int take_corpse = -1;                  // the corpse the player is walking to
+        // The quest log as this player's client has been sent it (the client's 0x7bf380): the join's
+        // states, then each 0x5d (ev::QuestNews) FUN_00544190's act test let through (World::view).
+        d2d::rules::QuestLogStates sent_log{};
+        bool  sent_log_joined = false;         // the join's states are in (a new game: take_character)
+        bool  later_join = false;              // joined a game already going (World::join): its +0xd8s ran, no +0xd4
         int last_pmode = -1;                   // the player's mode at the last tick (death's stages)
         std::int64_t exp_lost = 0;             // what the last death took
         // The client's find lines (FUN_004dcaa0 → FUN_004cc270).
@@ -254,8 +334,14 @@ struct World {
         std::uint32_t voice_level_at = 0;
         int voice_checked = 0;                 // the last level looked up (0x7c8a04 / 0x7c88cc)
         std::bitset<1024> voice_found;         // levels whose row has come up this game (0x7c78b8)
-        std::uint32_t voice_at = 0;            // when the class last spoke
+        std::uint32_t voice_until = 0;         // when the class's last line ends (its start + its WAV's length)
+        std::uint32_t swung_at = 0;            // when the player's last swing sound began (unit +0x7c, FUN_004cb6a0), 0 none
         std::array<int, 3> talking{ -1, -1, -1 };   // NPCs the client has a menu, speech or store open with (they stand)
+        // When the player last declared hostility (player data +0x160, FUN_0055b720); a waypoint
+        // refuses for 10 s after (FUN_0054c5d0). Unset: never, as in single player.
+        std::optional<std::uint32_t> hostile_at;
+        void declare_hostile(std::uint32_t now_ms) { hostile_at = now_ms; }   // FUN_0055b720's store
+        d2d::rules::PlayerRelations relations;       // FUN_0055b140 family: one-way flags and pair stamps
         // Talk records (by hc_idx) whose menu greeting has played since the
         // player was last out of town: FUN_004b66b0 clears the record's +0x15
         // as it greets, FUN_004b3e10 sets all again as the player leaves town.
@@ -268,13 +354,8 @@ struct World {
         // treasure's end (0x5c) plays it within 60 s (World::tower_treasure).
         std::optional<std::uint32_t> tower_line_held;
         std::vector<Event> events;             // for the client, since it last looked
-        std::optional<d2d::d2s::Item> held;    // the item in the player's hand (the cursor)
         Store store;                           // the NPC window open (npc < 0: none): its stock
-        bool had_hammer = false;               // the Hellforge's item event (LAB_005b5a90): the hammer, last tick
-        bool had_bks = false, had_bkd = false;  // the Bark Scrolls, last tick (a1q4's item event)
         bool had_gidbinn = false;
-        bool had_tome = false;                 // Lam Esen's Tome, last tick (a3q1's item events)
-        bool had_figurine = false, had_bird = false;   // the Golden Bird's items, last tick (its pickups)
         std::int64_t gold_lost = 0;            // goldlost (175), as the last death set it
         std::size_t portal_pair = 0;           // their town portal in World::portal: [pair] where it was cast, [pair + 1] in town
         // Local co-op's death (docs/design/local-coop.md): dead, a ghost that
@@ -285,6 +366,10 @@ struct World {
         std::optional<Body> body;              // raised: the channel's share done (0..1); raisers: those channelling now
         int raising = -1;                      // the body they're channelling on (its player's id), -1 none
         std::uint32_t right_before = 0;        // the right skill Resurrect took the place of (saved instead of it)
+        std::uint32_t kept_left = 0, kept_right = 0;   // the hand skills a throwing potion took the place of (player data +0x74 / +0x70, hand_skills)
+        // The left / right skill's status as this tick left it (FUN_004d9fc0 -> FUN_00647960:
+        // Fight::skill_status, 0 it can go): the client's skill searches run only at 0.
+        std::array<int, 2> hand_status{};
         bool out = false;                      // hardcore, dead, Resurrect pressed: the screen takes them out of the game (FUN_0054c0e0)
     };
     using Corpse = Player::Corpse;
@@ -297,6 +382,33 @@ struct World {
     [[nodiscard]] Player& lead() const { return *players.front(); }
     // A new player's slot: the next unit id, in the fight's list.
     Player& add_player();
+    // Apply the host's party-screen hostile action to `other`.
+    d2d::rules::HostileToggle toggle_hostility(Player& other, std::uint32_t requested, std::uint32_t now_ms);
+    // A Party screen click of the actor's on the host (C->S 0x5d / 0x5e through FUN_005a6000's
+    // table 0x6e2218): 1 loot, 2 hear, 3 squelch, 4 hostile (`bits` the flag's new bits), 6 invite,
+    // 7 cancel, 8 accept, 9 leave the party.
+    void party_action(Player& other, int action, std::uint32_t bits, std::uint32_t now_ms);
+    // `player` out of their party (FUN_005407a0); a party left with one is disbanded.
+    void party_remove(Player& player);
+    // A player by unit id on any level (`players`, then `elsewhere`), or null.
+    [[nodiscard]] Player* player_by_id(int id);
+    // Both in one party.
+    [[nodiscard]] static bool same_party(const Player& one, const Player& other) { return one.party >= 0 && one.party == other.party; }
+    // game.exe's party control (game +0x1d2c, party.md "Party membership"): the next id's
+    // counter and the parties, newest first, each its members' ids newest first.
+    struct Party { int id = 0; std::vector<int> members; };
+    std::vector<Party> parties;
+    std::uint16_t party_counter = 0;
+    int new_party();                                  // FUN_00540100 / FUN_005400b0: its id
+    void add_to_party(int party, Player& player);     // FUN_00540320
+    // `each` for every player in the game, on any level (FUN_005538d0's walk), not acting as them.
+    template <class Each> void each_player_anywhere(Each&& each) {
+        for (auto& player : players) each(*player);
+        for (Player* player : elsewhere) each(*player);
+    }
+    // d2d (deviations.md 7, `autoparty`): a joiner goes into the first player's party as if
+    // invited and accepting; local co-op's partners always do (one screen, one party).
+    bool auto_party = true;
     // `each` for every player in turn, acting as them; the one acting
     // before acts again after.
     template <class Each> void each_player(Each&& each) {
@@ -308,12 +420,14 @@ struct World {
     // other levels, whose turn this isn't, too), acting as each, with the
     // act they're in: a quest's party share goes by act (FUN_00540510), not
     // by level.
+    // The level a player is on (split levels: their own).
+    [[nodiscard]] const Level* level_of(const Player& player) const { return split_levels && player.on_level ? player.on_level : level; }
     template <class Each> void each_in_game(Each&& each) {
         Player& was = *actor;
         const auto visit = [&](Player& player) {
             const Level* theirs = split_levels && player.on_level ? player.on_level : level;
             act_as(player);
-            each(player, theirs ? d2d::rules::level_ids::act_of(theirs->id) : 0);
+            each(player, level_act(theirs));
         };
         for (auto& player : players) visit(*player);
         for (Player* player : elsewhere) visit(*player);
@@ -323,6 +437,7 @@ struct World {
     static constexpr float kRaiseSeconds = 10;           // one channeller's; each more adds as much speed
     static constexpr float kRaiseReach = 2;              // cells from the body
     [[nodiscard]] bool anyone_alive() const;           // of those on the host's screen
+    [[nodiscard]] int screen_players() const;          // the players on the host's screen: all but the LAN joiners (own_screen)
     [[nodiscard]] bool shared_screen() const;          // the actor shares the host's screen with another player (local co-op's death: a ghost, no respawn till all are dead)
     void become_ghost(Player& player);
     void revive(Player& player, std::uint32_t now_ms);   // up where they are, full life
@@ -337,24 +452,27 @@ struct World {
     // does, and are left alone; what's left is an act's travel (words 7,
     // 0xf, 0x17, 0x1c), which the one screen takes everyone on.
     static constexpr std::array<int, 30> kOwnCredit{ 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x18, 0x19, 0x1a, 0x1b, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28 };   // Act 1, the opening and Act 2, the opening and Act 3, the opening and Act 4, Act 5
-    // Every player in the act neither done nor due gets `bits` (a party pass
-    // with no one left out: the mover's own taken already).
+    // Each player with bit 13 brings their party (LAB_0058dd90: FUN_00540510 per
+    // player): its members in the act, neither done nor due, get `bits`.
     void party_bits_all(int quest, std::initializer_list<int> bits) {
         const int in_act = act();
-        each_in_game([&](Player&, int their_act) {
+        std::vector<int> credited;
+        each_in_game([&](Player& player, int) { if (player.party >= 0 && d2d::rules::quest::bit(quests(), quest, 13)) credited.push_back(player.party); });
+        each_in_game([&](Player& player, int their_act) {
             auto& theirs = quests();
-            if (their_act != in_act || d2d::rules::quest::bit(theirs, quest, 0) || d2d::rules::quest::bit(theirs, quest, 1)) return;
+            if (!std::ranges::contains(credited, player.party) || their_act != in_act || d2d::rules::quest::bit(theirs, quest, 0) || d2d::rules::quest::bit(theirs, quest, 1)) return;
             for (const int bit : bits) d2d::rules::quest::set(theirs, quest, bit);
         });
     }
     // The party's share of a step (FUN_00540510; local co-op is one party):
-    // each other player in the act (the quest's own act; Act 1's here),
-    // neither done nor due, gets `bits`.
+    // each other member in the act (the quest's own act; Act 1's here),
+    // neither done nor due, gets `bits`. No party: no one.
     void party_bits(int quest, std::initializer_list<int> bits) {
-        const int mover = actor->id, in_act = act();
+        const int in_act = act();
+        const Player& mover = *actor;
         each_in_game([&](Player& player, int their_act) {
             auto& theirs = quests();
-            if (player.id == mover || their_act != in_act || d2d::rules::quest::bit(theirs, quest, 0) || d2d::rules::quest::bit(theirs, quest, 1)) return;
+            if (&player == &mover || !same_party(player, mover) || their_act != in_act || d2d::rules::quest::bit(theirs, quest, 0) || d2d::rules::quest::bit(theirs, quest, 1)) return;
             for (const int bit : bits) d2d::rules::quest::set(theirs, quest, bit);
         });
     }
@@ -367,16 +485,15 @@ struct World {
     template <class Near, class TookPart, class Heard>
     void kill_credit(int quest, int in_act, std::initializer_list<int> party_bits, Near&& is_near, TookPart&& took_part, Heard&& heard) {
         namespace quest_bit = d2d::rules::quest;
-        std::vector<int> passed;
-        bool any = false;
+        std::vector<int> passed, parties_credited;
         each_player([&](Player& player) {
             if (!is_near(player)) return;
             took_part(player);
             passed.push_back(player.id);
-            any |= quest_bit::bit(quests(), quest, 13);
+            if (quest_bit::bit(quests(), quest, 13) && player.party >= 0) parties_credited.push_back(player.party);
         });
         each_in_game([&](Player& player, int their_act) {      // the party: in the act, wherever in it (another level's turn too)
-            if (!any || their_act != in_act || std::ranges::contains(passed, player.id)) return;
+            if (!std::ranges::contains(parties_credited, player.party) || their_act != in_act || std::ranges::contains(passed, player.id)) return;
             auto& bits = quests();
             if (quest_bit::bit(bits, quest, 0) || quest_bit::bit(bits, quest, 1)) return;
             for (const int bit : party_bits) quest_bit::set(bits, quest, bit);
@@ -391,7 +508,7 @@ struct World {
         step();
         const auto& after = mover.character.header.quests[difficulty];
         for (auto& other : players) {
-            if (other.get() == &mover) continue;
+            if (other.get() == &mover || !same_party(*other, mover)) continue;
             auto& theirs = other->character.header.quests[difficulty];
             for (std::size_t word = 0; word + 1 < theirs.size(); word += 2) {
                 const int quest = int(word / 2);
@@ -402,16 +519,15 @@ struct World {
             }
         }
     }
-    // One screen (local co-op): a step that spreads the party further than
-    // kLeashWidth x kLeashHeight screen pixels is undone, for whoever took
-    // it (they stand where they were, `before` the tick's moves).
-    // ponytail: walks only; a leap, charge, teleport or knockback can still
-    // spread it, and a later step back in is let through.
+    // One screen (local co-op): a move that spreads the party further than
+    // kLeashWidth x kLeashHeight screen pixels is undone, for whoever made
+    // it (they stand where they were, `before` the moves): the commands'
+    // (walks, teleports, a charge's steps), then the fight's (a leap's
+    // flight, a knockback's slide, which stop there). A step that narrows a
+    // party already too wide is let through.
     static constexpr float kLeashWidth = 620, kLeashHeight = 380;
     void leash(std::span<const std::pair<float, float>> before);
-    // The other players come to `destination` round (x, y) with their mercs
-    // and pets (one screen, one level: docs/design/local-coop.md); `tell`:
-    // their clients hear of a level change (not for a jump within one).
+    // The other players come to `destination` round (x, y) with their mercs and pets (one screen, one level.
     void bring_party(const Level* from, const Level* destination, float x, float y, bool keep_map, bool tell = true);
     const GameData* game_data = nullptr;
     const Level* level = nullptr;          // where the player is: the town, the Blood Moor, the Den of Evil
@@ -419,10 +535,13 @@ struct World {
     // Other levels' NPCs, kept while the player's away; the neighbours'
     // keep patrolling (game.exe runs every unit in the rooms in play).
     std::unordered_map<const Level*, std::vector<UnitState>> other_npcs;
+    std::uint32_t npc_linger_walks = 0;       // the town NPCs' linger walks (game.exe's 0x88cadc, the server's one count)
     d2d::rules::Rng rng{ 0x2545f491u };    // rolls (the client's stock, talk topics, gambles, merc offers too)
     Cues  cues{ game_data };                   // world sounds due later
     Loot  loot{ game_data, level, rng, cues };          // on the ground (loot.hpp)
     Fight fight{ game_data, level, rng, loot, cues };   // the fight (fight.hpp)
+    bool direct_casts = false;              // host opt-in; only flagged touch/controller commands
+    bool dismiss_effects = false;           // optional deviation, controlled by the host
     bool  autoloot_gold = true;            // d2d: gold walked over goes into the purse (deviations.md #5, --toggle autoloot)
     std::vector<int> not_there;            // levels walked toward that aren't built (logged once)
     struct WirtGold { std::uint32_t next_ms; int left, item_level; };
@@ -431,12 +550,24 @@ struct World {
     // The fissures' eruptions (object 399, event 8 FUN_00581250): the next
     // one due, and when the one under way goes ON (event 1, FUN_00581490);
     // `stopped` once one fell in OP (bugs.md #52). Started as the player
-    // first ticks on its level, from Npc::erupts.
-    struct Fissure { std::uint32_t next_ms = 0, on_ms = 0; bool stopped = false; };
+    // first ticks on its level, from Npc::erupts. `filed`: when its next
+    // eruption went on the event list (timers_filed's count).
+    struct Fissure { std::uint32_t next_ms = 0, on_ms = 0; bool stopped = false; std::uint64_t filed = 0; };
     std::map<std::pair<const Level*, int>, Fissure> fissures;
-    void fissure_frame(std::uint32_t now_ms);
-    struct Door { int mode = 0; std::uint32_t when = 0; };
+    std::uint64_t timers_filed = 0;        // the object timers filed so far (FUN_005416b0: a bucket's tail)
+    // A level's fissures this frame, `states` its objects' (npc_states, or other_npcs over the edge); `kept`: its
+    // rooms are in play (a level with no room list: all of them).
+    void fissure_frame(const Level& fissure_level, std::vector<UnitState>& states, bool kept, std::uint32_t now_ms);
+    // Event 9 of a trapped soul, event 10 of a stash; `count` the soul's burns.
+    struct ObjectEvent { const Level* level = nullptr; int npc = -1; std::uint32_t due = 0; std::uint8_t count = 0; };
+    std::vector<ObjectEvent> object_events;
+    void object_events_frame(std::uint32_t now_ms);
+    // `hovered`: a hover's last change (FUN_005845d0; none yet: empty), which restarts its animation but not `when`.
+    struct Door { int mode = 0; std::uint32_t when = 0; std::optional<std::uint32_t> hovered; };
     std::map<std::pair<const Level*, int>, Door> doors;   // doors used: their mode (0..7), when it changed
+    // The orb's mist lands on the Durance's stairs then (hit 35, FUN_005abee0): they go to mode 1.
+    struct StairsDue { const Level* level = nullptr; std::uint32_t at_ms = 0; };
+    StairsDue durance_stairs_due;
     struct Fire { const Level* level; const Npc* npc; float x, y; std::uint32_t born = 0, gone = 0; };
     std::vector<Fire> fires;               // chest traps 5 / 7 left these burning; the afterglow till `gone`
     bool afterglow_made = false;           // a3q7's record +0xc: the Dark Wanderer's afterglow, once a game
@@ -455,17 +586,20 @@ struct World {
     // FUN_0058af90), [9] its twin. [10] the Cube's Cow Portal (object 60,
     // FUN_00594140) in the camp, [11] its twin in the Moo Moo Farm. [12] the
     // Gibbet's town portal when Cain has no room (FUN_00593290 -> FUN_0056d130:
-    // nobody's own), [13] its twin in the camp. From [14] on, the other
-    // players' town portals, a pair each (Player::portal_pair).
+    // nobody's own), [13] its twin in the camp. [14], [16], [18]: the preset
+    // red portals of the Frigid Highlands, the Arreat Plateau and the Frozen
+    // Tundra (object 60, InitFn 12), [15], [17], [19] their twins in Abaddon,
+    // the Pit of Acheron and the Infernal Pit (red_portal_made). From [22] on,
+    // the other players' town portals, a pair each (Player::portal_pair).
     // A portal's other end is k ^ 1.
     struct Portal { const Level* level = nullptr; float x = 0, y = 0; std::uint32_t born = 0; };
-    static constexpr std::size_t kGamePortals = 14, kTemplePortal = 8, kCowPortal = 10, kGibbetPortal = 12;
+    static constexpr std::size_t kGamePortals = 20, kTemplePortal = 8, kCowPortal = 10, kGibbetPortal = 12, kHellPortals = 14;
     // A slot's objects.txt row: 60 (PP, red) for [2..5] and [8..11]
     // (FUN_005a9930, FUN_0056d130, FUN_0058af90, FUN_00594140 make object
-    // 60), 100 (SJ) for [6], else 59 (TP, blue).
+    // 60) and [14..19], 100 (SJ) for [6], else 59 (TP, blue).
     [[nodiscard]] static constexpr int portal_object(std::size_t which) {
         if (which == 6) return 100;
-        return (which >= 2 && which <= 5) || (which >= 8 && which <= 11) ? 60 : 59;
+        return (which >= 2 && which <= 5) || (which >= 8 && which <= 11) || (which >= kHellPortals && which < kGamePortals) ? 60 : 59;
     }
     bool cow_portal_opened = false;        // this game's (quest record 0xb's flag, FUN_00544720)
     // a5q2's cages' portals (FUN_005888d0: object 189, as Cain's): the freed
@@ -479,6 +613,15 @@ struct World {
     // (leave_town). By level id and NPC index: with split levels two towns
     // can trade at once.
     std::map<std::pair<int, int>, Store> stocks;
+    // A gamble list whose talk ended while another player still talked to
+    // the vendor (FUN_00572f20): by level id, NPC index and player id.
+    std::map<std::tuple<int, int, int>, Store> kept_gambles;
+    // Each NPC's talkers (monster data +0x30, rules::NpcTalkers): joined as
+    // a talk starts, chatting from 0x2f, gone at its end. By level id and
+    // NPC index.
+    std::map<std::pair<int, int>, d2d::rules::NpcTalkers> npc_talkers;
+    // A player off every talker list, as it leaves the level or the game.
+    void drop_talker(int player_id);
     // The hire lists (FUN_00576070), one per act's hire NPC (Kashya, Greiz):
     // rolled when first asked for, a hired offer leaves it, and once none is
     // left it's rolled anew (FUN_00577010).
@@ -488,8 +631,7 @@ struct World {
     std::vector<d2d::rules::HireEntry>& hire_list(int list_act);
     [[nodiscard]] std::vector<d2d::rules::MercOffer> hire_offers(int list_act) const;
     // The player's act (0-based): the act of the level they're on.
-    [[nodiscard]] int act() const { return level ? d2d::rules::level_ids::act_of(level->id) : 0; }
-    int next_item_id = 1;                  // the next item's unit id
+    [[nodiscard]] int act() const { return level_act(level); }
     d2d::rules::QuestClock quest_clock;    // the quest timers' clock: a step every 20 frames (FUN_0052d870)
     d2d::rules::DenQuest den;              // this game's Den of Evil
     d2d::rules::AndyQuest andy;            // and Sisters to the Slaughter
@@ -525,11 +667,13 @@ struct World {
     void rite_update(std::uint32_t now_ms);   // the statues, the Ancients' sleep, a death on the Summit (a5q5)
     void rite_put_back(std::uint32_t now_ms);
     int betrayal_log_in = 0;               // quest steps to a5q4's 8-tick timer (0x58b84a -> 0x58b770), 0 none
+    std::uint32_t anya_think_ms = 0;       // a5q4's portal retry: Anya's second think, the first after her home stand; 0 not yet
     std::size_t cages_seen = 0;               // a5q2's cages (Spawning::rescue_cages) come into the quest so far
     std::map<const Level*, std::size_t> objects_inited;   // init_new_objects: each level's npcs seen so far
     void rescue_update(std::uint32_t now_ms);             // the cages, the prisoners' asks (a5q2)
     void prison_update(std::uint32_t now_ms);             // frozen Anya, her thaw, Nihlathak's throne (a5q3)
     void act5_hide();                                     // who's gone: town Nihlathak, fana, drehyaiced (a5q3)
+    bool anya_portal(std::uint32_t now_ms);               // Anya's red portal to the temple (a5q4); false when not made
     bool act5_operate(int npc_index, std::uint32_t now_ms);   // frozen Anya (OperateFn 67)
     std::uint32_t fana_at = 0;             // a5q3: the Frozen River marker's event 7 (FUN_0058a500), 25 frames on
     bool thaw_due = false;                 // a5q3's thaw timer (FUN_0058aab0) runs: every 2 quest steps
@@ -540,6 +684,7 @@ struct World {
     const Level* izual_level = nullptr;    // where he died: the ghost goes there (0x5b3eaf: Act 4's map, game +0xc8)
     std::uint32_t diablo_dead_at = 0;      // a4q2's +0x18, classic: the 90 / 95 s end (FUN_005b4be0)
     bool fortress_warp_done = false;       // a4q2's +5: the 90 s step
+    bool last_portal_made = false;         // a4q2's +0x40 == 2: Tyrael's portal made this game (InitFn 78)
     // S->C 0x61 (FUN_0053d940): the cinematic the client plays now (its
     // table 0x721d9c: 7 D2X_OUT), -1 none; after the game's save
     // (FUN_0052e2a0: every player).
@@ -560,6 +705,12 @@ struct World {
     bool gidbinn_due = false;              // that timer has run: the guardians are due
     int gidbinn_altar = -1;                // the altar's Level::npcs index
     const Level* gidbinn_level = nullptr;  // and its level: FUN_005b9a30 looks in Act 3's map at the altar's spot
+    // Ormus's walk to the Gidbinn stand (a3q3 data +6): the stand's level and subtile, for his think on that level
+    // only (split levels: another level's turn leaves it be); `level` null: no walk.
+    struct OrmusWalk { const Level* level = nullptr; int x = 0, y = 0; };
+    OrmusWalk ormus_walk{};
+    const Level* ormus_at = nullptr;       // the level whose Ormus reached the stand (FUN_005b9cd0 due there), null none
+    ObjectEvent stand_on{};                // the stand's event 1 (FUN_005b9cd0 -> FUN_00581490: mode 1 -> 2), npc -1 none
     d2d::rules::TaintedSunQuest tainted;   // and the Tainted Sun
     d2d::rules::HoradricStaffQuest staff;  // and the Horadric Staff
     d2d::rules::ArcaneQuest arcane;        // and the Arcane Sanctuary
@@ -577,17 +728,16 @@ struct World {
     std::array<bool, d2d::rules::kQuestFlagCount> closed_at_join{};  // quests the first join closed (the game's flag 15, FUN_00546270)
     // The quest flags of the difficulty played.
     d2d::rules::QuestBits& quests();
-    // Its congratulations bits (the save's +0x2E5: rules::NpcReturns).
+    // Its congratulations bits.
     std::uint64_t& congrats();
-    // Each act's quests at the World's quest hooks (world/quests/actN.cpp),
-    // called act by act; a new act adds its file and a call at each hook.
-    // The quest log's states (World::view).
+    // Each act's quests at the World's quest hooks (world/quests/actN.cpp), called act by act; a new act adds
+    // its file and a call at each hook.
     void act1_log(d2d::rules::QuestLogStates& log, const d2d::rules::QuestBits& bits) const;
     void act2_log(d2d::rules::QuestLogStates& log, const d2d::rules::QuestBits& bits) const;
     void act3_log(d2d::rules::QuestLogStates& log, const d2d::rules::QuestBits& bits) const;
     void act4_log(d2d::rules::QuestLogStates& log, const d2d::rules::QuestBits& bits) const;
     void act5_log(d2d::rules::QuestLogStates& log, const d2d::rules::QuestBits& bits) const;
-    // A new game's join (FUN_00546270): each record's join, the chains.
+    // A new game's join: each record's join, the chains.
     void act1_join();
     void act2_join();
     void act3_join();
@@ -595,16 +745,18 @@ struct World {
     void act5_join();
     void act5_chain();                     // the records' +0xf0 down a5q1 -> a5q2 -> a5q3 -> a5q4
     void act4_chain();                     // the records' +0xf0 down a4q1 -> a4q3 -> a4q2
+    // A quest's object `oid` made at subtile (x, y) of `into` (FUN_00555230): a game seed step its unit seed, its init on the object seed.
+    void make_quest_object(const Level& into, int oid, int spot_x, int spot_y);
     bool act4_operate(int npc_index, std::uint32_t now_ms);   // the forge, the seals, Tyrael's portal
     void cloak_dips();                     // Fight::cloaks: each player's ev::AmbientDip (FUN_004d87e0)
     void diablo_release(std::uint32_t now_ms);   // FUN_005b5230: the sanctuary cleared, Diablo due
     void seal_boss(const Level& where, int superunique, int x, int y);   // a seal's flash's event 7
     // The player changed level, from `from`.
-    void act1_enter(const Level& from);
-    void act2_enter(const Level& from);
-    void act3_enter(const Level& from);
-    void act4_enter(const Level& from);
-    void act5_enter(const Level& from);
+    void act1_enter(const Level& from, const Level& into);
+    void act2_enter(const Level& from, const Level& into);
+    void act3_enter(const Level& from, const Level& into);
+    void act4_enter(const Level& from, const Level& into);
+    void act5_enter(const Level& from, const Level& into);
     // The NPC's quest messages, in talk order.
     void act1_talk(std::vector<d2d::rules::QuestMsg>& out, int hc_idx, bool fresh);
     void act2_talk(std::vector<d2d::rules::QuestMsg>& out, int hc_idx, bool fresh);
@@ -626,6 +778,7 @@ struct World {
     // A frame of the day clock (40 ms).
     void act1_tick();
     void act2_tick();
+    void tyrael_frame();                   // Tyrael's leave test, each frame of his level's turn (act2.cpp)
     // A step of the quest clock (quest_clock): the quest timers.
     void act1_quest_step();
     void act2_quest_step();
@@ -645,6 +798,16 @@ struct World {
     void act3_bind_new_bosses();
     // The quest objects' InitFns on the objects made since the last call (rooms_up adds them room by room).
     void init_new_objects();
+    // A preset red portal made in this level (npc `npc_index`): its pair opens to its Act 5 hell (InitFn 12,
+    // event 11, rules::object_ids::red_portal_destination); false where it leads nowhere or the far level isn't built.
+    bool red_portal_made(std::size_t npc_index, std::uint32_t now_ms);
+    // Hides this level's preset red portal in the current NPC states once its pair is open (the pair draws it).
+    void hide_paired_red_portals();
+    // The slot of the pair a red portal to `hell` (0x7d..0x7f) opens: kHellPortals, + 2 for each hell after Abaddon.
+    [[nodiscard]] static constexpr std::size_t red_portal_pair(int hell) { return kHellPortals + 2 * std::size_t(hell - 0x7d); }
+    // The gold piles the rooms just up made (Spawning::LevelState::gold): onto
+    // their level's floor, lying already. A joined game's come from its host.
+    void drop_new_gold();
     void act4_kill(const Fight::Kill& kill, std::uint32_t now_ms);
     void act5_kill(const Fight::Kill& kill, std::uint32_t now_ms);
     // A World tick, after the kills.
@@ -655,69 +818,18 @@ struct World {
     void act5_update(std::uint32_t now_ms);
     // Every item of the character has a unit id (new ones get theirs).
     void item_ids();
+    void store_ids();                    // the open store's stock items without an id take the next ones
 
-    // At --start-cam-x/y, else the town start (Level::start), else the
-    // map's middle; then the nearest free spot so we never start inside a
-    // tent.
-    World(const GameData* loaded_data, int start_x, int start_y) : game_data(loaded_data), level(loaded_data ? &loaded_data->town : nullptr) {
-        act_as(add_player());
-        loot.gold_sharers = [this] {
-            std::vector<Character*> others;
-            for (const auto& player : players)
-                if (player.get() != actor && player->pmode != kModeDT && player->pmode != kModeDD) others.push_back(&player->character);
-            return others;
-        };
-        loot.class_voice = [this](std::string_view name, std::uint32_t now_ms) { fight.class_voice(name, now_ms); };
-        const bool have_world = level && !level->dt1s.empty();
-        actor->player.x = (start_x >= 0 ? float(start_x) : have_world ? float(level->ds1.width() / 2) : 0.f) + 0.5f;
-        actor->player.y = (start_y >= 0 ? float(start_y) : have_world ? float(level->ds1.height() / 2) : 0.f) + 0.5f;
-        if (have_world && start_x < 0 && start_y < 0 && level->start.first >= 0)
-            std::tie(actor->player.x, actor->player.y) = level->start;
-        if (have_world) std::tie(actor->player.x, actor->player.y) = level->nearest_free(actor->player.x, actor->player.y);
-        if (game_data) npc_states = npc_start(*level);
-        if (game_data) fight.new_game(0);
-        actor->target_x = actor->player.x; actor->target_y = actor->player.y;
-        actor->player.dir = 4;                    // south, facing the viewer
-        // Its monsters open its doors (monster_door).
-        fight.open_door = [this](const Monster& monster, std::uint32_t now_ms) { return monster_door(monster, now_ms); };
-        // The character's skill levels for the fight, the skill shrine's
-        // +all skills (item_allskills) while its boost lasts, and a self
-        // state's (Battle Command's aurastat1: its stats on the player,
-        // FUN_00644180 adding item_allskills to every skill).
-        fight.skill_base = [this](int id) { return skill_base_level(*game_data, actor->character, id); };
-        fight.skill_level = [this](int id) {
-            if (fight.from_charges(id)) return actor->item_charge.level;   // a charged entry's own level: no +skills (the entry's, SKILLS_AddOrRemoveItemSkill)
-            std::vector<d2d::d2s::ItemProp> extra;
-            if (now < actor->boost.until)
-                for (const auto& [stat, value] : actor->boost.stats) if (stat == d2d::d2s::kAllSkills) extra.push_back({ .stat = d2d::d2s::kAllSkills, .value = value });
-            for (const auto& state : actor->self_states)
-                if (const auto* skill = game_data->skills.get(state.skill); skill && now < state.until)
-                    for (std::size_t k = 0; k < skill->aurastat.size(); ++k)
-                        if (skill->aurastat[k] == d2d::d2s::kAllSkills)
-                            extra.push_back({ .stat = d2d::d2s::kAllSkills, .value = d2d::rules::eval_calc(game_data->skills, skill->aura_calc[k], {}, skill->id, state.level) });
-            return skill_level(*game_data, actor->character, id, extra);
-        };
-    }
+    // A new game: the player at (start_x, start_y) cells, or the town's start when they're negative.
+    World(const GameData* loaded_data, int start_x, int start_y);
     World(const World&) = delete;
 
     // What the client is told (View).
-    // A monster's colour as the client picks it (FUN_00466360): its
-    // TransLvl + 2 (8 and up: 2); a unique's (and superunique's) roll from
-    // own seed, rand(30) + 9, unless noUniqueShift; MonStats2 Utrans for the
-    // difficulty; a superunique's own Utrans; 30 and up fall back to 2.
-    // Utrans 0xff (necroskeleton, necromage) is 1 for a pet of the viewer
-    // or of a player not hostile to them, else 0 (FUN_004791b0: the 0x7a pet
-    // list's owner, the roster's flag 8; 0x46665c): 0 here, where pets aren't
-    // (Player::pets). Both draw untinted.
-    // That seed (FUN_00477620 via FUN_00650e40): {unit id + the name seed's
-    // low byte, 666}, one step (the 0xac handler keeps only the low byte of
-    // the 16-bit name seed, 0x45f387: bugs.md).
     [[nodiscard]] int monster_colour(const Monster& monster) const;
     [[nodiscard]] View view() const;
 
-    // The character to the CharacterStore: the save's header with what the
-    // game changed (level, when last played, the gear's look), its stats and
-    // items. "" when it's written, else why not.
+    // The character to the CharacterStore: the save's header with what the game changed (level, when last
+    // played, the gear's look), its stats and items.
     std::string save();
     // The acting player's character as a whole .d2s built on `raw` (the save it came from),
     // what save() would write: a LAN joiner's, sent back to its own machine (lan-host.md).
@@ -729,12 +841,14 @@ struct World {
     void owe_returns(const Level& town);
     void show_palace();
 
-    // Operating a shrine (FUN_00583c70: its Shrines.txt effect) or a chest
-    // (FUN_00585f60 / FUN_00585b90: it opens, its act's chest treasure class
-    // drops at the area level).
-    // In reach as World::tick tests it (FUN_005b0f50: rules::object_reach).
+    // Operating a shrine or a chest.
     void drop_wirt_gold(std::uint32_t now_ms);
     void operate(int npc_index, std::uint32_t now_ms, int force = -1);
+    // C->S 0x44 from the orifice's item panel (FUN_005852e0): cmd::ObjectItem.
+    void object_item(const cmd::ObjectItem& given, std::uint32_t now_ms);
+    // C->S 0x3d, a door under a player's cursor (FUN_0054bf10 -> FUN_005845d0): open with its doorway taken
+    // it shows S3, S3 with it clear ON again; its footprint and 500 ms clock stay.
+    void door_hover(int npc_index, std::uint32_t now_ms);
     int shrine_code(int row) const { return row > 0 && std::size_t(row) < game_data->shrines.size() ? game_data->shrines[std::size_t(row)].code : 0; }
     // The OperateFns `operate` handles; one-shot ones stay used (operated):
     // containers, stands, wells, bookshelves, shrines, traps and doors.
@@ -742,38 +856,53 @@ struct World {
         using namespace d2d::rules::operate_fn;
         return std::ranges::contains(std::array{ kCasket, kShrine, kUrn, kChest, kBarrel, kExplodingBarrel, kCorpse, kArmorStand, kWeaponRack, kWell, kBookshelf, kTrapObject, kWirtBody,
                                                  kCubeChest, kScrollChest, kShaftChest, kTeleportPad, kLamTome, kHellgate, kGidbinnAltar, kKhalimHeart, kKhalimEye, kKhalimBrain,
-                                                 kSewerLever, kSewerStairs, kCompellingOrb, kHellforge, kSeal, kSealInfector, kSealDeSeis, kSealVizier, kLastPortal }, operate_fn)
+                                                 kSewerLever, kSewerStairs, kStairs, kDuranceStairs, kCompellingOrb, kHellforge, kSeal, kSealInfector, kSealDeSeis, kSealVizier, kLastPortal, kBurningSoul, kJungleStash, kEvilUrn }, operate_fn)
             || is_door(operate_fn);
     }
     // The quests' objects a click walks up to and operates (the quest says
     // what they do): the Cairn Stones, the Gibbet, the Inifuss Tree, the Sun
-    // Altar, the Orifice, Horazon's Journal, the Sanctuary's portal.
+    // Altar, the Orifice, Horazon's Journal, the Sanctuary's portal; Act 5's
+    // altar, its stairs, frozen Anya, Baal's portals and the last portal.
     static bool quest_object(int operate_fn) {
         using namespace d2d::rules::operate_fn;
-        return std::ranges::contains(std::array{ kCairnStone, kGibbet, kInifussTree, kSunAltar, kOrifice, kJournal, kSanctuaryPortal }, operate_fn);
+        return std::ranges::contains(std::array{ kCairnStone, kGibbet, kInifussTree, kSunAltar, kOrifice, kJournal, kSanctuaryPortal,
+                                                 kAncientsAltar, kAncientsDoor, kFrozenAnya, kBaalsPortal, kHomePortal }, operate_fn);
     }
     static bool is_door(int operate_fn) {
         using namespace d2d::rules::operate_fn;
-        return operate_fn == kDoor || operate_fn == kTrapDoor || operate_fn == kSecretDoor || operate_fn == kSlimeDoor;
+        return operate_fn == kDoor || operate_fn == kTrapDoor || operate_fn == kSecretDoor || operate_fn == kSlimeDoor || operate_fn == kGate;
     }
-    // A door, trap door, secret door or slime door (rules::door_mode): its new mode,
+    // A door, trap door, secret door, slime door or gate (rules::door_mode): its new mode,
     // footprint and sound.
     void operate_door(int npc_index, std::uint32_t now_ms);
+    // Who's in a door's doorway (FUN_0064d800, mask 0x8180): any player, merc or monster here by its own bits, an 0x8000 object (`blocker`).
+    struct Doorway { bool occupied = false; bool blocker = false; };
+    [[nodiscard]] Doorway doorway(const Npc& door) const;
     // A door to `mode` (0 shut, 1 opening, 2 open...): its footprint and sound.
     void set_door_mode(int npc_index, int mode, std::uint32_t now_ms);
-    // This level's slime doors OP long enough go ON (event 1, FUN_00581490).
+    // A barricade door died: the blocker object on its spot opens (mode 2), its footprint out.
+    void barricade_broken(const Fight::Kill& kill, std::uint32_t now_ms);
+    // This level's slime doors OP long enough go ON.
     void slime_doors_on(std::uint32_t now_ms);
     // The doors used here back to their mode's footprint (rooms laid again shut them).
     void reopen_doors();
+    std::pair<const Level*, std::uint32_t> doors_laid{};   // the level and its Level::lays at the last reopen_doors
     // The player's item_reducedprices (stat 87) off their gear and charms now.
     [[nodiscard]] int reduced_prices() const;
     // A monster's door at its think (Fight::open_door): found, operated in reach.
     void display_swing(int skill, float x, float y, std::uint32_t now_ms);   // a joined game: swing at a host monster, for show
     bool monster_door(const Monster& monster, std::uint32_t now_ms);
-    // An exploding barrel (FUN_00584330 / FUN_00584240): open, it hurts
-    // whoever's within 3 subtiles and sets off the unopened ones nearer
-    // than 3.
+    // An exploding barrel: open, it hurts whoever's within 3 subtiles and sets off the unopened ones nearer than
+    // 3.
     void explode(int npc_index, std::uint32_t now_ms);
+    // A trapped soul, a stash or an evil urn operated.
+    void operate_clickable(int npc_index, std::uint32_t now_ms);
+    // A chest round at an object here; true when it dropped anything.
+    bool object_round(const Npc& object, std::uint32_t now_ms);
+    // A trapped soul's fire blast on the players about it.
+    void soul_burn(const Npc& soul);
+    // An evil urn's champion or unique pack, in its room.
+    void raise_pack(const Npc& urn);
     // An object's blast on a unit at (x, y) of `size` (rules::object_blast
     // on the object's unit seed): none in town nor through a wall. 256ths.
     int blast(const Npc& object, float x, float y, int size, std::int64_t life, int unit_level, int dexterity, int defense);
@@ -783,47 +912,31 @@ struct World {
     // (FUN_00649560 / FUN_00649400).
     [[nodiscard]] bool wall_to(const Npc& object, int x, int y, int size) const;
 
-    // A chest's trap (the table at 0x732cec, docs/research/re/objects.md
-    // "Trap monsters"). The trap monster acts once and is gone, so its
-    // shot goes straight from the chest at the player: missile level 1 / 4
-    // / 8 by difficulty; a row with a Skill (chainlightning) carries that
-    // skill's damage, the others their own columns. 5 / 7 leave two fires
-    // (no damage traced); 8 raises the level's undead.
-    // trapfirebolt bursts into its fireexplode as any missile does (its
-    // ExplosionMissile, missiles_update).
-    // The AI's range check (aip1 25 / 20 subtiles) always passes for the
-    // opener: operating needs reach 2 of the chest (FUN_00623660), the trap
-    // within 3 of it (FUN_00582420). Untraced: its pick among several players.
-    // ponytail: chainlightning doesn't hop (act 2 on: act 1 swaps it for firebolt).
-    // `undead`: 8's count (0: 1 or 2); a casket's or barrel's undead is one.
+    // A chest's trap.
     void spring_trap(int trap, float x, float y, int alvl, std::uint32_t now_ms, int undead = 0);
     // A container's trap as it opens (FUN_00582510): trap 8 with no undead
     // family in act 1 is nothing (FUN_00582250); else its event 4 springs
     // it 35 frames on (FUN_005817a0: rules::trap_on_level, then the table).
     // One whose level the player has left by then is dropped: its trap
     // monster would find no one in range.
-    struct Trap { const Level* level; int trap; float x, y; int alvl; std::uint32_t due; };
+    // `unit_seed`: its trap monster's (FUN_00582420), from the spring to its think; its shots' to-hit rolls on it.
+    struct Trap { const Level* level; int trap; float x, y; int alvl; std::uint32_t due; bool think = false; std::shared_ptr<d2d::rules::Rng> unit_seed; };
     std::vector<Trap> traps;
     void arm_trap(int trap, float x, float y, int alvl, std::uint32_t now_ms);
     void spring_traps(std::uint32_t now_ms);
+    void trap_think(const Trap& due);
+    std::shared_ptr<d2d::rules::Rng> make_trap_monster(int trap, float x, float y);
 
     // A fresh game for the character: the Blood Moor's monsters at its
     // difficulty, no loot about.
-    // A player enters with their character (a save loaded, or made): the
-    // World takes its copy, the merc comes along, a fresh game; the Act 1
-    // quest-gated NPCs (Cain) are there once their quest is done.
     void enter(const Character& entering);
-    // Another player joins the game under way (docs/design/local-coop.md):
-    // their character (full life, as entering), beside the first player,
-    // their merc along. The one acting stays.
-    // The quests hear of them through their +0xd8s (join_more), not the
-    // +0xd4s the game's first player ran (FUN_00546270).
-    Player& join(const Character& entering);
-    // A later player's quest joins (FUN_00546270's +0xd8 loop), each act's.
+    // Another player joins the game under way (docs/design/local-coop.md): their character (full life, as
+    // entering), beside the first player, their merc along. `own_screen`: a LAN joiner (Player::own_screen).
+    // They go into the first player's party: local co-op's always, a LAN joiner's with `auto_party`.
+    Player& join(const Character& entering, bool own_screen = false);
+    // A later player's quest joins, each act's.
     void join_more();
-    // A player leaves: their character saved (save's message, "" written),
-    // gone from the game. The first player's place goes to the next player
-    // (their state moves into slot [0]). The last player can't leave this way.
+    // A player leaves: their character saved (save's message, "" written), gone from the game.
     std::string leave(int id);
     // The entering character, refilled (enter / join).
     void take_character(const Character& entering);
@@ -831,11 +944,12 @@ struct World {
     // laid as the player comes in (FUN_005394a0): by the act town's start,
     // corpse_spot round it, the units there blocking (combat.md "Saving").
     void lay_save_corpse(const Character& entering);
+    void start_items();   // a fresh character's start items made in this game (FUN_00534f10)
 
     void new_game();
 
     // The character's merc (cc.header) next to the player, if alive.
-    void spawn_merc();
+    void spawn_merc(bool from_save = false);   // `from_save`: the save's, its unit seed made in the join's order
 
     // Back in camp after dying: at the town start with full life. Monsters
     // stay as they are.
@@ -843,8 +957,7 @@ struct World {
     // The player came to `level` from `from`: `from`'s NPC states are kept,
     // `level`'s taken back (made at their start the first time).
     void swap_npcs(const Level* from);
-    // The party left `from`: a town's vendors restock at their next
-    // opening (FUN_00537340).
+    // The party left `from`: a town's vendors restock at their next opening.
     void leave_town(const Level* from);
     void swap_npc_states(const Level* from);         // swap_npcs without the players' level change hooks
     void stones_up();                      // the Cairn Stones as their room comes up (InitFn 6)
@@ -852,52 +965,31 @@ struct World {
     bool stones_pending = false;           // on Stony Field, the stones not up yet
     int stones_portal_in = 0;              // quest steps to the stones' portal: 1 tick (0x59366e -> FUN_00592d50), 0 none
 
-    // Leaving the level: past its edge, collision and drawing already
-    // use the level next to it in the act (Level::nearby), so the player
-    // walks straight on; once they stand outside this map they belong to
-    // that level — everything moves by the offset between the two. A
-    // click toward a level the layout placed but d2d doesn't build yet
-    // (Cold Plains) is logged.
+    // Leaving the level: past its edge, collision and drawing already use the level next to it in the act
+    // (Level::nearby), so the player walks straight on; once they stand outside this map they belong to that
+    // level — everything moves by the offset between the two.
     void cross_level();
-    // The Den's monsters after a death (a1q1.cpp FUN_00590260): the last
-    // five are counted down in the quest log; the last one clears it, and a
-    // player who's earned the reward says so (event 0x23: the class's
-    // act1_complete_den, LAB_005900e0).
-    // Nothing till every Den room has populated (rules::DenQuest::killed).
-    // ponytail: counted when the number drops (game.exe: on each death,
-    // and the count resent at log 4 with 6 or more, a monster back up).
+    // The Den's monsters after a death.
     void den_count(std::uint32_t now_ms);
     [[nodiscard]] static const char* level_name(const Level& level);
 
-    // Taking a warp (a cave mouth): a click by one walks there; close to
-    // it, the player goes to the level it leads to and stands at that
-    // level's warp back, at its ExitWalk. Everything with the player
-    // (merc, pets) comes along; the automap and monsters are the new level's.
-    // Close (FUN_00548b00 case 5): warp_close; a click further off walks
-    // toward its tile unit (drlg.md "Taking a warp").
+    // Taking a warp (a cave mouth): a click by one walks there; close to it, the player goes to the level it
+    // leads to and stands at that level's warp back, at its ExitWalk.
     void use_warp();
+    // Through `warp` now (FUN_005550b0): to the level it leads to, at that level's warp back and its ExitWalk.
+    void travel_warp(const LevelWarp& warp);
     // A click at (x, y) cells is on the warp (FUN_00466870 case 5 ->
     // FUN_00463ee0): its world pixel within LvlWarp's Select box from the
     // tile unit's subtile ((x - y) * 16, (x + y) * 8, FUN_00643260), edges in.
-    [[nodiscard]] static bool warp_clicked(const Level::Warp& warp, float x, float y) {
-        const int unit_x = int(std::floor(warp.unit_x * 5)), unit_y = int(std::floor(warp.unit_y * 5));
-        const float pixel_x = (x - y) * 80 - float((unit_x - unit_y) * 16), pixel_y = (x + y) * 40 - float((unit_x + unit_y) * 8);
-        const auto [select_x, select_y, select_dx, select_dy] = warp.select;
-        return pixel_x >= float(select_x) && pixel_x <= float(select_x + select_dx) && pixel_y >= float(select_y) && pixel_y <= float(select_y + select_dy);
-    }
-    // A point warp_clicked takes: the middle of the warp's select box (a pad's use of it, with no cursor).
-    [[nodiscard]] static std::pair<float, float> warp_click(const Level::Warp& warp) {
-        const int unit_x = int(std::floor(warp.unit_x * 5)), unit_y = int(std::floor(warp.unit_y * 5));
-        const float across = (float(warp.select[0]) + float(warp.select[2]) / 2 + float((unit_x - unit_y) * 16)) / 80;   // x - y
-        const float down = (float(warp.select[1]) + float(warp.select[3]) / 2 + float((unit_x + unit_y) * 8)) / 40;      // x + y
-        return { (down + across) / 2, (down - across) / 2 };
-    }
+    [[nodiscard]] static bool warp_clicked(const LevelWarp& warp, float x, float y);
+    // The cell spot at the middle of the warp's Select box: a click there is on it (warp_clicked).
+    [[nodiscard]] static std::pair<float, float> warp_click_spot(const LevelWarp& warp);
+    // Whether its Select box has an area: LvlWarp's 0 x 0 ones (the sewer trapdoors, the temple stairs, Arreat
+    // Summit's) are taken through an object by them, not a click.
+    [[nodiscard]] static bool warp_has_click_box(const LevelWarp& warp);
     // Within reach of the warp's tile unit: rules::unit_distance (the
-    // player's size 2, a warp unit's 0) under 5 (FUN_00641530).
-    [[nodiscard]] static bool warp_close(const Level::Warp& warp, float x, float y) {
-        const auto subtile = [](float cells) { return int(std::floor(cells * 5)); };
-        return d2d::rules::unit_distance(subtile(x) - subtile(warp.unit_x), subtile(y) - subtile(warp.unit_y), 2, 0) < 5;
-    }
+    // player's size 2, a warp unit's 0) under rules::kWarpReach (FUN_00641530).
+    [[nodiscard]] static bool warp_close(const LevelWarp& warp, float x, float y);
     bool host_warps = false;   // a joined game: the host takes warps; d2d follows its 0x15 there
 
     // Into level `to` near (ax, ay): everything with the player (merc, pets)
@@ -909,18 +1001,17 @@ struct World {
     // when free, else the least |dx| + |dy| in the first ring that has one, rings 1 to 49.
     // Level::nearest_free scans each ring in another order and goes out to ring 199, so it lands
     // on another subtile. No spot: nullopt, the warp is not taken (FUN_00554ea0 returns 0).
-    [[nodiscard]] static std::optional<std::pair<float, float>> warp_arrival(const Level& level, float unit_x, float unit_y) {
-        const auto spot = level.warp_spot(int(std::floor(unit_x * 5)), int(std::floor(unit_y * 5)));
-        if (!spot) return std::nullopt;
-        return std::pair{ (float(spot->first) + 0.5f) / 5, (float(spot->second) + 0.5f) / 5 };
-    }
+    [[nodiscard]] static std::optional<std::pair<float, float>> warp_arrival(const Level& level, float unit_x, float unit_y);
     std::vector<d2d::rules::QuestMsg> quest_talk(int hc_idx, bool fresh = true);   // every quest's messages from that NPC (fresh: rolls the guard's line)
     void andariel_died(const Fight::Kill& kill, std::uint32_t now_ms);
+    void quests_left(int id);   // the quest records' leave hooks for the acting player, `id`
     void mephisto_died(const Fight::Kill& kill, std::uint32_t now_ms);
     void mephisto_bridge(std::uint32_t now_ms);
+    void gidbinn_stand(std::uint32_t now_ms);   // Ormus's walk to the Gidbinn stand and its modes (a3q3)
     void blood_raven_died(std::uint32_t now_ms);
     void radament_died(const Fight::Kill& kill, std::uint32_t now_ms);
-    // (x, y) in the room of (from_x, from_y) or one next to it (FUN_00463740).
+    [[nodiscard]] std::string killer_name(const Fight::Hero::Striker& killer) const;   // the slain message's (FUN_0049eb10), "" none
+    // (x, y) in the room of (from_x, from_y) or one next to it.
     [[nodiscard]] bool near_room(float from_x, float from_y, float x, float y) const;
     void transmute(std::uint32_t now_ms);
     void canyon_portal(std::uint32_t now_ms);
@@ -935,22 +1026,26 @@ struct World {
     void tower_treasure(std::uint32_t now_ms);
     void tower_treasure_made();            // FUN_005954f0
     void stamina_frame();                  // a 40 ms frame's stamina drain / regen
+    void replenish_frame(std::uint32_t tick_ms);   // a 40 ms frame of the items' timer 3: replenish durability / quantity (FUN_00562d30)
+    void replenish_ground_frame();         // the same for the items on the floors
+    void ground_expiry_frame(std::uint32_t frame, bool rooms_came_up = false);   // the floors' items' time, after the rooms' sweep: game frame `frame` (game +0xa8)
+    void ground_rooms_up();                // the same right after rooms come up (fight.rooms_up): stamp and wake only
+    void make_client_players();            // the players here without a client unit seed take theirs (after fight.rooms_up)
     void life_update_frame(std::uint32_t tick_ms);   // a 40 ms frame's life update to the client (FUN_0052d980; rules::life_update_frame)
     [[nodiscard]] int walk_percent(const Player& player, std::uint32_t now_ms) const;   // a player's walk % (FUN_00623f50)
     [[nodiscard]] static int walk_percent(const GameData& data, int save_class, bool run, int frw, bool chilled, int velocity_pct = 0);   // the same from its parts
     void footstep_frame(std::uint32_t tick_ms);   // the player's footsteps on this tick (FUN_004caf60)
     void find_voice(std::uint32_t tick_ms);       // the class's find line 62 ticks into a level (FUN_004cc270)
     [[nodiscard]] bool game_quest_done(std::size_t quest) const;   // the game's flag 13 on a quest
-    // A town NPC's greeting row (FUN_004e0590, `kind` as rules::greeting_row), never the
-    // one it said last (twenty draws), 0 none.
+    // A town NPC's greeting row, never the one it said last (twenty draws), 0 none.
     int greet_sound(const Npc& npc, int kind);
     std::unordered_map<int, int> greeted_with;   // by MonStats class: its last greeting (the record's +0x10)
     std::unordered_map<int, std::array<int, 2>> group_last;   // by a sound group's first row: its last two plays (+0x64 / +0x68)
     // The quest chain from `quest`'s +0xf0 (d2d::rules::chain).
     void chain(int quest) { d2d::rules::chain(quest, den, burial, cain, tower, tools, andy); }
-    // Tools of the Trade: whether the player has the Horadric Malus
-    // (FUN_00558110 'hdm '); the malus stand operated (OperateFn 21).
+    // Tools of the Trade: whether the player has the Horadric Malus; the malus stand operated (OperateFn 21).
     bool holding_malus() const;
+    [[nodiscard]] bool malus_party() const;   // the malus held by the player or a party member (FUN_00591cd0): Tools of the Trade's log
     void malus_stand(int npc_index, std::uint32_t now_ms);
     // The Search for Cain's objects (the tree, the stones, the Gibbet).
     void cain_operate(int npc_index, std::uint32_t now_ms);
@@ -959,60 +1054,76 @@ struct World {
     // Tristram (-1: not out), `stage` the AI data's +0x14 (-1: the Gibbet
     // still opening), `tries` +0x18, `next` his next think.
     // Subtiles: where he heads (AI +0xc / +0x10) and the noted spot (quest +0x9c / +0xa0).
-    struct CainWalk { int npc = -1, stage = -1, tries = 0, x = 0, y = 0, spot_x = 0, spot_y = 0; std::uint32_t next = 0; };
+    // `lifeless`: his life (stat 6) taken by a first think that found the spot noted.
+    struct CainWalk { int npc = -1, stage = -1, tries = 0, x = 0, y = 0, spot_x = 0, spot_y = 0; std::uint32_t next = 0; bool lifeless = false; };
     CainWalk cain_walk;
     Portal cain_portal{};                  // his portal (object 189, at the spot): no twin, not selectable
     std::uint32_t cain_portal_closes = 0;  // when it reaches mode 4 (rules::CainQuest::portal_closed_frame); 0: not due
     void cain_step(std::uint32_t now_ms, float elapsed);
     // Whether the player carries an item of `code`.
     [[nodiscard]] bool carries(std::string_view code) const;
+    [[nodiscard]] bool carries(const Player& player, std::string_view code) const;   // `player`'s, the game's difficulty
     void take_carried(std::string_view code);
     void open_act(int act);                                    // FUN_00538680: the save's progression
     void class_cue(std::string_view line, std::uint32_t at_ms);   // the class's voice: <class>_<line>
+    // The compelling orb's break: its mist to object 386 (FUN_005dfee0); when it lands, now_ms without one.
+    std::uint32_t orb_mist(const Monster& orb, std::uint32_t now_ms);
+    bool place_camp_cain();                                        // camp Cain made by his start object (FUN_00592960); false: no spot
+    bool camp_cain_placed = false;                                 // placed since the town's NPC states were last current
+    void camp_cain_state();                                        // those states take his new spot once they're current
     void music_cue(std::string_view sound);                       // one-shot quest music
     void music_cue_near(std::string_view sound, float x, float y);   // to each player whose room or one next to it holds (x, y)
     void give_item(std::string_view code, std::uint32_t now_ms, int ilvl = 1, int quality = 2);
+    // An item into a player's inventory (event 4, 0x543d80(game, player, item)):
+    // only the records the item is bound to as it's made (Items.txt quest - 1,
+    // FUN_00555d20 at 0x555d82), as FUN_005439a0 walks the item's list (+0x74).
+    // Raised by the ground pickup into a body slot or the bags (FUN_00563560:
+    // FUN_00562e00, FUN_005600a0; not the belt or a stack) or into the hand
+    // (FUN_0055cf50 at 0x55d0ad, gold apart), taking one's corpse
+    // (FUN_00562f30, FUN_005600a0), the death putting what was worn and held on
+    // the corpse (FUN_0057f700) and a save's corpse made as it loads
+    // (FUN_005335e0 mode 1 -> FUN_00531520); not by a quest's gift
+    // (FUN_005466b0 places with FUN_00560200) nor a move from the cursor into a
+    // grid. FUN_00543d80's seventh caller, FUN_00531390 (0x53149c), isn't read
+    // here. `corpse`: the event's player
+    // is the corpse (EDX at 0x57f9c1 / 0x531625), a player unit whose quest
+    // records are new and clear (0x55536f -> FUN_005348c0 -> FUN_00621f90 ->
+    // FUN_0065c430).
+    void item_event(std::string_view code, std::uint32_t now_ms, bool corpse = false);
+    void item_drop_event(std::string_view code);   // event 5: an item the player dropped (0x543db0)
+    // Whether the player has waypoint `index` (FUN_00660e50), false for -1.
+    [[nodiscard]] bool has_waypoint(int index) const { return index >= 0 && index < 40 && (actor->character.header.waypoints[std::size_t(actor->character.header.active_difficulty())][std::size_t(index >> 3)] & (1 << (index & 7))) != 0; }
     void set_waypoint(int index) { if (index >= 0 && index < 40) actor->character.header.waypoints[std::size_t(actor->character.header.active_difficulty())][std::size_t(index >> 3)] |= std::uint8_t(1 << (index & 7)); }
 
-    // Dying (FUN_00580ec0 → FUN_00535ab0), killed by a monster:
-    // - experience (FUN_005359f0): DifficultyLevels DeathExpPenalty % of the
-    //   level's span (0 / 5 / 10), never below the level's start + 1;
-    // - gold (FUN_005357d0): min(level, 20) % of carried and stashed gold,
-    //   in single player at most what leaves level x 500, and only from the
-    //   purse; the rest of the purse falls where the player dies
-    //   (FUN_00535510: one pile, FUN_0055a090 splits only past 2,000,000,000;
-    //   the player owns it), the purse is emptied, goldlost (175) is set
-    //   (Player::gold_lost: the death screen's line, FUN_00453100).
+    // Dying, killed by a monster: - experience: DifficultyLevels DeathExpPenalty % of the.
     void death_penalty(std::uint32_t now_ms);
-    // The death played out (mode 0x11; FUN_0057fca0 → FUN_0057f700): a
-    // corpse where the player lies with what they wore and held, and 75% of
-    // the experience lost. They go on without it.
-    void make_corpse();
-    // Taking one's corpse (FUN_0057fb70): its experience back, each item to
-    // its slot when that's free (FUN_00562f30), its requirements met
-    // (FUN_0062eaf0: rules::can_wear) and held with the other hand's
-    // (FUN_0055f2d0: its own slot taken and the other side free, it goes
-    // there, rules::corpse_slot), else to the inventory; what doesn't fit
-    // stays on it. The body slots in order, 1..12 (FUN_00562f30's walk).
-    // It goes once it's empty.
+    // The death played out: a corpse where the player lies with what they wore and held, and 75% of the
+    // experience lost.
+    void make_corpse(std::uint32_t now_ms);
+    // Taking one's corpse.
     void take_corpse_items(std::size_t corpse_index, std::uint32_t now_ms);
 
-    // Reading a Scroll of Town Portal or a Tome's charge (C->S 0x20 on the
-    // item, FUN_0055e170 -> books.txt pSpell 2, FUN_005be290): the pair opens
-    // on this tick, no cast, whatever the player is doing; not dead, not in
-    // town, not with an item in hand. The old pair goes first; the scroll's
-    // used up, or the tome's quantity goes down, only when the new one
-    // opened. The skill bar's Town Portal (skill 220, srvdofunc 113) is the
-    // cast.
+    // The actor's scroll and tome counts (Hero::tomes, rules/items/tome_count.hpp) as an item moves.
+    void tome_apply(const std::optional<d2d::rules::TomeChange>& change);
+    void tome_add(const d2d::d2s::Item& item);      // FUN_0055c270: into the player's things
+    void tome_remove(const d2d::d2s::Item& item);   // FUN_0055c6e0: out of them
+    void tome_rebuild();                            // FUN_0055fa40: worked out again
+    // Each item in the actor's list whose id isn't in `before` added (a buy, a gift, a transmute).
+    void tome_add_new(const std::vector<int>& before);
+    [[nodiscard]] std::vector<int> item_ids_now() const;
+    // A ground pickup into a carried tome (FUN_00560020): the count takes what each tome gained.
+    void tome_add_grown(const std::vector<std::pair<int, int>>& before);
+    [[nodiscard]] std::vector<std::pair<int, int>> item_quantities_now() const;
+
+    // A scroll or tome skill's cast (srvdofunc 113): the first item that feeds it is read.
+    void read_skill_item(int skill, std::uint32_t now_ms);
+    // Reading a Scroll of Town Portal or a Tome's charge.
     void read_portal(std::vector<d2d::d2s::Item>::iterator scroll, std::uint32_t now_ms);
-    // Town Portal's action frame: a portal by the player and its twin at the
-    // town's portal spot (FUN_0056d130 → FUN_0056cf40, spawn index 11);
-    // the old pair goes. By the player: portal_spot from the caster; none,
-    // no portal (false).
+    // Town Portal's action frame: a portal by the player and its twin at the town's portal spot; the old pair
+    // goes.
     void open_portal(std::uint32_t now_ms);
-    // A town portal pair `pair` closes (FUN_00535430 / FUN_00584870): an end
-    // on the Summit counts out of the Rite (RiteQuest::portal_closed); a
-    // player walking to either end stops taking it (take_portal -1).
+    // A town portal pair `pair` closes: an end on the Summit counts out of the Rite (RiteQuest::portal_closed);
+    // a player walking to either end stops taking it (take_portal -1).
     void close_portal_pair(std::size_t pair);
     bool open_portal_at(float portal_x, float portal_y, std::uint32_t now_ms, int pair = -1);   // -1: the actor's own pair
     // FUN_0056d130's spot (FUN_0064e810, field_spot): from (x, y) cells, a
@@ -1023,19 +1134,22 @@ struct World {
     // Who's in whose way on the player's level now: the players, their
     // mercs, the monsters and pets about (Fight::crowd).
     [[nodiscard]] Crowd crowd_now();
-    // Walking into one: out by the other (OperateFn 15, FUN_00584870).
+    // Walking into one: out by the other.
     void use_portal(std::uint32_t now_ms);
 
     // NPC deals (protocol.hpp): the windows, buying, selling, repairing,
     // identifying, hiring. True when `c` was one.
     bool deal(const Command& command, std::uint32_t now_ms);
-    // A belt put on or taken off: what the boxes it lacks held, to the
-    // inventory or the floor (rules::spill_belt, FUN_005608c0).
+    // A belt put on or taken off: what the boxes it lacks held, to the inventory or the floor.
     void spill_belt(std::uint32_t now_ms);
+    // A chest round's drops put as they're rolled, round `object` on `onto` (null: this level).
+    [[nodiscard]] d2d::rules::Placement chest_place(const Npc& object, int here, std::uint32_t now_ms, const Level* onto = nullptr);
+    // After a change of gear: each hand skill fits what the hands hold now.
+    void hand_skills(std::uint32_t now_ms);
+    // Each player's Player::hand_status, at the end of a level's tick.
+    void hand_statuses(std::uint32_t now_ms);
 
-    // A command from the player, checked and applied. game.exe's dispatcher
-    // (FUN_0054d750) gates most packets on FUN_0057eec0(1, 0, 0): state
-    // 0x36, or mode 0 / 0x11; walking passes (network.md).
+    // A command from the player, checked and applied.
     void apply(const Command& command, std::uint32_t now_ms);
 
     // One step of the game: the player's commands, then the world. The
@@ -1070,6 +1184,8 @@ struct World {
     void swap_to(const Level* destination);
     void go_alone(const Level* destination, float arrive_x, float arrive_y, const char* how);
     [[nodiscard]] bool here(const Player& player) const { return !split_levels || !player.on_level || player.on_level == level; }
+    // The local player a town NPC looks at on this level's turn (FUN_004b13a0's): the lead, or none when it's elsewhere.
+    [[nodiscard]] const UnitState* look_viewer() const;
     void tick_level(std::span<const Order> orders, std::uint32_t now_ms, std::uint32_t last_ms);
     std::vector<std::uint32_t> day_frames;           // this tick's day frames, for every turn's players (the day steps once)
     bool first_turn = true;

@@ -119,7 +119,7 @@ inline std::vector<Entry> build(const txt::Table& itemtypes, const txt::Table& w
     table[1].code = "lit"; table[2].code = "med"; table[3].code = "hvy";
     int cursor = 4;
     auto reserved = [](int index) { return index < int(kReservedType.size()) ? int(kReservedType[std::size_t(index)]) : 0; };
-    for (const txt::Table* source_table : { &weapons, &armor, &misc }) {
+    for (const txt::Table* source_table : { &weapons, &armor, &misc }) {   // FUN_00504570's order, one table
         const auto c_code = source_table->col("code"), c_alt = source_table->col("alternategfx"),
                    c_type = source_table->col("type"), c_wc = source_table->col("wclass"),
                    c_wc2 = source_table->col("2handedwclass");
@@ -220,7 +220,8 @@ inline std::unordered_map<std::string, Piece> pieces(const txt::Table& weapons, 
             if (table->get(row, "type") == "circ") piece.component = 16;   // circlets aren't drawn (compcode.md)
             int layer_count = 0;
             for (const char* col : { "Torso", "Legs", "rArm", "lArm", "rSPad", "lSPad" }) {
-                const auto value = table->get(row, col);
+                // armor.txt's alone, read by name there; weapons and misc items have no layers
+                const auto value = table == &armor ? table->get(row, col) : table->get(row, table->col(col));
                 piece.tiers[std::size_t(layer_count++)] = value.empty() ? -1 : std::atoi(std::string(value).c_str());
             }
             out.emplace(code, std::move(piece));
@@ -264,17 +265,22 @@ template <class F> void each_layer(const std::unordered_map<std::string, Piece>&
     }
 }
 
-// A character's look (the d2s header's 16 appearance bytes) from what it
+enum class LookTarget { sprite, save };
+
+// A character's look from what it
 // wears: body locations 1 head, 3 torso, 4 right hand, 5 left hand. Each
 // item goes on its component's layer as its graphic's table index (a one-
 // hand weapon in the left hand on LH); body armour sets TR LG RA LA S1 S2 to
-// lit + its tiers. Unworn: TR LG RA LA S1 S2 lit, the rest empty (0xff).
+// lit + its tiers. The save writer (FUN_00568f20, LAB_0056923a)
+// initializes all layers to 0xff before overlaying worn equipment.
+// For a sprite, the six bare body layers are explicitly lit.
 // Checked against the real saves (test_compcode).
 inline std::array<std::uint8_t, 16> look(const std::vector<Entry>& table, const std::unordered_map<std::string, Piece>& pcs,
-                                         const std::vector<Worn>& worn) {
+                                         const std::vector<Worn>& worn, LookTarget target = LookTarget::sprite) {
     std::array<std::uint8_t, 16> tints;
     tints.fill(0xff);
-    for (int lit_layer : { 1, 2, 3, 4, 8, 9 }) tints[std::size_t(lit_layer)] = 1;   // FUN_0064f420's layers
+    if (target == LookTarget::sprite)
+        for (int lit_layer : { 1, 2, 3, 4, 8, 9 }) tints[std::size_t(lit_layer)] = 1;
     auto index = [&](const std::string& gfx) -> std::uint8_t {
         for (std::size_t i = 1; i < table.size() && i < 0xff; ++i) if (table[i].code == gfx) return std::uint8_t(i);
         return 0xff;

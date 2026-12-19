@@ -15,23 +15,34 @@
 // each brought up in $ORDER and populated, then every container its rooms
 // made opened, on the game's one object seed: as tools/emu objgroups.py
 // <seed> game prints game.exe's.
+// drlg-dump <mpq dir> <seed> 1 [<out dir>] camp: the Rogue Encampment's rooms' room1 seeds with the rooms
+// brought up in $ORDER (preset_room1_seeds), as tools/emu camp_room1.py prints game.exe's.
+// drlg-dump <mpq dir> <seed> 1 [<out dir>] camptiles: the camp's picked tiles (GameData::town's Level::picks,
+// lay_camp_picks), a line a tile sorted, as tools/emu camp_tiles.py prints game.exe's. With $ORDER set (list,
+// reverse, shuffle) the camp is laid again with its rooms brought up in that order, as camp_tiles_order.py's.
 #include <drlg.hpp>
 #include <drops.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <hire.hpp>
 #include <install.hpp>
+#include <level.hpp>
 #include <level_ids.hpp>
 #include <maze.hpp>
 #include <mpq.hpp>
+#include <npc.hpp>
 #include <outdoor.hpp>
 #include <outdoor_data.hpp>
+#include <roof_pops.hpp>
 #include <room_tiles.hpp>
 #include <rules.hpp>
 #include <shrines.hpp>
+#include <spawning.hpp>
 #include <tile_pick.hpp>
 #include <town_npcs.hpp>
 #include <txt.hpp>
 #include <uniques.hpp>
+#include <vendor.hpp>
 
 #include <algorithm>
 #include <array>
@@ -140,7 +151,7 @@ static std::string dump(const OutdoorAssets& assets, std::uint32_t seed, int id,
         if (id == level_ids::kRiverOfFlame)                  // FUN_00673320 hangs it under the Chaos Sanctuary
             for (const auto& placement : act4_layout(level_defs(assets.levels), act_seed(seed)))
                 if (placement.level == level_ids::kChaosSanctuary) rect = { placement.x, placement.y, placement.width, placement.height };
-        auto rooms = preset_level ? generate_preset(assets.data, id, width, height, level_seed(seed, id), notes, court_file)
+        std::vector<Outdoor::RoomSeed> rooms = preset_level ? generate_preset(assets.data, id, width, height, level_seed(seed, id), notes, court_file)
                                   : generate_maze(assets.data, maze, id, width, height, level_seed(seed, id), dump_difficulty(), notes, court_file, &rect);
         pf("level %d at %d,%d size %dx%d\n", id, rect[0], rect[1], rect[2], rect[3]);
         auto sorted = rooms;
@@ -181,17 +192,17 @@ static std::string dump(const OutdoorAssets& assets, std::uint32_t seed, int id,
         return out.str();
     }
     const auto act3 = act3_layout(level_defs(assets.levels), act_seed(seed));
-    const auto layout = id >= level_ids::kHarrogath ? act5_layout(level_defs(assets.levels), act_seed(seed))
+    const std::vector<Placed> layout = id >= level_ids::kHarrogath ? act5_layout(level_defs(assets.levels), act_seed(seed))
                       : id >= level_ids::kPandemoniumFortress ? act4_layout(level_defs(assets.levels), act_seed(seed))
                       : id >= level_ids::kKurastDocks ? act3.levels
                       : id >= level_ids::kLutGholein ? act2_layout(level_defs(assets.levels), act_seed(seed)) : act1_from_map_seed(level_defs(assets.levels), seed);
     if (std::getenv("DRLG_LAYOUT"))
         for (const auto& placement : layout) std::fprintf(stderr, "layout %d at %d,%d %dx%d dir %d flip %d flags %x\n", placement.level, placement.x, placement.y, placement.width, placement.height, placement.dir, placement.flip, placement.flags);
-    const auto level = level_ids::act_of(id) == 2 ? act3_outdoor_level(assets.levels, act3, id) : outdoor_level(assets.levels, layout, id);
+    const OutdoorLevel level = level_ids::act_of(id) == 2 ? act3_outdoor_level(assets.levels, act3, id) : outdoor_level(assets.levels, layout, id);
     const auto outdoor = generate_outdoor(assets.data, level, level_seed(seed, id));
     pf("level %d at %d,%d size %dx%d\n", id, level.rect.x, level.rect.y, level.rect.width, level.rect.height);
     pf("flags %x\n", outdoor.flags);
-    for (auto [name, grid] : { std::pair{ "g04", &outdoor.g04 }, { "g18", &outdoor.g18 }, { "g2c", &outdoor.g2c } }) {
+    for (auto [name, grid] : { std::pair{ "g04", &outdoor.g04 }, std::pair{ "g18", &outdoor.g18 }, std::pair{ "g2c", &outdoor.g2c } }) {
         pf("%s %dx%d\n", name, outdoor.cells_wide, outdoor.cells_high);
         for (int y = 0; y < outdoor.cells_high; ++y)
             for (int x = 0; x < outdoor.cells_wide; ++x) pf("%x%c", (*grid)[std::size_t(y * outdoor.cells_wide + x)], x + 1 < outdoor.cells_wide ? ' ' : '\n');
@@ -382,6 +393,7 @@ static std::string dump_game(d2d::game::GameData& game, std::uint32_t seed, cons
 static std::string dump_npcs(d2d::game::GameData& game, std::uint32_t seed, int thinks, int lid) {
     d2d::game::set_map_seed(game, seed, dump_difficulty());
     auto spawning = d2d::game::start_spawning(game, dump_difficulty());
+    spawning.quest_records = false;                      // npcs.py's game has none (objgroups.QUEST_STUBS)
     std::unique_ptr<d2d::game::Level> built;
     if (lid != level_ids::kRogueEncampment) built = d2d::game::build_level(game, *game.builder, lid);
     auto& town = built ? *built : game.town;
@@ -409,6 +421,7 @@ static std::string dump_npcs(d2d::game::GameData& game, std::uint32_t seed, int 
             switch (act.kind) {
             case d2d::rules::NpcAct::Kind::stand: line += " s" + std::to_string(act.frames); break;
             case d2d::rules::NpcAct::Kind::mode: line += " m" + std::to_string(act.mode); break;
+            case d2d::rules::NpcAct::Kind::attack: line += " a"; break;   // Flavie's (navi_think), not a vendor's or an Npc's
             case d2d::rules::NpcAct::Kind::walk:
                 line += " w" + std::to_string(act.x) + ',' + std::to_string(act.y);
                 x = act.x + (++walks % 2 == 0 ? 4 : 0); y = act.y;
@@ -463,6 +476,141 @@ int main(int argc, char** argv) try {
                         out << '\n';
                     }
                 }
+            }
+            if (argc > 5) std::ofstream(fs::path(argv[4]) / (std::to_string(seed) + ".txt")) << out.str();
+            else std::fputs(out.str().c_str(), stdout);
+            if (seed == last) break;
+        }
+        return 0;
+    }
+    // drlg-dump <dir> <seed> <level> pops: its pop zones, then the player at each of $POP_PATH's level subtiles
+    // ("x,y x,y ...") a second apart, the walls a pop hides then and 600 ms on (tools/emu roof_pops.py).
+    if (argc > 4 && std::string(argv[argc - 1]) == "pops") {
+        const char* patch = std::getenv("D2_PATCH_INSTALLER");
+        auto game = d2d::game::load_game_data(dir, patch ? fs::path(patch) : fs::path{}, 1);
+        if (!game) return 1;
+        const auto seed = std::uint32_t(std::stoul(range, nullptr, 0));
+        d2d::game::set_map_seed(*game, seed, dump_difficulty());
+        const auto level = d2d::game::build_level(*game, *game->builder, id);
+        if (!level) return 1;
+        for (const auto& preset : level->pop_presets)
+            for (const auto& zone : preset.zones)
+                std::printf("zone id %d roof %d at %d,%d size %dx%d pad %d\n", zone.id, zone.roof, zone.x, zone.y, zone.width, zone.height, preset.pad);
+        const char* path = std::getenv("POP_PATH");
+        std::istringstream spots(path ? path : "");
+        std::string spot;
+        d2d::game::RoofPops pops;
+        int last_room = -2;
+        std::uint32_t now = 1000;
+        auto hidden_walls = [&](std::uint32_t when) {
+            std::vector<std::string> lines;
+            const auto& shown = level->shown();
+            for (std::size_t cell = 0; cell < shown.size(); ++cell)
+                for (std::size_t index = 0; index < shown[cell].size(); ++index) {
+                    const auto& pick = shown[cell][index];
+                    if (pick.layer != 0 || !pick.tile || !pops.hidden(*level, std::uint32_t(cell), index, pick, when)) continue;
+                    lines.push_back(std::format(" {},{} o{} s{}", cell % std::size_t(level->ds1.width()), cell / std::size_t(level->ds1.width()), int(pick.orient), pick.tile->style));
+                }
+            std::ranges::sort(lines);
+            lines.erase(std::unique(lines.begin(), lines.end()), lines.end());
+            std::string out;
+            for (const auto& line : lines) out += line;
+            return out;
+        };
+        while (spots >> spot) {
+            const auto comma = spot.find(',');
+            if (comma == std::string::npos) continue;
+            const int sub_x = std::atoi(spot.c_str()), sub_y = std::atoi(spot.c_str() + comma + 1);
+            const float cell_x = (float(sub_x) + 0.5f) / 5, cell_y = (float(sub_y) + 0.5f) / 5;
+            const int room = d2d::game::room_of(*level, cell_x, cell_y);
+            const auto around = d2d::game::near_rooms(*game, *level, cell_x, cell_y);
+            pops.moved(*level, room, sub_x, sub_y, around, room != last_room, now);
+            last_room = room;
+            std::printf("at %d,%d\n now%s\n later%s\n", sub_x, sub_y, hidden_walls(now).c_str(), hidden_walls(now + 600).c_str());
+            now += 1000;
+        }
+        return 0;
+    }
+    if (argc > 4 && std::string(argv[argc - 1]) == "camptiles") {
+        const char* patch = std::getenv("D2_PATCH_INSTALLER");
+        auto game = d2d::game::load_game_data(dir, patch ? fs::path(patch) : fs::path{}, 1);
+        if (!game || !game->builder || !game->builder->act1) return 1;
+        const auto dash = range.find('-');
+        const auto first = std::uint32_t(std::stoul(range.substr(0, dash), nullptr, 0));
+        const auto last = dash == std::string::npos ? first : std::uint32_t(std::stoul(range.substr(dash + 1), nullptr, 0));
+        if (last < first) { std::fprintf(stderr, "camptiles: seeds %s run backwards\n", range.c_str()); return 2; }
+        const char* kind = std::getenv("ORDER");
+        for (auto seed = first;; ++seed) {
+            d2d::game::set_map_seed(*game, seed, dump_difficulty());
+            const auto& town = game->town;
+            const auto& assets = *game->builder->act1;
+            if (kind) {                                         // the rooms up in $ORDER (room_rects indices, as camp's)
+                std::size_t rooms = 0;
+                while (d2d::game::level_room(town, rooms)) ++rooms;
+                d2d::game::lay_camp_picks(*game, assets, walk_order(rooms, seed, kind));
+            }
+            const auto heads = game->layouts.prest_automap_dt1s.find(town.id);
+            if (heads == game->layouts.prest_automap_dt1s.end()) return 1;
+            int def = 0;
+            for (const auto& [preset_def, preset] : assets.data.presets)
+                if (preset.level_id == town.id && (def == 0 || preset_def < def)) def = preset_def;
+            const auto list = d2d::drlg::room_dt1_list(assets.data.presets.at(def).dt1_mask, heads->second);
+            std::vector<std::string> lines;
+            for (std::size_t cell = 0; cell < town.picks.size(); ++cell)
+                for (const auto& pick : town.picks[cell]) {
+                    std::string name = "?";
+                    long index = -1;
+                    for (std::size_t file = 0; file < town.dt1s.size() && file < list.size(); ++file) {
+                        const auto tiles = town.dt1s[file].tiles();
+                        if (pick.tile >= tiles.data() && pick.tile < tiles.data() + tiles.size()) { name = list[file]->name; index = long(pick.tile - tiles.data()); }
+                    }
+                    char line[96];
+                    std::snprintf(line, sizeof line, " %s %zu,%zu o%d %s:%ld", pick.layer == 0 ? "wall" : pick.layer == 1 ? "floor" : "shadow",
+                                  cell % std::size_t(town.ds1.width()), cell / std::size_t(town.ds1.width()), int(pick.orient), name.c_str(), index);
+                    lines.emplace_back(line);
+                }
+            std::ranges::sort(lines);
+            lines.erase(std::unique(lines.begin(), lines.end()), lines.end());
+            std::ostringstream out;
+            for (const auto& line : lines) out << line << '\n';
+            if (argc > 5) std::ofstream(fs::path(argv[4]) / (std::to_string(seed) + ".txt")) << out.str();
+            else std::fputs(out.str().c_str(), stdout);
+            if (seed == last) break;
+        }
+        return 0;
+    }
+    if (argc > 4 && std::string(argv[argc - 1]) == "camp") {
+        const char* patch = std::getenv("D2_PATCH_INSTALLER");
+        auto game = d2d::game::load_game_data(dir, patch ? fs::path(patch) : fs::path{}, 1);
+        if (!game || !game->builder || !game->builder->act1) return 1;
+        const char* kind = std::getenv("ORDER");
+        const std::string order_kind = kind ? kind : "shuffle";
+        const auto dash = range.find('-');
+        const auto first = std::uint32_t(std::stoul(range.substr(0, dash), nullptr, 0));
+        const auto last = dash == std::string::npos ? first : std::uint32_t(std::stoul(range.substr(dash + 1), nullptr, 0));
+        if (last < first) { std::fprintf(stderr, "camp: seeds %s run backwards\n", range.c_str()); return 2; }
+        for (auto seed = first;; ++seed) {
+            d2d::game::set_map_seed(*game, seed, dump_difficulty());
+            struct Rect { int x, y; };                          // room_rects: 8x8 rooms, row by row, less the DS1's edge
+            std::vector<Rect> rects;
+            for (int y = 0; y < game->town.ds1.height() - 1; y += 8)
+                for (int x = 0; x < game->town.ds1.width() - 1; x += 8) rects.push_back({ x, y });
+            const auto& assets = *game->builder->act1;
+            const auto row = d2d::drlg::level_row(assets.levels, level_ids::kRogueEncampment);
+            if (!row) return 1;
+            std::vector<std::string> notes;
+            const auto generated = d2d::drlg::generate_preset(assets.data, level_ids::kRogueEncampment, d2d::drlg::to_int(assets.levels.get(*row, "SizeX")),
+                                                              d2d::drlg::to_int(assets.levels.get(*row, "SizeY")),
+                                                              d2d::drlg::level_seed(game->map_seed, level_ids::kRogueEncampment), notes);
+            const auto seeds = d2d::game::preset_room1_seeds(*game, game->town, assets, generated, walk_order(rects.size(), seed, order_kind));
+            std::vector<std::size_t> sorted(rects.size());
+            for (std::size_t i = 0; i < sorted.size(); ++i) sorted[i] = i;
+            std::ranges::sort(sorted, {}, [&](std::size_t index) { return std::tuple(rects[index].y, rects[index].x); });
+            std::ostringstream out;
+            char line[96];
+            for (const auto index : sorted) {
+                std::snprintf(line, sizeof line, "room1 %d,%d seed %08x\n", rects[index].x, rects[index].y, seeds[index]);
+                out << line;
             }
             if (argc > 5) std::ofstream(fs::path(argv[4]) / (std::to_string(seed) + ".txt")) << out.str();
             else std::fputs(out.str().c_str(), stdout);

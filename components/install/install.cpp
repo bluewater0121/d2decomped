@@ -196,7 +196,8 @@ std::string clean_windows_path(std::string_view value) {
 }
 
 std::string pretty(const fs::path& path, const fs::path& home) {
-    const auto text = path_utf8(path), home_text = path_utf8(home);
+    auto text = path_utf8(path);                                    // returned: moves
+    const auto home_text = path_utf8(home);
     if (!home_text.empty() && text.starts_with(home_text) && (text.size() == home_text.size() || text[home_text.size()] == '/'))
         return "~" + text.substr(home_text.size());
     return text;
@@ -314,7 +315,7 @@ std::vector<std::string> windows_subkeys(Hive hive, std::string_view key) {
 
 auto find_file(const fs::path& dir, std::string_view name) -> std::optional<fs::path> {
     std::error_code error;
-    const auto exact = dir / utf8_path(name);
+    auto exact = dir / utf8_path(name);                             // returned: moves
     if (fs::exists(exact, error)) return exact;
     for (const auto& entry : entries(dir))
         if (iequals(path_utf8(entry.filename()), name)) return entry;
@@ -492,6 +493,22 @@ std::string problem(const Install& install) {
     case Version::unknown: return install.patch_mpq.empty() ? "version unknown, no patch_d2.mpq: add LODPatch_114d.exe" : std::string{};
     }
     return {};
+}
+
+// open_game_data's patch order: the explicit layer, LODPatch_114d.exe beside
+// the MPQs, then the install's own patch_d2.mpq, which counts only beside a
+// 1.14d (or unversioned) Game.exe. Without 1.14d's tables (MonStats2 is
+// 1.10's) d2d has no monsters, and the first save read past an empty
+// mon_bin (Sentry D2D-1, a pre-1.10 install).
+std::string patch_problem(const fs::path& data_dir, const fs::path& patch_layer) {
+    std::error_code error;
+    if (!patch_layer.empty() && fs::is_regular_file(patch_layer, error)) return {};
+    if (find_file(data_dir, "LODPatch_114d.exe")) return {};
+    const auto install = classify(data_dir, "");
+    if (!install) return {};   // no d2data.mpq: open_game_data says so itself
+    auto text = problem(*install);
+    if (!text.empty() && !patch_layer.empty()) text += " (patch = " + patch_layer.string() + " not found)";
+    return text;
 }
 
 std::string title(const Install& install) {
@@ -696,8 +713,12 @@ auto detect(const Environment& env) -> std::vector<Install> {
 }
 
 auto resolve_data_dir(std::string_view cli, std::string_view env, const fs::path& exe_dir, const fs::path& cwd,
-                      std::string_view cfg_data) -> DataDir {
-    auto has_data = [](const fs::path& dir) { return !dir.empty() && find_file(dir, "d2data.mpq").has_value(); };
+                      std::string_view cfg_data, bool loose_files) -> DataDir {
+    auto has_archives = [](const fs::path& dir) { return !dir.empty() && find_file(dir, "d2data.mpq").has_value(); };
+    auto has_data = [&](const fs::path& dir) {
+        std::error_code error;
+        return has_archives(dir) || (loose_files && !dir.empty() && fs::is_directory(dir, error));
+    };
     // 1. Given explicitly: used as is, no drop-in check.
     if (!cli.empty() || !env.empty()) {
         const std::string from = cli.empty() ? "D2_MPQ_DIR" : "--data";
@@ -707,7 +728,7 @@ auto resolve_data_dir(std::string_view cli, std::string_view env, const fs::path
     }
     // 2. Drop-in: d2data.mpq beside the binary or in the working dir.
     for (const auto& dir : { exe_dir, cwd })
-        if (has_data(dir)) return { dir, "drop-in", {} };
+        if (has_archives(dir)) return { dir, "drop-in", {} };
     // 3. d2d.cfg (the launcher writes it).
     if (!cfg_data.empty()) {
         const auto dir = utf8_path(cfg_data);

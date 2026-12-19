@@ -51,7 +51,7 @@ apps/d2d/               --join <host>, the TCP/IP join screen, devctl "net"
 ```
 
 `ClientModel` replaces `apply_view` for network games (net-host.md §3);
-`Town` takes its `View` from either source, and the in-process `World` /
+`ClientSession` takes its `View` from either source, and the in-process `World` /
 `LocalTransport` / `ViewEncoder` path is untouched.
 
 ## Milestones
@@ -155,7 +155,7 @@ Focused days, one developer or agent. Each lands alone, tree green.
 
 ### M8. Own movement: prediction and 0x5f — 3 days
 
-- Files: `components/net/client_model`, `d2gs/c2s`, `apps/d2d/town/`
+- Files: `components/net/client_model`, `d2gs/c2s`, `apps/d2d/session/`
   (a network `Command` sink beside `LocalTransport`).
 - Walk / run start locally, then 01 / 03 (u16 subtiles) and 53 / 54;
   repeats inside 200 ms are dropped. 0x95 / 0x96 / 0x18 carry the host's
@@ -169,7 +169,7 @@ Focused days, one developer or agent. Each lands alone, tree green.
 
 - Files: `d2gs/c2s`, `components/net/client_model`,
   `components/game/protocol.hpp` (targets as unit type + id),
-  `apps/d2d/town/`, `store.cpp`, `panels.cpp`.
+  `apps/d2d/session/`, `store.cpp`, `panels.cpp`.
 - 0x13 interact and NPC menus (talk 0x2f / 0x30, trade, hire, waypoint),
   0x3c select skill then 05.. skills, 0x16 pick up, item moves (grid,
   body, belt, cursor, drop, use), 0x32 buy with item id and cost, sell,
@@ -180,8 +180,8 @@ Focused days, one developer or agent. Each lands alone, tree green.
 
 ### M10. Act 1 playable together — 4 days
 
-- Files: `components/net/client_model`; `apps/d2d/ingame.cpp`,
-  `panels.cpp`, `ui.cpp` (chat line, party screen), `town/`.
+- Files: `components/net/client_model`; `apps/d2d/render/ingame.cpp`,
+  `panels.cpp`, `ui.cpp` (chat line, party screen), `session/`.
 - Casts built on the client from 0x4c / 0x4d (Fight's missile rules for
   display only), life bytes (0xab), deaths and corpses (0x8e), other
   players (0x5b / 0x5c / 0x75 / 0x7f), chat and events (0x26 / 0x5a; send
@@ -226,7 +226,7 @@ driven by whisper and Miriam by d2d; Act 3 reached the Blackened Temple.
 |---|---|
 | Party portraits, own mana | ✓ fixed: `self_id` came from our corpse's 0x59 (same name); now only a 0x59 at 0, 0 |
 | Warps | ✓ the host walks to the mouth (`nearest_free` + ExitWalk), takes 0x13; d2d arrives on its reassign |
-| Waypoints | ✓ joined, d2d's World doesn't travel; 0x13 + 0x49 from beside the waypoint, again every 3 s until the host's 0x63 / reassign (a 0x49 before its menu, or within 10 s of a level change, is dropped) |
+| Waypoints | ✓ joined, d2d's World doesn't travel; 0x13 + 0x49 from beside the waypoint, again every 3 s until the host's 0x63 / reassign (a 0x49 before its menu, or within 10 s of a level change, is dropped). Checked through devctl's `cmd waypoint`; the panel's row went only to the local World (no 0x49) until it went through `send()` too. With the host's 0x63 already open for that waypoint, the 0x49 goes at once (waiting for our spot by 0x96, ~3 s apart, cost ~5 s); a walk up to it (or any object) counts as there once the host's player has had its time to walk it (`NetGame::host_spot`) |
 | Caravan / boat (new act) | ✓ the reassign lands outside every level d2d expects: it goes by the last 0x03's area |
 | A quest door the host makes (Duriel's lair) | ✓ the level of the act that holds the reassign's spot |
 | Town portals, teleport (54) | ✓ the host casts; d2d hops where the host says |

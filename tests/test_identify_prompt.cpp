@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // test-links:
 // test-includes: apps/d2d
-#include "gamepad_map.hpp"
-#include "identify_prompt.hpp"
+#include "input/gamepad_map.hpp"
+#include "items/identify_prompt.hpp"
 
 #include <cassert>
 #include <cstdio>
 #include <exception>
 #include <string>
 
-/** Verify the actual Identify prompt for classic, remapped, unbound and invalid-target cases. */
+/** Verify the actual Identify prompt for default, remapped, unbound and invalid-target cases. */
 int main() try {
     using namespace d2d::client;
     pad::Bindings bindings;
-    assert(identify_prompt(bindings, pad::Family::Xbox, true) == "A . Identify item . B Cancel");
-    bindings = pad::skill_buttons_config({}).bindings;
     assert(identify_prompt(bindings, pad::Family::Xbox, true) == "A / RS . Identify item . B Cancel");
     bindings[pad::Action::Interact] = { pad::Bindings::kNone, pad::Button::West };
     assert(identify_prompt(bindings, pad::Family::Xbox, true) == "A / X . Identify item . B Cancel");

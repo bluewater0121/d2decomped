@@ -69,6 +69,8 @@ void __system_allocateHeaps(void) {
 
 // A failed assert, an abort or an uncaught exception ends a 3DS program
 // without a word. Say what it was in the log first.
+namespace d2d::log { void write_pending(); }
+
 namespace {
 void last_words(const char* what, const char* detail = "") {
     d2d::log::write_pending();   // what the background writer still holds, first

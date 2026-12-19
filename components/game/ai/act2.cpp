@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Act 2's think inputs (rules/thinks/act2.hpp reads them).
 #include "ai.hpp"
+#include "ai/units.hpp"
+#include "level.hpp"
 
 #include "gamedata.hpp"
 #include "internal.hpp"
@@ -9,11 +11,14 @@
 #include <monsters.hpp>
 #include <uniques.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace d2d::game {
 
@@ -21,37 +26,56 @@ namespace {
 
 struct Act2Ai : ThinkCtx {
     // The searches (FUN_005dd0b0 mode 1: near_order): the nearest living
-    // kin of its class (FUN_005b0d00, the Panthers'), any other living one
-    // (FUN_005f06b0, the Sand Raider's), by squared distance (FUN_005b0bd0).
+    // kin sharing BaseId (FUN_005b0d00, the Panthers'), any other living
+    // monster with align == 0 (FUN_005f06b0, the Sand Raider's), by squared
+    // distance (FUN_005b0bd0).
     void kin_near(bool any_type) {
         int kin_dist = std::numeric_limits<int>::max();
         for (const int pack_index : near_order([&](const Monster& other) { return &other != &monster; })) {
             const auto& other = pack[std::size_t(pack_index)];
+            if (other.gone || other.mode == "DT" || other.mode == "DD") continue;
+            const bool match = any_type
+                ? other.align == 0
+                : (other.type >= 0 && std::size_t(other.type) < game_data.monsters.types.size()
+                   && game_data.monsters.types[std::size_t(other.type)].base == type_info.base);
+            if (!match) continue;
             const int off_x = subtile(other.unit.x) - x, off_y = subtile(other.unit.y) - y, squared = off_x * off_x + off_y * off_y;
-            if (other.alive() && (any_type || other.type == monster.type) && squared < kin_dist) { kin = pack_index; kin_dist = squared; }
+            if (squared < kin_dist) { kin = pack_index; kin_dist = squared; }
         }
         input.kin = kin >= 0; input.kin_dist = kin_dist;
     }
     void panther() { kin_near(false); }
     void sand_raider() { kin_near(true); }
     // The Greater Mummy's (FUN_005f2a00) within aip5: the count, a corpse
-    // (DD, not raised) and a hurt one, the last found; an lUndead (MonStats
-    // +0xd & 8) not a unique (FUN_005a0180, 8). Radament's (FUN_005f2b10,
-    // class 0xe5): within aip5 + 10, uniques too, on Normal any undead
-    // (FUN_0063e990).
+    // (DD, not raised) and a hurt one (FUN_00625480 != FUN_00625d10, !DT), the
+    // last found; friends (FUN_00650d70) with align != 2 (FUN_006259b0),
+    // selectable and not udead before counting in_reach, an lUndead (MonStats
+    // +0xd & 8) not special (FUN_005a0180, 8: champion/unique/superunique).
+    // Radament's (FUN_005f2b10, class 0xe5): within aip5 + 10, any undead
+    // (FUN_0063e990) in every difficulty, and specials too on Normal only: the
+    // unique test is skipped only while the difficulty byte is 0 (the search
+    // block's +0x18, set at 0x5f2c6e).
     void greater_mummy() {
+        const std::size_t radament_bin_id = std::size_t(d2d::rules::monster_ids::kRadament);
+        const int radament_row = radament_bin_id < game_data.mon_bin.size()
+            ? int(game_data.mon_bin[radament_bin_id])
+            : (game_data.mon_bin.empty() ? d2d::rules::monster_ids::kRadament : -1);
+        const bool radament = monster.type >= 0 && monster.type == radament_row;
+        const int reach = input.aip[4] + (radament ? 10 : 0);
         for (const int pack_index : near_order([&](const Monster& other) { return &other != &monster; })) {
             const auto& other = pack[std::size_t(pack_index)];
-            const int off_x = subtile(other.unit.x) - x, off_y = subtile(other.unit.y) - y, squared = off_x * off_x + off_y * off_y;
-            const bool radament = monster.type == d2d::rules::monster_ids::kRadament;
+            if (other.gone) continue;
+            if (!d2d::rules::friends(monster.align, other.align) || other.align == 2) continue;
+            if (other.corpse_used || other.shatter) continue;
+            if (other.type < 0 || std::size_t(other.type) >= game_data.monsters.types.size()) continue;
             const auto& other_type = game_data.monsters.types[std::size_t(other.type)];
-            if (!(radament && monster.difficulty == 0 ? other_type.undead : other_type.low_undead)) continue;
-            if (!radament && (other.boss == d2d::rules::Boss::unique || other.boss == d2d::rules::Boss::superunique)) continue;
-            const int reach = input.aip[4] + (radament ? 10 : 0);
+            if (!(radament ? other_type.undead : other_type.low_undead)) continue;
+            if (!(radament && monster.difficulty == 0) && other.boss != d2d::rules::Boss::none && other.boss != d2d::rules::Boss::minion) continue;
+            const int off_x = subtile(other.unit.x) - x, off_y = subtile(other.unit.y) - y, squared = off_x * off_x + off_y * off_y;
             if (squared > reach * reach) continue;
             ++input.in_reach;
-            if (other.usable_corpse()) corpse = pack_index;
-            else if (other.alive() && other.hit_points < other.stats.hit_points) aid = pack_index;
+            if (other.mode == "DD") corpse = pack_index;
+            else if (other.life_fine() != other.max_life_fine() && other.mode != "DT") aid = pack_index;
         }
         input.corpse = corpse >= 0; input.aid = aid >= 0;
         corpse_place();
@@ -71,13 +95,26 @@ struct Act2Ai : ThinkCtx {
         // not a plain pack's. A MonStats SetBoss party (FUN_005b2830, +0xc &
         // 0x10) would group too, but no Vulture row has SetBoss or minion1.
         input.grouped = monster.boss == d2d::rules::Boss::minion;
+        // Weak unit within 11 (squared 0x79) in near rooms (FUN_005f30f0 via
+        // FUN_005dd0b0 mode 1): FUN_00625480 / FUN_00625d10 compare in 256ths
+        // against (max_256 / 100) * aip3, avoiding whole-HP max_hp / 100 == 0 truncation.
+        std::vector<int> rooms;
+        for (const auto& [room_level, near_room] : near_rooms(game_data, level, unit.x, unit.y))
+            if (room_level == &level) rooms.push_back(near_room);
+        const auto weak_life = [&](int current_fine, int max_fine) {
+            return std::int64_t(current_fine) <= (std::int64_t(max_fine) / 100) * input.aip[2];
+        };
         for (const auto& foe : foes) {
             const int off_x = subtile(foe.x) - x, off_y = subtile(foe.y) - y;
-            if (foe.alive && off_x * off_x + off_y * off_y <= 0x79 && foe.life_pct <= input.aip[2]) input.victim = true;
+            if (foe.monster != &monster && foe.alive && off_x * off_x + off_y * off_y <= 0x79
+                && std::ranges::contains(rooms, room_of(level, foe.x, foe.y))
+                && (foe.monster ? weak_life(foe.monster->life_fine(), foe.monster->max_life_fine()) : foe.life_pct <= input.aip[2]))
+                input.victim = true;
         }
-        for (const auto& other : pack) {
+        for (const int pack_index : near_order([&](const Monster& other) { return &other != &monster && other.alive(); })) {
+            const auto& other = pack[std::size_t(pack_index)];
             const int off_x = subtile(other.unit.x) - x, off_y = subtile(other.unit.y) - y;
-            if (&other != &monster && other.alive() && off_x * off_x + off_y * off_y <= 0x79 && other.hit_points <= other.stats.hit_points / 100 * input.aip[2])
+            if (off_x * off_x + off_y * off_y <= 0x79 && weak_life(other.life_fine(), other.max_life_fine()))
                 input.victim = true;
         }
         if (monster.ai_state2 != 0 && monster.ai_state3 != 0) {
@@ -86,11 +123,11 @@ struct Act2Ai : ThinkCtx {
                 input.free_spot[0] = std::pair{ monster.ai_state2, monster.ai_state3 };   // keep 1: the point, in a room
         }
     }
-    // Leap (do 77): a free spot past the target (twice it less itself,
-    // FUN_0064e7b0 at its size, 0x3c01) in a clear line (0xc01).
+    // Leap (srvdofunc 77 / 78): FUN_005fd470 (0x5fd6e9..0x5fd7a9) checks the
+    // exact unshifted landing 2*target - self (FUN_0064e7b0 non-town room,
+    // FUN_0064d910 pattern under 0x3c01, FUN_00645910 line under 0xc01).
     void sand_leaper() {
-        const auto landing = free_spot_near(level, crowd, &unit, 2 * target_x - x, 2 * target_y - y, unit.shape.size, 0x3c01);
-        input.usable = landing && !d2d::rules::sight_blocked(x, y, 0, landing->first, landing->second, 0, [this](int at_x, int at_y) { return wallc01(at_x, at_y); });
+        input.usable = spot_and_line_usable(2 * target_x - x, 2 * target_y - y);
     }
     // Search type 0 with a think (Coldworm's, MonAI 66): no target looked for,
     // the think runs anyway; it reads none, so any live foe stands in.

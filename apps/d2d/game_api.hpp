@@ -7,6 +7,7 @@
 #include <ai.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
+#include <cof_anim.hpp>
 #include <cues.hpp>
 #include <fight.hpp>
 #include <game.hpp>
@@ -14,12 +15,15 @@
 #include <gamedata_load.hpp>
 #include <inventory.hpp>
 #include <item_text.hpp>
+#include <level.hpp>
 #include <loot.hpp>
 #include <npc_menu.hpp>
 #include <npc_talk.hpp>
 #include <protocol.hpp>
 #include <replication.hpp>
 #include <rules.hpp>
+#include <spawning.hpp>
+#include <vendor.hpp>
 #include <world.hpp>
 
 #include <filesystem>   // IWYU pragma: keep (namespace fs)
@@ -68,6 +72,7 @@ using game::kModeA1;
 using game::kModeCode;
 using game::kModeDD;
 using game::kModeDT;
+using game::kModeGH;
 using game::kModeNU;
 using game::kModeRN;
 using game::kModeSC;
@@ -76,6 +81,7 @@ using game::kModeTW;
 using game::kModeWL;
 using game::kNpcMenus;
 using game::kNpcTalk;
+using game::kTextWhite;
 using game::kTickMs;
 using game::make_monster;
 using game::kTxtBlue;
@@ -88,6 +94,6 @@ using game::self_cast;
 using game::skill_built;
 using game::split_variants;
 using game::tile_key;
-using game::u16_to_latin1;
+using game::u16_to_utf8;
 
 }  // namespace d2d::client

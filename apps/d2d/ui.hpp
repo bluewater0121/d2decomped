@@ -5,11 +5,13 @@
 #include "common.hpp"
 #include "scene.hpp"
 
+#include <class_anim.hpp>
 #include <dc6.hpp>
 #include <hire_list.hpp>
 #include <palette.hpp>
 #include <quests.hpp>
 #include <rules.hpp>
+#include <shop_action.hpp>
 
 #include <algorithm>
 #include <array>
@@ -17,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -28,16 +31,12 @@ namespace d2d::client {
 
 enum class Screen { Title, Credits, CharSelect, CharCreate, InGame, Video, Cinematics, OtherMultiplayer, TcpIp, Endgame };
 
-// Per-class animation state on the char-create screen. Matches D2's flow:
-// classes idle in place (nu1); on click the "just clicked" class walks
-// forward one time (fw) and then stands in the selected pose (nu3 loop);
-// clicking a different class or Cancel walks the current selected back
-// (bw once) before returning to idle.
-enum class ClassState : std::uint8_t { Idle, Selecting, Selected, Deselecting };
-
+// A class on the char-create screen: game.exe's control state (rules::ClassAnimState: idle nu1, hovered nu2,
+// forward fw, selected nu3, back bw), when it began, and the frame it shows (advance_char_states).
 struct ClassUI {
-    ClassState    state = ClassState::Idle;
+    d2d::rules::ClassAnimState state = d2d::rules::kClassIdle;
     std::uint32_t state_start_ms = 0;
+    int frame = 0;
 };
 
 // Class placement records: the kind-3 records game.exe builds the LoD
@@ -124,6 +123,8 @@ struct Mouse {
     bool press_this_frame = false;     // rising edge
     bool release_this_frame = false;   // falling edge
     bool rpress_this_frame = false;    // right button, rising edge
+    bool rrelease_this_frame = false;  // right button, falling edge
+    bool rdown = false;                // right button (or a Right-hand Skill click key) held
     int  wheel = 0;                    // wheel notches this frame, +up
 };
 
@@ -189,7 +190,34 @@ struct NpcMenuState {
         scroll = moved.first;
         if (list) list->hover = moved.selected;
     }
-    bool blue_hover = false;                 // menu mode 1 (FUN_004b8370): the hovered line in text colour 3, no focus16
+    // The selected line (+0x44; the one drawn lit, -1 none). A window starts at -1
+    // (FUN_004b7eb0) and each line added selectable while it is -1 takes it
+    // (FUN_004b85f0 -> FUN_004b82f0): so the first choosable line is lit as soon as
+    // the menu opens (`select_first`); a mouse move then sets it to the line under
+    // the mouse, or -1 off every line (FUN_004b7200: `track_mouse`). The hire
+    // window ends by selecting -1 (FUN_004b82f0 at 0x4b6356).
+    int selected = -1;
+    int seen_x = std::numeric_limits<int>::min(), seen_y = std::numeric_limits<int>::min();   // the mouse as last seen: only a move selects
+    // FUN_004b82f0: select line `index` (-1 none); false where game.exe halts (not a line, or a header).
+    bool select_line(int index) {
+        std::vector<bool> choosable;
+        for (const auto& line : lines) choosable.push_back(!line.header);
+        return d2d::rules::select_line(selected, choosable, index);
+    }
+    // FUN_004b85f0's rule once every line is in: the first choosable line is selected.
+    void select_first() {
+        for (std::size_t i = 0; i < lines.size(); ++i)
+            if (!lines[i].header) { selected = int(i); return; }
+        selected = -1;
+    }
+    // FUN_004b7200 on a mouse move: the line under the mouse (FUN_004b7180), -1 if none. The
+    // first sight of the mouse only records where it is.
+    void track_mouse(int mouse_x, int mouse_y, int pad_y = 0) {
+        const bool first = seen_x == std::numeric_limits<int>::min();
+        const bool moved = mouse_x != seen_x || mouse_y != seen_y;
+        seen_x = mouse_x; seen_y = mouse_y;
+        if (!first && moved) selected = line_at(mouse_x, mouse_y, pad_y);
+    }
     // Each list row's lines with text (FUN_004be340 / FUN_004bea50 count those).
     [[nodiscard]] std::vector<int> list_lines() const {
         std::vector<int> counts;
@@ -201,18 +229,29 @@ struct NpcMenuState {
     // baseline - 0xb < my < baseline + 4, edges out, the first match. Only
     // that band counts, not the line's height: the hire window's "cancel"
     // (0x13b high) is taken at its baseline alone, below the list box.
-    [[nodiscard]] int line_at(int mouse_x, int mouse_y) const {
-        if (npc < 0 || mouse_x <= x + 0xf || mouse_x >= x + box_width - 0xf) return -1;
+    // pad_y widens each row to its own height for touch. Padding stays inside
+    // the row so it does not take the next line. The list box wins first.
+    [[nodiscard]] int line_at(int mouse_x, int mouse_y, int pad_y = 0) const {
+        if (npc < 0) return -1;
+        if (pad_y == 0) {
+            if (mouse_x <= x + 0xf || mouse_x >= x + box_width - 0xf) return -1;
+        } else if (mouse_x < x || mouse_x >= x + box_width) return -1;
+        if (list && d2d::rules::list_contains(list->box, mouse_x, mouse_y)) return -1;
         int base = y;
         for (std::size_t i = 0; i < lines.size(); ++i) {
             base += lines[i].height;
-            if (!lines[i].header && mouse_y > base - 0xb && mouse_y < base + 4) return int(i);
+            if (lines[i].header) continue;
+            if (pad_y == 0) {
+                if (mouse_y > base - 0xb && mouse_y < base + 4) return int(i);
+            } else if (mouse_y > base - lines[i].height && mouse_y <= base) return int(i);
         }
         return -1;
     }
 };
 
+// FUN_00453ab0 supplies game.exe's selected-line marker sprite; d2d reads the typed scene sprite directly.
 void layout_npc_menu(const Scene& scene, NpcMenuState& menu, int screen_x, int screen_y);
+void layout_npc_menu_touch(const Scene& scene, NpcMenuState& menu);
 
 // clvl and the unidentified item count adjust the table like game.exe:
 // Kashya gains "hire" above level 7 (FUN_004b66b0 -> FUN_004b6410
@@ -237,9 +276,9 @@ std::string resurrect_line(const Scene& scene, int merc_type, int name_index, in
 NpcMenuState open_respec_menu(const Scene& scene, int npc, int screen_x, int screen_y);
 // A refused store buy's or sale's box (FUN_004b53f0): the result's text, red, over
 // "Continue" (0xd4b), at the mouse.
-// ponytail: the store stays as it was under it; what game.exe's state 6
-// (FUN_00487d30: 0x7bcbf0 = 7) and Continue's FUN_004b9a00(1) (0x4b4cf0)
-// do to the store panel isn't traced.
+// Under it the store's panel takes no clicks and its buttons are up
+// (rules::Store::refused); Continue (LAB_004b4cf0) clicks (FUN_004b9a00(1)),
+// closes the box and leaves the store open (0x7c0c6b = 3).
 NpcMenuState open_trade_refused(const Scene& scene, int npc, d2d::rules::Trade result, int mouse_x, int mouse_y);
 
 // The talk submenu (FUN_004b5890): header "talk" (gold), "introduction"
@@ -269,7 +308,7 @@ int talk_topic(const NpcTalk& talk, bool intro, int cls, d2d::rules::Rng& rng,
 // (lines-1)*18 + 112. A line that meets the box is drawn for the glyph
 // rows inside it (FUN_00501df0); one clear of the box is not drawn.
 // The voice is the string's sound in the table at 0x72b0e0 (FUN_004e0650,
-// speech_sound.hpp), started with the speech (town/update.cpp).
+// speech_sound.hpp), started with the speech (session/update.cpp).
 struct Speech {
     int npc = -1;
     std::vector<std::string> lines;
@@ -287,28 +326,42 @@ struct Speech {
 inline constexpr int kSpeechBoxTop = 12 - 5;
 inline constexpr int kSpeechBoxBottom = kSpeechBoxTop + 0x7a;
 
+[[nodiscard]] inline int touch_speech_box_height(int line_count, float top_inset, float bottom_inset) {
+    const int wanted = std::max(0x7a, 24 + std::max(line_count, 0) * 18);
+    const int max_h = std::max(0x7a, int(600.f - bottom_inset - 12.f - top_inset - 10.f));
+    return std::min(wanted, max_h);
+}
+
+[[nodiscard]] inline int touch_speech_box_top(int box_h, float top_inset, float bottom_inset) {
+    return std::max(int(top_inset + 10.f), int(600.f - bottom_inset - 12.f - float(box_h)));
+}
+
 // FUN_0049d5a0 draws a line whole while it sits in the box, and FUN_00501df0
 // draws one that only partly sits there. The glyph is the cell ending on
 // the baseline. False: the line is clear of the box.
-inline bool speech_line_visible(int baseline, int cell) {
+inline bool speech_line_visible(int baseline, int cell, int box_top = kSpeechBoxTop, int box_bottom = kSpeechBoxBottom) {
     const int glyph_top = baseline - cell + 1;
-    return glyph_top < kSpeechBoxBottom && baseline >= kSpeechBoxTop;
+    return glyph_top < box_bottom && baseline >= box_top;
 }
 
 Speech start_speech(const Scene& scene, int npc, std::uint16_t string, std::uint32_t now_ms);
 
-void draw_speech(std::vector<std::uint8_t>& framebuffer, const Scene& scene, const Speech& speech, std::uint32_t now_ms);
+void draw_speech(std::vector<std::uint8_t>& framebuffer, const Scene& scene, const Speech& speech, std::uint32_t now_ms, bool touch_layout = false);
 
-// FUN_004b8100: a black box at draw mode 1 (half transparent), each line's
-// text with its baseline at the box top + the heights so far + its own;
-// the hovered entry gets focus16 (frame = draw count % 7) bottom-anchored
-// at (x - 24, baseline + 4) and (x + width + 2, baseline + 4).
+// FUN_004b8100: a black box at draw mode 1 (half transparent) in its frame of
+// boxpieces (FUN_00452e50 on x .. x + w - 1, y .. y + h - 1), each line's text
+// with its baseline at the box top + the heights so far + its own; the
+// selected line in text colour 3. That's menu mode 1 (+0x5c, FUN_004b8370),
+// which every NPC window d2d opens sets: the menu 0x4b4927, talk 0x4b58fa,
+// respec 0x4b5b44, a refused trade 0x4b55c1, hire 0x4b5d26. Mode 2, the
+// window's default (FUN_004b7eb0), draws UI\CURSOR\focus16 either side
+// instead; d2d has no window left in it.
 void draw_npc_menu(std::vector<std::uint8_t>& framebuffer, const Scene& scene, const NpcMenuState& menu,
-                   int mouse_x, int mouse_y, std::uint32_t now_ms);
-// The menu's pieces: the box darkened to half (draw mode 1), and focus16's
-// marks either side of a line `width` wide from x, its baseline at `base`.
+                   std::uint32_t now_ms);
+// The box darkened to half (draw mode 1).
 void shade_box(std::vector<std::uint8_t>& framebuffer, int x, int y, int width, int height);
-void draw_focus(std::vector<std::uint8_t>& framebuffer, const Scene& scene, int x, int base, int width, std::uint32_t now_ms);
+// FUN_00452e50: UI\menu\boxpieces round {left, top, last_x, last_y} (rules::box_piece_cels).
+void draw_box_frame(std::vector<std::uint8_t>& framebuffer, const Scene& scene, int left, int top, int last_x, int last_y);
 
 // The character-creation screen over the Character it makes; name entry
 // (SDL text input) fills Character::name, capped at 15 chars like D2's
@@ -334,7 +387,7 @@ struct CharCreateUI : Character {
     std::string cancel_label;
     std::string hardcore_label;
     std::string expansion_label;   // 0x58cb "Expansion Character"
-    // Selected-class name from string.tbl (u16 → Latin-1). Empty when
+    // Selected-class name from string.tbl (u16 → UTF-8). Empty when
     // no class is picked yet.
     std::string selected_name;
 };
@@ -373,7 +426,7 @@ inline void disarm(Button& button) {
     button.clicked = false;
 }
 
-// Parse D2's UTF-16LE-with-BOM credits.txt into Latin-1 lines. The file's
+// Parse D2's UTF-16LE-with-BOM credits.txt into UTF-8 lines (tbl text_units.hpp). The file's
 // section headers use a '*' prefix. Skips empty lines but keeps '*' lines
 // as-is (renderer decides whether to style them).
 std::vector<std::string> parse_credits_utf16(std::span<const std::byte> bytes);

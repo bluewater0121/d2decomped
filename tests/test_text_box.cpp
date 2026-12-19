@@ -71,9 +71,11 @@ static void baseline_pixels() {
     std::vector<std::byte> metrics(26);
     metrics[0] = std::byte{'W'}; metrics[1] = std::byte{'o'};
     metrics[2] = std::byte{'o'}; metrics[3] = std::byte{'!'}; metrics[4] = std::byte{1};
+    metrics[8] = std::byte{1};   // one record, found by FUN_00501690's search (the Latin finder indexes 0..0xff)
     metrics[10] = std::byte{2}; metrics[12] = std::byte{'A'};
     metrics[15] = std::byte{2}; metrics[16] = std::byte{2};
-    const d2d::font::Font font(metrics, d2d::dc6::Sprite(sprite));
+    d2d::font::Font font(metrics, d2d::dc6::Sprite(sprite));
+    font.search_glyphs(true);
     std::array<d2d::palette::Rgba, 256> colours{};
     colours[1] = { 255, 255, 255, 255 };
     const d2d::palette::Palette palette(colours);
@@ -101,6 +103,17 @@ int main(int argc, char** argv) try {
     assert(empty.size() == 1 && empty[0].text.empty());
     const auto tiny = d2d::font::text_box_rows("abc", 0, 100, 1, 100, 10, measure);
     assert(tiny.size() == 3 && tiny[0].text == "a" && tiny[2].text == "c");
+    // A char-select slot (record 0x84: (37, 178), 200x92, margins 76 / 3,
+    // flags 0x20): no wrap in 200 - 2 * 76, rows start at x + 76.
+    const auto slot = d2d::font::text_box_rows({ "Slayer", "Name", "Level 90 Sorceress", "EXPANSION CHARACTER" },
+                                               37, 178, 200, 92, 10, measure, 76, 3, 4, d2d::font::kTextBoxNoWrap);
+    assert(slot.size() == 4 && slot[0].text == "Slayer" && slot[2].text == "Level 90 Sorceress");
+    assert(slot[0].x == 113 && slot[3].x == 113);
+    assert(slot[0].baseline == 99 && slot[1].baseline == 113 && slot[3].baseline == 141);
+    // Untitled: FUN_00505640's "" is still a row, so the name stays second.
+    const auto untitled = d2d::font::text_box_rows({ "", "Name", "Level 1 Sorceress" },
+                                                   37, 178, 200, 92, 10, measure, 76, 3, 4, d2d::font::kTextBoxNoWrap);
+    assert(untitled.size() == 3 && untitled[0].text.empty() && untitled[1].text == "Name" && untitled[1].baseline == 113);
     baseline_pixels();
     std::puts("text-box regression checks passed");
     return 0;

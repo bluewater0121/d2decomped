@@ -1,7 +1,7 @@
 # Monster AI — noticing the player, alerting, thinking (1.14d game.exe)
 
 How a monster finds a target and when it thinks. Placement and population
-are in monsters.md; the per-AI thinks are in `components/rules/thinks/`
+are in monsters.md; the per-AI thinks are in `components/rules/ai/thinks/`
 (a file per act, `mon_think` in `thinks.hpp` finds one by its AI name), the
 game side of each (its own target pick, a think the game runs itself, the
 inputs its think reads, how its skills start and aim) in
@@ -34,9 +34,22 @@ apart (`Monster::frozen_until`, `freeze()`).
 It fills a params block (AI control at monster data +0x28, MonStats row)
 and goes, stopping at the first step that acts:
 
-1. FUN_005b10e0: state 0x15 stands 3; FUN_005b0f50; FUN_005b0ff0 (flee from the unit at AI control +0x0c).
+1. FUN_005b10e0: state 0x15 stands 3; FUN_005b0f50; FUN_005b0ff0, the walk back to the unit AI control +0x0c / +0x10 names
+   (FUN_005dd330 sets it: a unique's minions their leader, FUN_005a0c00 0x5a0cb9; a revived monster its owner, FUN_005c55c0;
+   item_reanimate's monster its player, FUN_005c07a0 0x5c08ca). A revived monster's steps past this one are its own
+   MonStats AI's: FUN_005c55c0 (game EDI, the unit ESI; it returns at once for skill 0, 0x5c55ed, and files event 7 only for calc1 > 0) swaps no AI (no FUN_005b0e00), files its
+   think (event 2) at frame + 0xf (0x5c562d..0x5c5641) and sets alignment 2 (FUN_005543b0); d2d: Fight::pets_turn runs
+   monster_update on it (`test_revive_think`). Taunt (FUN_005d8570) sets none: FUN_005dd330(ECX the taunted
+   monster, EDX 0) at 0x5d8718, -1 and 1, after its state put (FUN_005c35c0, its return unread), so its monster no longer walks
+   back, the put taken or refused (d2d: `put_state` on a Taunt, `tools/emu/taunt_leader.py`, `test_taunt_leader`). Without WL (FUN_0046c140(row, 2)), the unit not found or dead or dying: +0xc cleared.
+   Within 1 of a player (+0x10 0): a back-off 0x13 from it (FUN_005defe0), failing that the walk. Over 0x14 (FUN_005dc380,
+   its own size off): FUN_005de190(7, 0, 0x28), a walk to a spot 0x13 about it (FUN_005df530); the step acts.
+   `tools/emu/leader_follow.py`, `rules::leader_follow`; d2d: a unique's minions (`Monster::leader_lost`).
 2. FUN_005b1650: the target search the MonAI table entry names (0x73ca18 + ai × 16; a special AI's 0x73d358, FUN_005b15d0):
-   - type 1: FUN_005de890 (search; none found: stand or wander),
+   - type 1: FUN_005de890 (search; none found: stand or wander; its
+     collision bit 0x40 test is FUN_0064d910 on the unit's own pattern,
+     path +0x48 via FUN_00649180, at its path x / y: `Level::unit_blocked`
+     with its `UnitShape`, mask 0x40),
    - type 2: FUN_005dd7f0 (search only),
    - types 4 and 5: FUN_005de9d0 (a miss: with a WL mode on collision
      bit 0x40, wander 5; else its think events dropped, FUN_00540e60(unit,
@@ -47,6 +60,13 @@ and goes, stopping at the first step that acts:
    (local_34, the list loop's FUN_005dc530; 0x7fffffff with none, or for
    a searcher not evil) and in melee (+0x18) 0. d2d: `think`'s stand-in
    (`alone`), `rules::search_missed`; `tests/game/test_think_untargeted.cpp`.
+
+   The row is FUN_005b15d0(ctrl[0])'s (0x5b1655..0x5b1663), on its own think
+   or its other think: a monster on special 10 or 11 (Dim Vision, Cloak,
+   Terror, Howl) searches as type 1 and one on 12 (Taunt) not at all,
+   whatever its MonAI row's type (a SandMaggot's 4, a FrogDemon's 5).
+   d2d: `game::search_type`; `tools/emu/cursed_search.py`,
+   `test_cursed_search`, `test_cursed_search_think`.
 3. FUN_005b13e0: first-sight speech (FUN_005b1140, sets AI flag 0x10), the teleport mod (FUN_005b11f0), the leash. The teleport mod (with a target): under 40 on the unit's seed (% 100); then life under 30 %, or not isMelee (MonStats flag 1, FUN_00457490; BaseIds 10 bighead1, 0x159 councilmember1, 0x22d baalhighpriest count as melee) with the search's distance (+0x14) under 10; then rand(100) < 15 on its seed; then FUN_0054dc40 (20 tries: rand(width), rand(height) on the room's seed +0x6c inside its subtile rect less the first row and column, FUN_0054dac0; each tested by FUN_005b3040 → FUN_005b2a00 at radius −1); found, under 30 % life rand(100) < 25 heals its level (stat 12 << 8 into stat 6, to max) unless state 0x34; then AI command 4: skill 0xb8 (MonTeleport, S1) at the spot. d2d: `teleport_mod` (ai.cpp). First sight (FUN_005b1140, before the teleport mod): a champion, unique or superunique (data +0x16 & 8, FUN_005a0180), a MonStats boss (FUN_0063e9f0) or class 0xfa (the Summoner), its target a player (type 0) under 0x14 off (+0x14) and AI flag 0x10 unset: FUN_00553380(unit, 0x10, 0) (unit event 0x10: the client's FUN_004cbde0 plays MonSounds Taunt), the flag set (FUN_005dd230), stand 20. The leash (after it): isMelee (FUN_00457490 flag 1), a WL mode (FUN_0046c140 2), the level's MonSpcWalk (Levels +0x2f via FUN_0061db70; the Jail and Palace Cellar 1, Spider Forest, Great Marsh, Flayer Jungle, River of Flame 5) under the distance and no clear line to the target (FUN_005dc640): FUN_005dd0b0 mode 0xb (0x6e3300: kind 2 FUN_005dcf70, filter 0x5dccc0: not the target, a live player or monster with unit +0xc4 bit 2, an enemy (FUN_00554200), FUN_005dc380 under 0x31 and the nearest, threat over 1, a clear line); found, it's the target and its distance; none, wander 4. d2d: `think` (`Monster::first_sight`, `taunt_sound`; `LevelMon::spc_walk`), `tests/game/test_think_step3.cpp`.
 4. The AI's think proper (MonAI entry +4).
 
@@ -60,6 +80,24 @@ in `FUN_005a6d50`. See [council-s1.md](council-s1.md) for the addresses,
 12 isolated scheduler/dispatch checks and their limits. Current d2d
 source waits for an action deadline too; built-d2d timing parity,
 especially with speed modifiers, is not established by this trace.
+
+### A mode's clock: its action and its end
+
+`FUN_005539b0` walks every monster mode the same way: from frame 0
+(`FUN_00623b10`) at the unit's rate (+0x4c, `FUN_00623f50`), 256 a frame,
+it files the action (event 0, the AnimData record's first flag byte) on
+tick `max(1, ceil(256 action / rate))` and the end (event 1) on
+`max(2, ceil(256 frames / rate))`. An action that comes on the end's
+unfloored tick or later is not filed. `tools/emu/mode_end.py` runs it on
+made-up records (frames 1..60, rates 1..512) and
+`tests/mode_end_cases.inc` keeps its 4,000 answers;
+`rules::mode_action_tick` and `rules::mode_end_tick` match every one
+(`tests/test_mode_end.cpp`). d2d's `set_mode` ends a monster's mode
+there (GH keeps its own length, NU, WL and DD none). It used AnimData's
+milliseconds a frame, floored, over the rate as a percentage, which ended
+a slowed mode early: Griswold's A1 (GZA1HTH, 16 frames at speed 208) on
+tick 98 instead of 100 at rate 41, and 49 of the 161 rate percentages
+(15..175) differed for it.
 
 ## The target search — FUN_005dd7f0
 
@@ -76,7 +114,7 @@ fastcall ECX game, EDX monster; stack: AI control, out distance, out in-melee.
 
 The unit lists at game +0x10f8 are 10 heads of {unit, ?, next +8, prev +0xc} nodes; a unit's +0xd0 holds its list (0xb: none).
 
-- Lists 0..7 are one per player: the player at the head (FUN_005b1880), its pets after it (FUN_005b1900, from the summons FUN_00573270 / FUN_005c4b00 and the merc).
+- Lists 0..7 are one per player: the player at the head (FUN_005b1880), its pets after it (FUN_005b1900, from the summons FUN_00573270 / FUN_005c4b00 and the merc). FUN_005b1900 inserts right after the head (0x5b1966..0x5b1979), so the pet that entered last is tried first, and the walk takes only a strictly nearer one (0x5dd960): on a tie the newest pet wins. A summon enters where it is made; the merc when it is hired or joins and again on a revive (FUN_00579aa0 at 0x579b43). d2d: `rules::search_order` over each pet's `listed` stamp; `tools/emu/pets_merc.py` builds the list with game.exe's own calls and checks the pick. A monster Conversion or Mind Blast turned enters the same way: `FUN_005d0350` calls `FUN_005b1900` at `0x5d0501` with ECX the game, EDX the monster (unit +0xd0 still 0xb, its list not yet set), a pushed 0 and the caster's +0xd0 (the list slot), `FUN_005d7430`'s call is the same in the decompile (asm not read), so it is the caster's newest. d2d: `Monster::pet_serial`, stamped from `Hero::list_serial` in `Fight::turn_good`, passed to `search_order` as a pet; `tests/game/test_converted_pet_order.cpp` (no emu oracle for it).
 - List 8 holds good monsters (alignment 2): FUN_0054ef50's random spawns, AIs FUN_005edc50 / FUN_005ee3c0, superuniques with flag 0x400 and alignment 2 (FUN_005424f0). FUN_005b1990 adds them, FUN_005b1a90 takes them off.
 - List 9 holds neutral monsters (alignment 1): Confuse (FUN_005c3de0), Attract (FUN_005c3b90), FUN_005aeda0, FUN_005c58b0 / FUN_005c5bc0, superuniques with alignment 1.
 - Alignment is stat 0xac (FUN_006259b0; FUN_005543b0 sets it, ECX unit, DL value, and skips 0 on a unit with +0xc4 & 0x80000000): 0 evil, 1 neutral, 2 good. Players are 2; units not players or monsters read 2.
@@ -94,7 +132,7 @@ The search, in order:
    - At 0x37 or more the player and its pets are skipped. A dead player (FUN_005541b0: player mode 0 or 0x11, monster mode 0 or 0xc, or +0xc6 bit 1) counts 0x7fffffff.
    - Then the player and each pet after it is taken when its distance is under the best and sight passes or isn't needed. Pets have no act, room, town, 0x37 or death test, and don't count for `nearest`.
    - List 8: same act, under the best, sight. No 0x37 cap.
-   - List 9: the nearest one in the same act with sight, from its own 0x7fffffff. FUN_005dd510 decides: with no best it's taken. If it's under 6 away and there's no path to the best (FUN_00648* / FUN_00649970), a FUN_005dd0b0 mode 7 search runs; the list 9 unit is taken when that finds nothing or something over 0x13 away, else the best becomes what it found. Otherwise the best stays.
+   - List 9: the nearest one in the same act with sight, from its own 0x7fffffff. FUN_005dd510 decides: with no best it's taken. If it's under 6 away and there's no path to the best (FUN_00648* / FUN_00649970: a type 2 path, its point count `FUN_00648780` 0), a FUN_005dd0b0 mode 7 search runs; the list 9 unit is taken when that finds nothing or something over 0x13 away, else the best becomes what it found. Otherwise the best stays. A player searcher skips the test (its first check, unit type 0). d2d: `search_target`'s `other_instead`, mode 5's secondary too.
 3. Neutral and good monsters search through FUN_005dd0b0 mode 5 instead: the primary, else the secondary (FUN_005dd510).
 
 Mode 5 (FUN_005dcf70, callback FUN_005dca70), block {primary, best 0x7fffffff, need sight, 0x23, area FUN_0061b130(room, x, y), secondary, best 0x7fffffff}:
@@ -150,7 +188,7 @@ Every missile made here (Andariel's, the Shaman's, a MissA shot, the player's sk
 
 ## Boss mods in the hit
 
-- Cursed (FUN_005a2530, unique flag set): the monster seed's next draw, `& 3` not 0, then Amplify Damage (66) at level mlvl / 5 + 1 through FUN_0056dbc0(ECX game, EDX 3; monster, level, radius, FUN_005a23d0): radius aurarangecalc (Skills +0x64, ln12: 3 + (lvl − 1)) clamped 1..40, round FUN_0056d2c0's point (the monster's target unit, else its path target). FUN_005a23d0 curses each enemy there (FUN_00554200). d2d: the player's side within the radius of the one struck.
+- Cursed (FUN_005a2530, unique flag set): the monster seed's next draw, `& 3` not 0, then Amplify Damage (66) at level mlvl / 5 + 1 through FUN_0056dbc0(ECX game, EDX 3; monster, level, radius, FUN_005a23d0): radius aurarangecalc (Skills +0x64, ln12: 3 + (lvl − 1)) clamped 1..40, round FUN_0056d2c0's point (the monster's target unit, else its path target). FUN_005a23d0 curses each enemy there (FUN_00554200). "There" is the unit finder's (FUN_0065a950 / FUN_0065ac70, flags 3: a live player or monster): dx² + dy² ≤ r² on each unit's whole subtile, path +2 / +6, against the centre's (FUN_0065aa40 0x65aadd), not the exact distance (tools/emu/cursed_hit.py). The hook runs on the striker, and a missile's hit hands it the shooter (FUN_005ad730 0x5ad8c6 -> FUN_0057c6c0 0x57c83f), so the centre is the shooter's target whichever unit the missile struck. d2d: the player's side within the radius of the boss's target (Monster::chase, dead or not), by whole subtiles; with no target the unit struck, and monster foes, are its ponytail (ai.cpp cursed_hit).
 - Mana burn (FUN_005a1f90): MonLvl DM (L-DM in an expansion game) for the difficulty × MonUMod constants FUN_005a00f0(0x10 + d) / (0x13 + d), or (0x1c + d) / (0x1f + d) with the unique flag, / 100, into stats 62 / 63. Champions never get the mod.
 
 ## Confuse and Attract
@@ -171,6 +209,7 @@ There's no call for help. A monster wakes in only these ways:
 - **Range.** Outdoors (plain rooms and Outdoors presets) no sight is needed. Every monster whose think comes due with a player under its aidist (35 subtiles, about a screen) takes them.
 - **Its area.** In caves and the like, one that sees you sets its area's flag, and the next unaware one in that area to think takes you without sight.
 - **Its leader.** The Fallen's leader within 15 (aip1 %) and the Fallen Shaman (aip1 %) set their group charging. FUN_0058f730 hands command 1 to each minion, and FUN_0058ef40 to itself.
+- **The Fallen's dying scan.** FUN_005f02c0 (0x5f02fd..0x5f03d6) walks its own room's near list (FUN_00620bb0, FUN_00619790) and, in each room, reads only the four ids at room +0x38..+0x44: the units last to start dying there (DT's start FUN_005a6ff0 puts the id on the ring, FUN_0061afa0, +0x14 the next slot modulo 4). One still a unit (FUN_00552f60), in mode 0 and within 15 (FUN_005dc530) makes it flee. A fifth death in a room takes the first off; an id whose unit has left the game finds none and its slot stays spent; a raised unit that dies again takes a second slot; pets and mercs (monster units, their ids from the same counter: the merc's FUN_005774f0 -> FUN_00555230) go on the ring too; a room1 made again starts it clear (FUN_00619890). d2d: `Spawning::LevelState::dying` by room, filled in death order (`Monster::death_seq`, stamped by `set_mode`) by `ring_deaths` over `Spawning::each_unit` (Fight::world: its monsters, the heroes' pets and mercs), read by `dying_near` before `mon_think` (`test_fallen_dying_ring`, `test_dying_ring_rule`).
 - **Being hit doesn't make it aware.** Flag 8 is set only by a found target. A monster that got hit and found nobody wanders 5 (above).
 
 So when an Act 1 Fallen stands still at 7 tiles, it isn't because it can't see you. Its think only walks in from aip2 (10 subtiles) unless it got hit or was rallied.
@@ -233,19 +272,51 @@ Act 1's last untraced MonAIs (MonStats AI column, levels 2..39): fetish1 (Cataco
 
 | AI | think | in `mon_think` |
 |---|---|---|
-| Arach | FUN_005f4510 | life % own (FUN_00621f20); Spider Lay unless in state 0x16 (FUN_00639df0) |
+| Arach | FUN_005f4510 | life % own (FUN_00621f20); Spider Lay unless in state 0x16 (FUN_00639df0), at no unit (FUN_005dead0 unit 0, 0x5f46f8..0x5f4712); its charge FUN_005ded40, a walk; its back-offs flags 0 (0x5f4668, 0x5f472c) |
 | Vampire | FUN_005f4a70 | aip5 bits 0 / 1 / 2: shots (Skill1 / Skill4) / Skill2 / Skill3; second target FUN_005ddc30 |
 | Fetish | FUN_005f53e0 | the target's life % against aip4; leader commands through FUN_0058ee80 / FUN_0058ed10 |
 | Griswold | FUN_005e5ac0 | |
 | Smith | FUN_005e3890 | pace (100 − life %) / 2 |
 
 - **rand(100).** FUN_0045c390 on the unit seed is one step, the same as the inline `seed % 100`.
+- **FUN_005ded40 is a walk.** It sets path type 13 (FUN_005a6260, +0x18) and calls FUN_005deb60 with mode 2 (WL), as the plain walk FUN_005dec80 does; only FUN_005defb0 and FUN_005ded20 pass 0xf (RN). Its callers walk in d2d: Brute, Arach, PantherWoman, Baboon, ThornHulk, DoomKnight, StationaryNpc (`tools/emu/mon_ais.py`, `ai_group2.py`; #969). Path type 13 itself isn't modelled.
 - **Pace.** FUN_005de190(pct −126..126, steps) → FUN_005a6260 writes the monster's path ctx (monster data +0x2c): +0x18 type, +0x1c pct, +0x20 steps (cap 0x4d), each only when not 0. FUN_005a63f0, in FUN_005a7c20 for any mode but GH, takes them and clears all three; the pct goes to ctx +0x10 and FUN_005a6380 puts it on as stat 0x43 (velocitypercent). So a pace speeds the very next mode only. The Fetish's is 50, the Vampire's Run × 100 / Velocity − 100 clamped to 0..120. Paces game.exe sets that `mon_think` now carries (`mon_ais_pace.py`, 100,000 runs each, seed 20261102): the Zombie's run 100, the Brute's walk in 100 − clamp(life %, 40, 100), the Blood Hawk's charge aip5 (steps = its distance), wander −50 and back-off aip4, the Corrupt Rogue's runs aip4, the Corrupt Lancer's 100, the Fallen's flee 50, Blood Raven's home / about / back-off 100 and circle 50 (she also goes home when the target is 50 from it or she is more than 50, FUN_005dc480's distances). A unique Fallen Shaman takes a corpse within aip4 squared, not a champion's or a unique's (FUN_005f1380; `shaman_corpse_reach`).
 - **Back-off flags.** FUN_005defe0(target, n, f) sets steps n when n > 5 and calls FUN_005deb60 with flags 4 when f. A failed mode start schedules the think aidel on (FUN_005a73e0); flags 4 then remove the pending type-2 events (FUN_00540e60(2, 0)). Flags 2 is the walk's 70 % wander 4, else stand 10.
+- **Path types and back-offs in d2d.** A think's FUN_005de190 type (EDX, 1 given as 7) and steps go to `ThinkIn::path` / `steps` (`Monster::next_path_type` / `next_path_steps`, cleared at each think, as FUN_005a63f0 clears them at a mode start), and the move it starts takes them (`ai.cpp typed_path`). Of its 103 calls, those that give a monster's think a type but 0, 2 or 0xd: Blood Raven's moves at pace 100 (7 at 0x5e644a, 0x5e649b, 0x5e64fb, 0x5e6683, 0x5e67b8), Baal into the stairs (1, 0x5ef6df), the Vulture's flights (7 at 0x5f344e, 1 at 0x5f359b), Andariel's walk (1, 0x5f59fa), a minion after its leader (7, 0x5b10c0), the Dark Wanderer's (1, 0x5ea223), a circle (FUN_005df7d0: 5 or 6, 0x5df813). A circle is a walk at the target (FUN_005deb60, mode 2, stop 1) on its side walk with its count as steps; its answer is that walk's (`ThinkIn::circles`). A back-off (`away`) is a walk to the spot n off, straight away from the unit on each axis, n its steps over 5; it sets off when that walk finds a path. Those whose last argument is 0 keep the aidel think when they can't (`Thinker::away_keep`: the Overseer 0x5e2abc, the Imp 0x5e3328, the Putrid Defiler 0x5efb53, the Baboon 0x5f0fdb, the Arach 0x5f4668 / 0x5f472c, the Vampire 0x5f4da0 / 0x5f4f92, the Bat Demon 0x5f5162 / 0x5f5207 / 0x5f528b, the Summoner 0x5f8648, the Finger Mage 0x5fa4e9 / 0x5fa54b, Blood Raven 0x5e67d0; Terror's first, 0x5e825e / 0x5e8272, returns stand aidel). A walk to a point (FUN_005dee50) asks `ThinkIn::reaches`. `tests/game/test_think_path_types.cpp`.
 - **Base velocity.** A monster's stat 0x43 starts at 75, not 100 (its stat initialiser FUN_00573cb0 ends in SetStat(unit, 0x43, 0x4b), 0x573f16), so a plain walk is 75 % of Velocity and a pace of 100 makes it 175 %; chill and auras add to it, so they weigh more against 75 (a walker at coldeffect −50 meets the 25 % floor of FUN_00623f50). d2d's `kMonsterVelocityPct`; Diablo's run and a whirl step still sum from 100 (not traced).
 - **A usable corpse.** The corpse searches (the Shaman's FUN_005f1380, FUN_005f2a00, FUN_005f99a0, FUN_005fa690) take a monster that is selectable (unit +0xc4 bit 1) and has no `udead` state: FUN_0063a770 (0x63a770) passes data tables +0x150 to FUN_0063a130, which ANDs that state list with the unit's state bits (stats list +0x58, when the list's +0x10 has 0x80000000). +0x150 is +0xcc + 4 × 0x21, and the States.txt loader (FUN_00618100) maps `udead` to bit 0x21; in 1.14d that is freeze (1), dopplezon (63), revive (96), redeemed (99), corpse_nodraw (104), shatter (107), corpse_noselect (118), shadowwarrior (119), attached (143), recycled (154), restinpeace (172), corpseexp (173), uberminion (184). So a monster that dies with shatter (107) on leaves an unusable corpse: the chill's end callback (LAB_0057ad80) clears chill (11) and, only while the unit is alive (FUN_005541b0 == 0), shatter; a dead one keeps it.
-- **Second target (FUN_005ddc30).** The skill-set target (FUN_005dd610), else FUN_005dd0b0 mode 6 (callback FUN_005dcbd0: the near rooms' units, enemies by FUN_005dc970, FUN_005dc380 distance under 0x31, sight always (mask 4), threat 2 or more primary, else secondary), then FUN_005dd510. A monster's takes the primary (the path is always found). The Bighead (only whether there is one), CorruptArcher, SkeletonMage and Vampire act at it; their thinks are checked natively in `tools/emu/mon_ais.py` (`tests/mon_ais_act1_cases.inc`).
+- **Second target (FUN_005ddc30).** The skill-set target (FUN_005dd610), else FUN_005dd0b0 mode 6 (callback FUN_005dcbd0: the near rooms' units, enemies by FUN_005dc970, FUN_005dc380 distance under 0x31, sight always (mask 4), threat 2 or more primary, else secondary), then FUN_005dd510 (merc-ai.md: the type 2 path test, `rules::path_found`; d2d's monster, merc and pet searches all ask it). The Bighead (only whether there is one), CorruptArcher, SkeletonMage and Vampire act at it; their thinks are checked natively in `tools/emu/mon_ais.py` (`tests/mon_ais_act1_cases.inc`).
 - **Skills.** Spider Lay is srvdofunc 23 (FUN_005c9c10; aurastate spiderlay = state 0x16, auralen 300, aurastat velocitypercent −100, anim A2). VampireFireball and VampireMissile are srvmissile vampirefireball / firehead (SC). VampireFirewall is srvdofunc 24 (FUN_005c9ea0, the Countess's), VampireMeteor 28 (FUN_005ca3e0). The srvdofunc table is at 0x7322b0. vampire5's aip5 is 1, so in Act 1 it only shoots.
+
+## Thinks no level places: ElementalBeast, FlyingScimitar, TownRogue, QuillMother
+
+Four MonAI rows (0x73ca18 + AI × 16, the think at +8; all search type 1, no init) whose monsters no 1.14d table or preset places: none is in a Levels.txt mon / nmon / umon column, a preset DS1 (every file lvlprest.txt names, read for type-1 units; rogue3 is MonPreset Act 1 row 22, which none places), a MonStats minion column or SuperUniques.txt. The ElementalBeast's four are not even enabled. A spawn by class id in code is not ruled out (no `push` of their ids found, but an id passed in a register would not show). d2d ports them anyway (`rules::mon_think`), checked against game.exe's own runs (`tools/emu/mon_ais_act1.py`, `tests/mon_ais_unplaced_cases.inc`). Params block as above.
+
+| AI (row) | think | MonStats rows | what it does |
+|---|---|---|---|
+| ElementalBeast (46) | FUN_005f6b70 | firebeast, iceglobe, lightningbeast, poisonorb (not enabled) | state word +0x14: 2 dies (FUN_0057ccb0, the target as killer); 0 with the target under aip2, or hit (FUN_005dd2b0), S1 at it, state 1; not 1 stands aip3; 1 in melee S1 and its action event a frame on (FUN_005417d0 type 0), state 2; else aip1 % walks in (FUN_005dec80(target, 0)), else wanders 8 |
+| FlyingScimitar (47) | FUN_005f6ca0 | flyingscimitar | out of melee aip1 % keeps 1 off, 8 at most (FUN_005de6d0), then aip1 % walks in (flags 7); in melee aip2 % A1, then aip4 % circles 2 (FUN_005df7d0(target, 2, 0)); else stands aip3 |
+| TownRogue (62) | FUN_005e7d60 | rogue3 | A1 at the second target (FUN_005ddc30) under 25, else stands 50 |
+| QuillMother (75) | FUN_005fb2a0 | quillbear1..5 | hit: its group command 1 at the target (FUN_0058f730, "AI commands" below), then in melee A1, else walks in (flags 7); not hit: out of melee aip2 % walks in, else stands aip4; in melee aip1 % A1, else stands aip3 |
+
+- **Special AI 8.** Its think (special table 0x73d358, row 8 +8 = 0x73d3e0) is FUN_005e7dc0, the TownRogue's code again (the same instructions and call targets). No call to the AI toggle FUN_005b0e00 passes a constant 8; several pass a variable, so which monster gets it is not traced. d2d gives no monster special AI 8.
+- **The strike.** In `FUN_005f6b70`'s state-1, in-melee branch, `FUN_005ddf90(8, target)` starts S1, then `FUN_005417d0` files event type 0 at the game frame (`game +0xa8`) plus one, and the AI-control state word `+0x14` becomes 2. Type 0 is the current mode's action event (`FUN_005a7ba0`; council-s1.md), so the hit lands on that next frame rather than at S1's AnimData action frame. `FUN_005a7670` first tries S1's mode-selected missile through `FUN_005a6d50`; when there is none, it calls `FUN_0057d4f0` on the current target, so the fallback is an S1-stat melee hit. `tools/emu/elemental_beast_strike.py` runs the think branch at ten frame/target combinations, checks the event and state write, and catches same-frame, wrong-kind and missing-state mutations. d2d's `ThinkEffect::strike` now overrides the ordinary S1 action deadline with that next-frame event and lets this AI's missile-less S1 take the melee fallback; `test_elemental_beast_strike` runs the integrated think and hit against the oracle's captured delay. The later S1 action event is not separately emulated by the oracle; d2d's one-strike flag consumes only the early deadline.
+
+## Unplaced spawners and special AIs
+
+Five more MonAI rows (read from the table at 0x73ca18, row + 8) whose monsters no 1.14d table or preset places, by the same checks as above (Levels.txt mon / nmon / umon, MonPreset.txt, SuperUniques.txt, the MonStats minion and spawn columns; class ids by MonStats hcIdx, since the "Expansion" divider row shifts the file's order). demonhole's only maker, `FUN_005e9dd0` (stubs.md), has no caller. Each think's branches are in ai-control.md; aip1..3 are its "signed difficulty-indexed words" at MonStats +0x56 / +0x5c / +0x62 (aip k at +0x56 + 6k).
+
+| AI (row) | think | MonStats rows (hcIdx) |
+|---|---|---|
+| EvilHole (76) | FUN_005fb410 | evilhole1..5 (321..325; only 1 enabled), demonhole (711) |
+| InvisoSpawner (82) | FUN_005e0160 | invisospawner (332) |
+| MosquitoNest (83) | FUN_005e0260 | suckernest1..4 (334..337, not enabled) |
+| 7TIllusion (88) | FUN_005ea080 | seventombs (355) |
+| InvisoPet (103) | FUN_005ea7a0 | invisopet (414) |
+
+The special table 0x73d358 (row + 4 the init, + 8 the think): 3 (`FUN_005e5730` init, `FUN_005e5870` think: a pack's formation), 5 (`FUN_005e7ac0`, GoodNpcRanged's), 6 (`FUN_005e7c10`: an NPC's melee), 9 (`FUN_005e7f80`: a minion's retreat), 12 (`FUN_005e8340`: Taunt's, below). No call to the AI toggle `FUN_005b0e00` passes 3 or 9 as a constant (its callers: `awk -F'\t' '$2=="005b0e00"' docs/research/re/game-calls.tsv`, each call read in the decompiled C); `FUN_005424f0` (a unit back from inactive) and `FUN_0056d940` (a skill's spawn) pass a record's field. The merc's think `FUN_005e52d0` passes 6, or 5 for class 0x10f (roguehire), when it has no owner or the owner isn't a player (merc-ai.md), so special 6 runs in play.
+
+d2d ports them anyway: the five rows in `rules::mon_think` and the specials in `rules::special_think` / `rules::formation_init` (thinks/unplaced.hpp). Checked: `tools/emu/ai_group2.py all 3000 20261124` runs each in game.exe (30 000 runs, all paths taken; `tests/ai_group2_cases.inc`, `test_ai_group2`). Nothing in ai.cpp gives a monster specials 3, 5, 6 or 9 yet, and the merc keeps its owner, so none of those runs in d2d's play; special 12 does, for a taunted monster (strike.cpp's Taunt puts it, `think` runs `special_think(12)`).
 
 ## Act 2's thinks
 
@@ -284,7 +355,7 @@ Act 3's MonAIs (levels 75..102, same table). Search type in brackets where it is
 | FrogDemon | 52 [5] | FUN_005f8260 | state3 0 / 1 under / 2 up: Submerge (Skill1) past 12 off; Emerge (Skill2, at itself) when it can land (FUN_005f2fc0) within aip8, or within 19 after 65 dives; up: aip2 % A2, aip1 % A1, aip3 % circles 3, else waits aip7 in melee; out of it past aip6 approaches 4 / circles 3, else aip5 % A2, aip4 % circles 4, else waits aip7. Its spot's 0xc01 (FUN_0064cb30) lets it up at first. Other think FUN_005f81d0: up with a Skill1, dives |
 | Tentacle / TentacleHead | 56 / 57 [2] | FUN_005f8f80 / FUN_005f9270 | Skill1 (Submerge) and Skill2 (Emerge, at itself) on frame timers (state2; state3 1 up, 2 under; aip3 / aip4 × 25 frames); a tentacle dies with its head (its group leader, FUN_0058f0d0) or 40 % once it's DD, Submerges 50 % when it's in S4; in melee aip1 % A1 (the head's at its second target) |
 | FetishShaman | 65 | FUN_005f9a80 | Inferno (Skill1) when the target's AI distance is under Skill1's *level* (FUN_006442a0) and state 0xc is off, its group told to attack (FUN_0058f730 command 1); a dead fetish (class 0x8d / 0x18c) within aip5 (squared): aip1 % its group sent there (command 14) and Resurrect's sequence (Skill3) when the squared distance is at most aip3 (unsquared in game.exe), else about it 10; else aip4 % circles 4. Other think FUN_005f9950: state 0xc off, toggled back |
-| ZakarumZealot | 48 | FUN_005f6e60 | spares (runs off 8, else wanders 6) a player, or a pet whose owner is one (FUN_0058f090), in act 3 (FUN_006427f0) with quest 0x15 bit 0 (FUN_0065c310); hit under aip3 % life runs off 8 once (state2 5); on 0x40 circles 4 / walks in; out of melee aip4 % runs in (mode RN, FUN_005ded20), else walks; in melee aip2 % A2 else A1, after a swing aip1 % on, else 80 % stands 10, 20 % circles 4. Pace Run / Velocity |
+| ZakarumZealot | 48 | FUN_005f6e60 | spares (runs off 8, else wanders 6) a player, or a pet whose owner is one (FUN_0058f090), in act 3 (FUN_006427f0) with quest 0x15 bit 0 (FUN_0065c310); hit under aip3 % life runs off 8 once (state2 5); on 0x40 (FUN_0064cb30 at its path x / y: the one subtile, no pattern; 0x5f704c) circles 4 / walks in; out of melee aip4 % runs in (mode RN, FUN_005ded20), else walks; in melee aip2 % A2 else A1, after a swing aip1 % on, else 80 % stands 10, 20 % circles 4. Pace Run / Velocity |
 | ZakarumPriest | 49 | FUN_005f72d0 | hit or in melee under 33 % life, Skill3 (teleport) every aip5 × 4 frames to a point past the target (×2, ×4 in melee); in melee aip1 % A1; Skill1 (heal) 25 % at the last zakarum (0xeb / 0xee, friendly, not converted) under 61 % within aip6 in FUN_005dd0b0 mode 1 order (FUN_005f7240, bugs.md #22); no line to the target (FUN_005dd290, mask 4): aip1 % then aip2 % Skill4 (cooldown aip5); a line: aip4 %, Skill4, then Skill2 aip3 % (cooldown 20); else 30 % circles 4, stands 20 |
 | Mephisto | 50 | FUN_005f78b0 | hurt = (100 - life %) / 5; a case kept in state3 (jump table 0x5f7ef0): 1 runs off 8 (in melee Skill3), 2 casts by his chooser (FUN_005f77c0; bugs.md #21) over the skills set in a row, past Normal Skill6 at a unit with no line or past 30, Skill5 within 15, else by thirds Skill4 / Skill2 / Skill1, every other one circling 3; 3 A1 / Skill3 / circles 3; 4 about the target 6 (`FUN_005df530` at 0x5f7e85), and when that can't set off (0x5f7e8a) the think event is dropped (`FUN_00540e60(2, 0)`) and he keeps 6 off it, 12 at most (`FUN_005de6d0` at 0x5f7ea3), then (0x5f7dc3) wanders 12 (`FUN_005de200`) |
 | HighPriest | 85 | FUN_005e0490 | the Council: state 0 picks Skill2 at the weakest ally (itself too) under 75 % within 50 (FUN_005e0430: <= 0x4b and under its best, which starts at 0x4b), Skill1 at a corner 5 off the target (FUN_00472210, 0x6e337c), S1 within MissS1's Missiles.txt Range - 2 (FUN_0046ace0 +0x96), else circles 3 / approaches 6; state 1 shoots, stands, wanders 12 or walks in |
@@ -293,13 +364,13 @@ Act 3's MonAIs (levels 75..102, same table). Search type in brackets where it is
 
 Checked: `tools/emu/mon_ais.py` (ACT3_AIS), 5000 runs each, seed 7: `tests/mon_ais3_cases.inc`, `test_monsters`. Mephisto's lines are `mon_ais.py Mephisto 5000 7 --dump`'s (2026-11-13): there his about-walk and keep-walk answer as the scene's moves do, each an ask the test's next act follows (`ThinkIn::otherwise`). Their inputs: FUN_005415a0 (next think event), the group leader's mode, FUN_00552f60, Skill1's level (FUN_006442a0), state 0xc, FUN_0064cb30, the zealots' spare (player / pet, act, quest bit), FUN_005dd290 / FUN_00622aa0 (line, mask 4), MissS1's range, Skill6..8, Mephisto's chooser's search; a circle (FUN_005df7d0) says whether it set off.
 Submerge (srvstfunc 51, FUN_005cc1d0) clears unit flags 0xe; Emerge (52, FUN_005cc220) sets them: d2d `Monster::buried`.
-d2d (`ai.cpp`): a think always has a target; no pending think event is seen; command 14 isn't kept. The breath (95, FUN_005cc240 / FUN_005cc4e0): state 0xc and a flame every calc3 frames for calc2 (the fetish shaman's Inferno: 5 over 15). Each flame lasts calc1 frames, under 1 its Missiles.txt Param2 (row +0x3c) + lvl - 1, clamped 1..255 (FUN_005cc2e0, also DiabLight's via FUN_005cc690; it sets the animation rate to AnimLen (+0x178) << 8 / that, not ported): Fetish Inferno 7 + lvl - 1, Baal Inferno 12 + lvl - 1, where d2d used Range (30, 2048). Re-check: `tools/emu`, `missiles.Game()`, the record at `[[0x744304] + 0xb64] + 144 * 0x1a4`. MonFrenzy (109): a hit puts its state on (FUN_005d8c70: auralen frames, charges up to its level as the aurastats' level: velocity, attack and anim rate, `Monster::anim_pct`). The wisps' search: its room or its near list (FUN_0065a6b0, bugs.md #23). Plain casts run at any mode's action frame (FUN_0056f7f0): scattered bolts (17), missile at target (28), breath (95), Bestow / ZakarumHeal (96), MonTeleport (98, FUN_005ccc80: the free spot nearest the point), the poison nova (99, FUN_005ccd10), Hydra (144: three hydra1, Param1 frames); A wisp's SC fires MissC with its SC element. The wisps' blessing: `Fight::wisp_blessing` into the loot's magic find.
+d2d (`ai.cpp`): a think always has a target; no pending think event is seen; command 14 isn't kept. The breath (srvst 53 FUN_005cc240; do 95 FUN_005cc4e0, DiabLight's 152 FUN_005cc690, the same steps): the start sets state 0xc and its end calc2 frames on (at least 1); each run of the do makes a flame, then runs again calc3 frames on (at least 1) while the frame is before that end and state 0xc is on, else (or with no point or no flame made) its mode ends MonStats2 InfernoLen (+0x108; 11 for a unit that isn't a monster) frames on (FUN_005cc3b0): `rules::breath_step`, `tools/emu/breath_schedule.py`. Each flame lasts calc1 frames, under 1 its Missiles.txt Param2 (row +0x3c) + lvl - 1, clamped 1..255 (FUN_005cc2e0, also DiabLight's via FUN_005cc690; it sets the animation rate to AnimLen (+0x178) << 8 / that, not ported): Fetish Inferno 7 + lvl - 1, Baal Inferno 12 + lvl - 1, where d2d used Range (30, 2048). Re-check: `tools/emu`, `missiles.Game()`, the record at `[[0x744304] + 0xb64] + 144 * 0x1a4`. MonFrenzy (109): a hit puts its state on (FUN_005d8c70: auralen frames, charges up to its level as the aurastats' level: velocity, attack and anim rate, `Monster::anim_pct`). The wisps' search: its room or its near list (FUN_0065a6b0, bugs.md #23). Plain casts run at any mode's action frame (FUN_0056f7f0): scattered bolts (17), missile at target (28), breath (95), Bestow / ZakarumHeal (96), MonTeleport (98, FUN_005ccc80: the free spot nearest the point), the poison nova (99, FUN_005ccd10), Hydra (144: three hydra1, Param1 frames); A wisp's SC fires MissC with its SC element. The wisps' blessing: `Fight::wisp_blessing` into the loot's magic find.
 - **Idle** (MonAI row 1, `{0, 0, FUN_005b0cd0, 0}`: search type 0, no init): the cow, chickens, rats, birds, the window / door / barricade units and the like. The think stands 200 frames (FUN_005de080(0xc8)) when the unit has a room (FUN_00620bb0); nothing else. The driver's first step still runs (stun 3, doors, FUN_005b0ff0's follow of the unit at AI control +0x0c). d2d: `monster_update`'s Idle branch.
-- **Curse thinks and other thinks.** FUN_005b0e00(ctrl, special) is the AI toggle. It looks up the row (FUN_005b15d0: the special table 0x73d358's for special != 0 (10..12 only for a monster FUN_00623470 passes), else the MonStats AI's MonAI row). If the unit's think (ctrl[1]) is that row's and the row has a fourth word (an other think: rows 15 SandMaggot, 29 BatDemon, 51, 52, 61, 65, 128, 135, 140, 145, 147, 152), it swaps to that, ctrl[0] = special; else it clears ctrl +0x14..+0x1c, frees the AI command list (FUN_0058ede0: AI control +0x20), runs the row's init (+4) and sets its think. Of the MonAI rows with an init, only Imp's (FUN_005e2fd0: +0x14 = -1) belongs to a monster that walks with SwitchAI, so only it can be swapped back onto its own think's init. The AI-swapping states: do 30's curses whose state FUN_005c3400 names (23 dimvision, 56 terror) set the curse struct's +8. FUN_005c35c0 then takes only a monster not neutral (FUN_006259b0) that FUN_0056e2f0 passes (FUN_005dd480: not state 0x36, FUN_00623470 (a WL mode, not MonStats boss +0xc & 0x40, SwitchAI +0xe & 1), unit +0xc4 & 4 or dead, not unique / superunique (monster data +0x16 & 0xa)); others get no state at all. It puts the state on with callback FUN_005c3370, then FUN_005c34b0: special 10 for dimvision, 11 for terror (12 for state 27 is never reached). Cloak of Shadows (FUN_005d6520) puts its state on every live unit in range with the same callback and special 10 on one FUN_0056e2f0 passes. Howl (FUN_005ddd00, same tests) puts Terror's state (skill 77 level 1) with no callback, then special 11, thinking next frame. The callback runs whenever the state's stat list comes off (FUN_006269f0 calls +0x38 with ECX unit, EDX state): on expiry, and when FUN_0056e970 replaces it (a curse takes any curse's place; the same skill at the same level only runs longer, a higher level stays and the new one fails). It toggles 0, so the monster is back on its own think. Special 10 (FUN_005e8020): in melee with an A1 mode (FUN_0046c140 bit 4) and not interact (MonStats flag 9) A1, else 20 % wander 3, else stand 10. Special 11 (FUN_005e8140; init FUN_005e80e0 sets a skill-set target to the unit it was at): state 0x38 gone, toggle 0 and think next frame; past ctrl +0x14 (30 when 0) stand 10; pace Run / Velocity (0..120 % on); the first time (+0x1c) FUN_00573120 and back off 30 (FUN_005df140 with an RN mode, else FUN_005defe0); after, in melee A1, else back off 30 (flags 4), wander 6 if it can't. So an other think runs when a monster carrying two AI-swapping states loses one (back on its own think) and then the other (toggle 0 on its own think): Cloak with Dim Vision or Terror, a Necromancer's curse replaced while Cloak holds. A new or restored unit (FUN_00574250, FUN_005424f0, FUN_0056d940, FUN_005c07a0) starts with ctrl[1] 0; FUN_00570530 has no caller. BatDemon's other (FUN_005f4fd0): in mode 11 (S4) +0x14 = 1, wait 1; +0x14 4: +0x14 = 1, mode 10 (S3) at no unit; else toggle ctrl[0], stand 1. SandMaggot's (FUN_005f1750): AI command 14 (FUN_0058efa0, made when missing) +0x18 at 1 with a Skill1: cast it at the unit it's at, event 30, the word 0; else toggle ctrl[0] keeping +0x1c, event 1 (nothing found sets the word). Checked: `mon_ais.py` DimVision / Terror / BatDemonOther / SandMaggotOther, 3 × 50 000 runs (seeds 7, 13, 21), all 90 paths match. d2d: `swaps_ai`, `ai_toggle` (`rules::ai_toggle`), `rules::dim_vision_think`, `terror_think`, `other_think`; `Fight` puts states through `put_state` / `end_state` (one curse slot, one other). State 0x36 (FUN_005544b0) is on while a Whirlwind, Leap, Leap Attack or Nest plays (their starts set it, their ends clear it): `Monster::uninterruptable`. The other thinks of 135 BaalCrab, 140 BaalCrabClone, 145 UberBaal (FUN_005fcf30), 147 UberDiablo (FUN_005e8480) and 61 Hireable, 128 Nihlathak, 152 (FUN_005e5280, without the kept point's restore) are Diablo's: state 0xc off, toggle, stand 1 (`rules::is_diablo_other`). Not ported: the init's skill-set target (the search finds the same unit).
+- **Curse thinks and other thinks.** FUN_005b0e00(ctrl, special) is the AI toggle. It looks up the row (FUN_005b15d0: the special table 0x73d358's for special != 0 (10..12 only for a monster FUN_00623470 passes), else the MonStats AI's MonAI row). If the unit's think (ctrl[1]) is that row's and the row has a fourth word (an other think: rows 15 SandMaggot, 29 BatDemon, 51, 52, 61, 65, 128, 135, 140, 145, 147), it swaps to that, ctrl[0] = special; else it clears ctrl +0x14..+0x1c, frees the AI command list (FUN_0058ede0: AI control +0x20), runs the row's init (+4) and sets its think. Of the MonAI rows with an init, only Imp's (FUN_005e2fd0: +0x14 = -1) belongs to a monster that walks with SwitchAI, so only it can be swapped back onto its own think's init. The AI-swapping states: do 30's curses whose state FUN_005c3400 names (23 dimvision, 56 terror) set the curse struct's +8. FUN_005c35c0 then takes only a monster not neutral (FUN_006259b0) that FUN_0056e2f0 passes (FUN_005dd480: not state 0x36, FUN_00623470 (a WL mode, not MonStats boss +0xc & 0x40, SwitchAI +0xe & 1), unit +0xc4 & 4 or dead, not unique / superunique (monster data +0x16 & 0xa)); others get no state at all. It puts the state on with callback FUN_005c3370, then FUN_005c34b0: special 10 for dimvision, 11 for terror, 12 for taunt (state 27, 0x5c34fc): Taunt's do (FUN_005d8570) sets the record's +8 itself (0x5d8655), so its monster goes on special 12 when the put takes it, and, put or not, its think events are dropped and one filed next frame (0x5d8728, 0x5d8741) with the caster its path target (FUN_00620c10 at 0x5d874b). Special 12 (row 12: search type 0, no init, FUN_005e8340): its owner is the unit its path is at (FUN_00553540); none or in town, toggle 0 and think next frame; else the first think walks at it (FUN_005ded40, flags 7), then in melee (FUN_00622c40) A1 at it, else a unit FUN_005de890 finds in melee A1, else walk at it again. d2d: strike.cpp's Taunt branch, `think`'s `taunted` (`rules::special_think(12)`), `tools/emu/taunt_after.py`, `test_taunt_after`, `test_taunt_think`. Cloak of Shadows (FUN_005d6520) puts its state on every live unit in range with the same callback and special 10 on one FUN_0056e2f0 passes. Howl (FUN_005ddd00, same tests) puts Terror's state (skill 77 level 1) with no callback, then special 11, thinking next frame. The callback runs whenever the state's stat list comes off (FUN_006269f0 calls +0x38 with ECX unit, EDX state): on expiry, and when FUN_0056e970 replaces it (a curse takes any curse's place; the same skill at the same level only runs longer, a higher level stays and the new one fails; a unit with state 0x39, Attract, fails every curse put, 0x56ea40..0x56ea4a, Attract's own too though its do skips a neutral target first. The curse node is the state's: a curse state (States.txt curse) goes there whoever puts it, so Taunt's (FUN_005c35c0 0x5c36a6), Battle Cry's (FUN_005ab500 0x5ab5ef), Cloak's (FUN_005d6520 0x5d65a5) and the Overseer's Bloodlust (FUN_005d1d70 0x5d1deb) take a curse's place and a curse theirs. d2d: `put_state` puts a curse state in the curse slot whatever slot its caller names, `tools/emu/curse_put.py`). It toggles 0, so the monster is back on its own think. Special 10 (FUN_005e8020): in melee with an A1 mode (FUN_0046c140 bit 4) and not interact (MonStats flag 9) A1, else 20 % wander 3, else stand 10. Special 11 (FUN_005e8140; init 0x5e80e0 sets a skill-set target to the unit it was at): state 0x38 gone, toggle 0 and think next frame; past ctrl +0x14 (30 when 0) stand 10; pace Run / Velocity (0..120 % on); the first time (+0x1c) FUN_00573120 and back off 30 (FUN_005df140 with an RN mode, else FUN_005defe0); after, in melee A1, else back off 30 (flags 4), wander 6 if it can't. So an other think runs (a) whenever a curse, Cloak or Howl toggle (10, 11, 12) lands on such a monster while it is on its own think: its curse think starts one think later (SandMaggot, BatDemon, FrogDemon, FetishShaman; `rules::ai_toggle`, `tools/emu/other_think_toggle.py`, `test_other_think_toggle`); and (b) when a monster carrying two AI-swapping states loses one (back on its own think) and then the other (toggle 0 on its own think): Cloak with Dim Vision or Terror, a Necromancer's curse replaced while Cloak holds. A new or restored unit (FUN_00574250, FUN_005424f0, FUN_0056d940, FUN_005c07a0) starts with ctrl[1] 0; FUN_00570530 has no caller. BatDemon's other (FUN_005f4fd0): in mode 11 (S4) +0x14 = 1, wait 1; +0x14 4: +0x14 = 1, mode 10 (S3) at no unit; else toggle ctrl[0], stand 1. SandMaggot's (FUN_005f1750): AI command 14 (FUN_0058efa0, made when missing) +0x18 at 1 with a Skill1: cast it at the unit it's at, event 30, the word 0; else toggle ctrl[0] keeping +0x1c, event 1 (nothing found sets the word). Checked: `mon_ais.py` DimVision / Terror / BatDemonOther / SandMaggotOther, 3 × 50 000 runs (seeds 7, 13, 21), all 90 paths match. d2d: `swaps_ai`, `ai_toggle` (`rules::ai_toggle`), `rules::dim_vision_think`, `terror_think`, `other_think`; `Fight` puts states through `put_state` / `end_state` (one curse slot, one other). State 0x36 (FUN_005544b0) is on while a Whirlwind, Leap, Leap Attack or Nest plays (their starts set it, their ends clear it): `Monster::uninterruptable`. The other thinks of 135 BaalCrab, 140 BaalCrabClone, 145 UberBaal (FUN_005fcf30), 147 UberDiablo (FUN_005e8480) and 61 Hireable, 128 Nihlathak (FUN_005e5280, without the kept point's restore) are Diablo's: state 0xc off, toggle, stand 1 (`rules::is_diablo_other`). Terror's init (0x5e80e0) takes the unit its path is at (FUN_00553540: FUN_00648bf0, not itself) and by its type sets the skill-set target (FUN_00573090: a player kind 1, a monster 2, a type-3 unit 4, by id; SwitchAI only, FUN_00573040); FUN_005dd610 resolves all three by id (FUN_00552f60), alive, with no sight test from the target search (FUN_005dd7f0 passes 0), and the first think clears it (FUN_00573120). d2d: `search_target` sets it from `Monster::chase` (the foe it last chased or swung at) on the first Terror think, kind 1 matching `Foe::id`.
 - **Checked.** `tools/emu/mon_ais.py` runs each think natively on random scenes, every helper hooked at its entry (the seed draws of FUN_005df7d0 / FUN_005de200 / FUN_005df530 made as they make them), and dumps the distinct paths as `tests/mon_ais_cases.inc`; `test_monsters` runs `rules::mon_think` on them: the act, its unit, wait and event, the pace, the effects, the AI control and seed. 3 × 150 000 runs (seeds 7, 13, 21), ~800 paths each, all match; the Vulture 2 × 20 000 more.
-- **Sequences.** An SQ skill (mode 14) plays its MonSeq.txt rows one a frame (FUN_00621260 sets the speed 0x100; FUN_00663410 reads a row's mode, frame, direction and event). Mode 14's event function FUN_005a8670 runs the skill (FUN_0056fc50 → FUN_0056f7f0: its srvstfunc once, then srvdofunc[skill] at its level) on a row with event 4, or event 1 / 2 unless unit flag 0x40 (unit +0xc4) is set; a missile do-func such as 85 (FUN_005cb0c0: srvmissilea's row + the monster's TransLvl) sets it, so a sequence fires one shot. `ai.cpp` plays `GameData::mon_seqs` so (the hand-copied Act 1 table gone; its five rows are the data's), a melee row a hit, 85 generic (ShamanFire, UnHolyBolt), Resurrect2 as Resurrect (both 97: FUN_005ccb10 -> FUN_005cc960, the corpse at full life with unit flags 0x4020000, so no experience and no drop; no state, and the skill's srvoverlay +0x4e is none for both). A plain SC curse (do 30, FUN_005c37c0: the Summoner's Weaken) curses the player's side within its aurarangecalc of the target's spot, as a Cursed boss's Amplify Damage does: `Fight::curses` (the player's and the merc's, one at a time, the newest, auralen frames; dimvision / terror over AiCurseDivisor), the player's aurastats joining its self states' (Weaken's damagepercent -par5, Amplify's damageresist), the merc's damageresist only; its auratargetstate's overlay drawn. A joined game draws the states the host sets on our player (S->C 0xa8 / 0xa9). A monster's hit takes its mode's stats (FUN_005a4f50: flag 0x08 A1, 0x10 A2, 0x20 S1 damage, elements and to-hit; FUN_006538a0's to-hit is A1TH / A2TH / S1TH by flag, 2109/2109 rows): an A2 swing A2's, Fire Hit and Jab (FUN_005db2d0, EDX 8) S1's, Charge the mode it swings in, Smite (do 150, FUN_005ce9f0's monster branch: EDX 5) A2's with a normal hit roll and calc2 frames of stun on the player (state 21, FUN_0057aae0: a new one's length, 250 at most). On a player that's all the stun does besides the overlay: FUN_0057cee0's player branch, on a hit with result flag 4, plays GH (FUN_005809d0 mode 4) when state 21 is on even if FUN_0057cb00 calls the hit too small (flag 4 is the hit landing on a target without state 54 uninterruptable, set by the hit roll FUN_0057ec10 / FUN_0056b9c0 before any damage, so a hit absorbed to nothing counts) (damage under 1, or under the life share for its hit class). game.exe has no other state-21 test on a player path: the only direct ones (FUN_005a73e0, FUN_005a8520) are the monster think's, and the client tests none, so a stunned player still moves, attacks and casts, hit-locked. The maggots' burrow: MagottDown's start (srvstfunc 45, FUN_005cb270) clears unit flags 0xe and lifts its 0x1000 plus (FUN_0064ec10, pattern 5); MagottUp's (44, FUN_005cb170) moves it to the free spot nearest (FUN_00554ea0 -> FUN_0064e7b0, mask 0x1c09; none: the skill fails), sets flags 0xe and stamps a 0x1000 plus. d2d: `Monster::buried` / `targetable()` (the hit and target scans, `hurt`, `land`, the crowd), drawn on S1 backwards then held (seq_maggotdown's rows; the client's own look unverified). Left: the sequence's own modes row by row (its first row's mode plays).
+- **Sequences.** An SQ skill (mode 14) plays its MonSeq.txt rows one a frame (FUN_00621260 sets the speed 0x100; the rate refresh FUN_00623f50 then takes mode 14's AnimData record from FUN_00620f00 (0x623faf), which for a monster names MonMode's SQ token `xx`: no record has it, so FUN_0066a9b0 returns the default at the table +0x404 (FUN_0066a770: 0x800 frames, speed 0x100), whatever the rows' modes. `tools/emu/sq_record.py` runs it on the hirelings, a Skeleton, a Zombie and Andariel; d2d times each row at that speed on the SQ rate, `ai.hpp sequence_step_ms`; FUN_00663410 reads a row's mode, frame, direction and event). Mode 14's event function FUN_005a8670 runs the skill (FUN_0056fc50 → FUN_0056f7f0: its srvstfunc once, then srvdofunc[skill] at its level) on a row with event 4, or event 1 / 2 unless unit flag 0x40 (unit +0xc4) is set; a missile do-func such as 85 (FUN_005cb0c0: srvmissilea's row + the monster's TransLvl) sets it, so a sequence fires one shot. `ai.cpp` plays `GameData::mon_seqs` so (the hand-copied Act 1 table gone; its five rows are the data's), a melee row a hit, 85 generic (ShamanFire, UnHolyBolt), Resurrect2 as Resurrect (both 97: FUN_005ccb10 -> FUN_005cc960, the corpse at full life with unit flags 0x4020000, so no experience and no drop; no state, and the skill's srvoverlay +0x4e is none for both). A plain SC curse (do 30, FUN_005c37c0: the Summoner's Weaken) curses the player's side within its aurarangecalc of the target's spot, as a Cursed boss's Amplify Damage does: `Fight::curses` (the player's and the merc's, one at a time, the newest, auralen frames; dimvision / terror over AiCurseDivisor), the player's aurastats joining its self states' (Weaken's damagepercent -par5, Amplify's damageresist), the merc's damageresist only; its auratargetstate's overlay drawn. A joined game draws the states the host sets on our player (S->C 0xa8 / 0xa9). A monster's hit takes its mode's stats (FUN_005a4f50: flag 0x08 A1, 0x10 A2, 0x20 S1 damage, elements and to-hit; FUN_006538a0's to-hit is A1TH / A2TH / S1TH by flag, 2109/2109 rows): an A2 swing A2's, Fire Hit and Jab (FUN_005db2d0, EDX 8) S1's, Charge the mode it swings in, Smite (do 150, FUN_005ce9f0's monster branch: EDX 5) A2's with a normal hit roll and calc2 frames of stun on the player (state 21, FUN_0057aae0: a new one's length, 250 at most). On a player that's all the stun does besides the overlay: FUN_0057cee0's player branch, on a hit with result flag 4, plays GH (FUN_005809d0 mode 4) when state 21 is on even if FUN_0057cb00 calls the hit too small (flag 4 is the hit landing on a target without state 54 uninterruptable, set by the hit roll FUN_0057ec10 / FUN_0056b9c0 before any damage, so a hit absorbed to nothing counts) (damage under 1, or under the life share for its hit class). game.exe has no other state-21 test on a player path: the only direct ones (FUN_005a73e0, FUN_005a8520) are the monster think's, and the client tests none, so a stunned player still moves, attacks and casts, hit-locked. The maggots' burrow: MagottDown's start (srvstfunc 45, FUN_005cb270) clears unit flags 0xe and lifts its 0x1000 plus (FUN_0064ec10, pattern 5); MagottUp's (44, FUN_005cb170) moves it to the free spot nearest (FUN_00554ea0 -> FUN_0064e7b0, mask 0x1c09; none: the skill fails), sets flags 0xe and stamps a 0x1000 plus. d2d: `Monster::buried` / `targetable()` (the hit and target scans, `hurt`, `land`, the crowd), drawn on S1 backwards then held (seq_maggotdown's rows; the client's own look unverified). Left: the sequence's own modes row by row (its first row's mode plays).
 - **Fire Hit** (srvdofunc 83 FUN_005caf30 → its srvstfunc 42 FUN_005cae40): the hit roll (FUN_0057ec10), then the monster's own damage built in mode 8 (FUN_005a4f50, EDX 8): S1MinD / S1MaxD and the S1 elements (the Sand Raider's fire), the skill's ResultFlags / HitFlags / HitClass OR-ed in. `MonStats::s1_min` / `s1_max`; ai.cpp's hit swaps them in.
-- **Charge** (srvstfunc 31 FUN_005cf6b0, srvdofunc 67 FUN_005cf900; Duriel, the vipers' SerpentCharge): in melee it swings at once (mode 5, A2, for class 0xd3 Duriel and 0x49, else A1); else it runs at the target at MonStats Run (<< 8) on a charge path (type 0x14) under state 0x12, the sequence's event rows trying the hit each frame till it lands (flag 0x40). The hit: sure (flags 9 for a monster), calc1 % more damage, the skill's element (FUN_0056e0c0), knockback overlay 0x93. Jab (do 7, FUN_005db2d0) is the same hit rolled, not sure. `ai.cpp`: `Monster::charging`, a run at the target and `charge_swing` at its end; the path type, state 0x12 and the overlay left out.
+- **Charge** (srvstfunc 31 FUN_005cf6b0, srvdofunc 67 FUN_005cf900; Duriel, the vipers' SerpentCharge): in melee it swings at once (mode 5, A2, for class 0xd3 Duriel and 0x49, else A1); else it runs at the target at MonStats Run (<< 8) on its own path type with a 20-step cap (FUN_00648e70 0x14: path +0x90 / +0x91) under state 0x12 (skill_move; only the client's FUN_004c7890 tests it), the sequence's event rows trying the hit each frame till it lands (flag 0x40). The hit: sure (flags 9 for a monster), calc1 % more damage, the skill's element (FUN_0056e0c0), knockback overlay 0x93. Jab (do 7, FUN_005db2d0) is the same hit rolled, not sure. `ai.cpp`: `Monster::charging`, a run at the target and `charge_swing` at its end, its path at 20 steps (`Monster::path_steps`, re-paths too); state 0x12 and the overlay left out.
 - **The maggots and the mummies' heal.** MagottLay (87, FUN_005cb3c0): its MonStats spawn (FUN_0056e620 → FUN_0063ea70: maggotegg) two subtiles toward the target: FUN_00621dc0's 64-way direction folded into 8 (DAT_00745600), DAT_006e3138's ring-2 entry of the step tables DAT_006ea998 (x) / DAT_006ea978 (y), flag 0x4000000. MagottDown (86, FUN_005cb300): calc1 % of its life back (FUN_00483360 is a mul-div), flag 0x40. The egg's hatch (84, FUN_005cafa0; its sequence plays in DT): calc1 of its spawn (maggotbaby), the first on its spot, the rest on rings 1..4 (FUN_005b23c0, 2 × calc1 tries), then it dies. Bestow (96, FUN_005cc840): the one it's at gets lo + rand(hi − lo) % of its life (hi: calc2 within 0..100, lo: calc1 within 0..hi; the caster's seed), kept within 1..max. In d2d the larvae stand at the nearest free spots, a live DT sequence runs its events.
 - **Leap** (srvstfunc 40 FUN_005d9d50 at the sequence's first event, srvdofunc 77 FUN_005da370 after): a monster first hits its target (FUN_005d9c80: its attack damage, FUN_0057d4f0), then lands at twice the target's spot less its own (FUN_0045adf0 / FUN_0045ae20 of each), the free spot by mask 0x3c01 (FUN_0064e7b0); the rows after fly it (FUN_005d9f70) and land it (FUN_005da120); the knockback blast at the landing is a player's only. `ai.cpp`: `Monster::leaping`, the first event row a hit (then flag 0x40), a straight glide over the sequence to the nearest free spot; struck mid-leap it stays put.
 - **Plain casts.** A skill whose Sk mode is a plain SC (the Summoner's) runs FUN_0056f7f0 at the mode's action frame: its do-func, then its srvmissile (+0x46) if it has one. `ai.cpp`: a srvmissile at the target (Fire Ball, Glacial Spike) carrying the skill's element at its level (the missile row names the Skill: FUN_0064b860); a nova (22, FUN_005c9b50 → FUN_0056d400: 64 srvmissilea out to range + LevRange × level + calc1; Frost Nova); a fire wall (24, the Countess's, its maker's SubMissile1).
@@ -322,11 +393,11 @@ aipN below is MonStats aipN for the difficulty (+0x56 + 6(N−1) + 2·diff).
 | OblivionKnight | 74 | FUN_005faf00 | its search (FUN_005fae40, within 2500 squared: class 0x136 monsters it sees, FUN_00650d70, not pets; nearest, and nearest under 40 % life); within aip1: Skill4's curse (Decrepify; `0 < id`) when the target's state (skill +0x82) is off, else a walk (4) to the knight found when it's farther from the target (squared, FUN_005b0bd0(knight, target)) than the target's distance squared, else back off 10 (pace 50), else Skill3 (Bone Spirit). The second target (FUN_005ddc30) within aip2: Skill6 (MonCurseCast) past its cooldown (+0x14 < frame, aip4 %), cooldown aip3; else aip5 %: Skill3 (aip6 %) or Skill1 at it. Past aip8, aip7 % about the target 6; else 70 % stands 10, 30 % circles 3 |
 | Megademon | 89 | FUN_005e0c80 | Venom Lords and Infector: Skill1 (Inferno) while its state 0xc is off and the target within Skill1's level (FUN_006442a0, at least 1), out of melee: aip1 % when the cooldown (+0x14 frame) passed, cooldown aip6 frames; in melee: state 0xc cleared, aip2 % Inferno (cooldown), else aip3 % A1, else aip4 % circles 3, else stands 5. Out: aip3 % walks in, else stands 10 |
 | Izual | 55 | FUN_005f89b0 | first think (+0x14 0 → 1) FUN_005b4390 (a4q1: his greeting sent to every player, `FUN_00544300(FUN_005b3940)`); a pending stand (+0x18) first. In melee: swings (+0x1c) left or aip1 %: A1; else Skill1 (Frost Nova) aip4 %, stand aip5, swings aip6; else stands aidel. Out: within 10 Frost Nova aip3 %; aip2 % walks in; within 10 stands aidel; else keeps 6..9 (FUN_005de6d0 → FUN_005de4e0 2) |
-| Diablo | 51 | FUN_005e9170 | his kept point (FUN_0058eef0 kind 10) set to his own spot when he has none (FUN_0058ef40); target by FUN_005e8f20 (players in its room's area, scored FUN_005e8530); action by FUN_005e8810 (below); a Skill7 (Prison) first when the target's out of state (skill +0x80) and usable. Actions: 1 wander about (pace 20), 2 A1, 3 A2, 4 S4, 5 Skill1 (Lightning; state 0xc on → off), 6 Skill3 (Fire), 7 Skill2 (Cold), 8 Skill4 (Wall), 9 Skill7 (Prison), 10 Skill5 (Run), 12 circles 4, 13 Skill6 (Prime Firewall), 14 back off from the target (pace 50, ½ its size, two tries, then stand 2), 15 Skill7 at the player by its leader word, 16 wander 5 (stuck: FUN_0064d910 mask 0x40), else stands 12 / 8 / 4 by difficulty |
+| Diablo | 51 | FUN_005e9170 | his kept point (FUN_0058eef0 kind 10) set to his own spot when he has none (FUN_0058ef40); target by FUN_005e8f20 (players in its room's area, scored FUN_005e8530); action by FUN_005e8810 (below); a Skill7 (Prison) first when the target's out of state (skill +0x80) and usable. Actions: 1 wander about (pace 20), 2 A1, 3 A2, 4 S4, 5 Skill1 (Lightning; state 0xc on → off), 6 Skill3 (Fire), 7 Skill2 (Cold), 8 Skill4 (Wall), 9 Skill7 (Prison), 10 Skill5 (Run), 12 circles 4, 13 Skill6 (Prime Firewall), 14 back off from the target (pace 50, ½ its size, two tries, then stand 2), 15 Skill7 at the player by its leader word, 16 wander 5 (stuck: FUN_0064d910 pattern 2, mask 0x40), else stands 12 / 8 / 4 by difficulty |
 | Diablo (other) | 51 | FUN_005e8480 | state 0xc off, back to its think (FUN_005b0e00), the target's spot kept as its leader word, stands 1 |
 
 Diablo's chooser (FUN_005e8810): +0x14 set wins. No target: stuck (FUN_0064d910
-at its spot, size 2, mask 0x40) → 16, else `rand(1000) > 0` → 4 (S4) /
+at its spot, pattern 2: the 3x3 box, mask 0x40; 0x5e889c) → 16, else `rand(1000) > 0` → 4 (S4) /
 11 (stand). With a target: 17 weights, by case (base rows, then nudges):
 in melee and a line (FUN_00622c40): {0,0,40,70,0,40,24,40,15,…}; under 20 %
 life weight 2 = 50; state 0xb on zeroes 7 and 8; cold res (stat 0x29) above
@@ -335,7 +406,7 @@ leader in the Chaos Sanctuary within 85 (LAB_006417d0) → 15 = 10. Line
 but not melee: {0,0,0,0,0,25,25,0,15,20,10,0,20,…}; the target's distance
 (FUN_005dc380) past 25: 8 −5, 10 = 20, 5 = 0; res nudges 6 and 8; under 2
 players around (`param_5`) 6 −10, past 3 +5; past 60 frames (`param_4`) 9
-+10; few players looked at and the MonsterSkillBonus (FUN_00573930 +8) under 2 zero 9; casting state (Decrepify 0x3b /
++10; few players looked at and difficulty (FUN_00573930 +0xc, 0x5e8d6b: [ebp-0xbc]) under 2 zero 9; casting state (Decrepify 0x3b /
 0x38, Amplify 0x33 level > 3, 0x1b level > 7 on the target's left or right
 skill: `local_c`) and the target 85+ off (`local_8`): 1 = 0, 12 = 10, 10 =
 0, 13 = 15, 9 ≥ 10; 105+ off: 9 = 20, 14 = 60; leader 15 = 15. Neither:
@@ -368,8 +439,11 @@ far" past 0x69), him to the target (FUN_005dc380, less his size: past 25),
 the target's leader to his point (FUN_006417f0: under 0x55 with the leader
 in the Chaos Sanctuary), each (max · 2 + min) / 2. FUN_00573930 (two stack
 words) fills {?, ?, DifficultyLevels MonsterSkillBonus (0 / 3 / 7), the
-difficulty, ?}; Diablo reads +8 (d2d once read it as the players about him,
-set to 1), Baal +0xc.
+difficulty, ?}; both Diablo (0x5e8d6b) and Baal read +0xc (difficulty), not +8
+(MonsterSkillBonus); Diablo's act 15 passes (0, FUN_005353f0(target), 2) to
+FUN_005dead0 (0x5e9690..0x5e9697) for FUN_005cd5d0 (0x5cd631..0x5cd65a) to
+look up the type-2 portal object. `test_diablo_think` checks the difficulty
+gate, null-target unit, and act 15 arguments (`mon_ais.py Diablo`).
 
 `tools/emu/ai_boss_player_range.py` checks the same-act distance filter in
 FUN_005e8eb0 and FUN_005fc000 against the d2d chooser's `ai_distance` and
@@ -380,7 +454,7 @@ worktree root, with `GAME_EXE` set to stock 1.14d:
 ```sh
 mkdir -p build/ai-boss-range
 uv run --no-sync --project tools/emu python tools/emu/ai_boss_player_range.py --cpp > build/ai-boss-range/cases.cpp
-c++ -std=c++23 -Icomponents -Icomponents/d2s -Icomponents/txt build/ai-boss-range/cases.cpp -o build/ai-boss-range/cases
+c++ -std=c++23 -Icomponents -Icomponents/d2s -Icomponents/txt build/ai-boss-range/cases.cpp build/components/rules/librules.a -o build/ai-boss-range/cases
 build/ai-boss-range/cases > build/ai-boss-range/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_boss_player_range.py --cases build/ai-boss-range/cases.txt --exe "$GAME_EXE"
 ```
@@ -394,7 +468,7 @@ From the worktree root with `GAME_EXE` set to stock 1.14d:
 ```sh
 mkdir -p build/ai-diablo-melee
 uv run --no-sync --project tools/emu python tools/emu/ai_diablo_melee_choice.py --cpp > build/ai-diablo-melee/cases.cpp
-c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-diablo-melee/cases.cpp -o build/ai-diablo-melee/cases
+c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-diablo-melee/cases.cpp build/components/rules/librules.a -o build/ai-diablo-melee/cases
 build/ai-diablo-melee/cases > build/ai-diablo-melee/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_diablo_melee_choice.py --cases build/ai-diablo-melee/cases.txt --exe "$GAME_EXE"
 ```
@@ -457,7 +531,7 @@ check search ordering or the later skill action. From the worktree root with
 ```sh
 mkdir -p build/ai-mephisto-target
 uv run --no-sync --project tools/emu python tools/emu/ai_mephisto_target_choice.py --cpp > build/ai-mephisto-target/cases.cpp
-c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-mephisto-target/cases.cpp -o build/ai-mephisto-target/cases
+c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-mephisto-target/cases.cpp build/components/rules/librules.a -o build/ai-mephisto-target/cases
 build/ai-mephisto-target/cases > build/ai-mephisto-target/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_mephisto_target_choice.py --cases build/ai-mephisto-target/cases.txt --exe "$GAME_EXE"
 ```
@@ -544,7 +618,7 @@ with the emulator set up and `GAME_EXE` pointing to stock 1.14d:
 ```sh
 mkdir -p build/ai-imp-ride
 uv run --no-sync --project tools/emu python tools/emu/ai_imp_ride_init.py --cpp > build/ai-imp-ride/cases.cpp
-c++ -std=c++23 -Icomponents -Icomponents/d2s -Icomponents/txt build/ai-imp-ride/cases.cpp -o build/ai-imp-ride/cases
+c++ -std=c++23 -Icomponents -Icomponents/d2s -Icomponents/txt build/ai-imp-ride/cases.cpp build/components/rules/librules.a -o build/ai-imp-ride/cases
 build/ai-imp-ride/cases > build/ai-imp-ride/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_imp_ride_init.py --cases build/ai-imp-ride/cases.txt --exe "$GAME_EXE"
 ```
@@ -557,7 +631,7 @@ skill action. From the worktree root, with the same `GAME_EXE`:
 ```sh
 mkdir -p build/ai-imp-teleport
 uv run --no-sync --project tools/emu python tools/emu/ai_imp_teleport_point.py --cpp > build/ai-imp-teleport/cases.cpp
-c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-imp-teleport/cases.cpp -o build/ai-imp-teleport/cases
+c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-imp-teleport/cases.cpp build/components/rules/librules.a -o build/ai-imp-teleport/cases
 build/ai-imp-teleport/cases > build/ai-imp-teleport/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_imp_teleport_point.py --cases build/ai-imp-teleport/cases.txt --exe "$GAME_EXE"
 ```
@@ -571,7 +645,7 @@ checked. From the worktree root, with `GAME_EXE` set to stock 1.14d:
 ```sh
 mkdir -p build/ai-countess-firewall
 uv run --no-sync --project tools/emu python tools/emu/ai_countess_firewall.py --cpp > build/ai-countess-firewall/cases.cpp
-c++ -std=c++23 -Icomponents -Icomponents/d2s -Icomponents/txt build/ai-countess-firewall/cases.cpp -o build/ai-countess-firewall/cases
+c++ -std=c++23 -Icomponents -Icomponents/d2s -Icomponents/txt build/ai-countess-firewall/cases.cpp build/components/rules/librules.a -o build/ai-countess-firewall/cases
 build/ai-countess-firewall/cases > build/ai-countess-firewall/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_countess_firewall.py --cases build/ai-countess-firewall/cases.txt --exe "$GAME_EXE"
 ```
@@ -665,6 +739,15 @@ unit's death).
   (`FUN_006417f0`, at least 1): d x Range / 12 past 9, else d x Range /
   24 + Range / 2 (`FUN_0064a2b0` / `FUN_0064a330`). The missile stands
   (Vel 0), Activate 30, NextHit 10.
+  The stock sequence has 35 rows of A2 artwork and an action at row
+  13 (zero-based, displayed frame 7). `FUN_00621260` starts at 256
+  sequence units per tick. For DeathMaul, `FUN_00623f50` changes the
+  ordinary animation rate without changing that sequence rate.
+  `FUN_005539b0` queues the action and end at ticks 13 and 35.
+  Standalone `M5A2HTH` instead has 15 frames, rate 224 and an action
+  marker at frame 8, yielding ticks 10 and 18. Reproduce both cases with
+  `tools/emu/death_maul_timing.py --animdata <local AnimData.d2>` and
+  `ctest -R '^test_death_maul_timing$'` with 1.14d data.
 - **Shout** (Madawc, do 68 `FUN_005d83e0`, SC): the nova of srvmissilea
   (`FUN_0056d400`), its hit 18 putting the state on allies, and the
   aurastate on itself for auralen frames (`FUN_005d8290`).
@@ -679,8 +762,20 @@ unit's death).
   (`FUN_005d9460`).
 - **Leap Attack** (Korlic: srvstfunc 41 `FUN_005da540`, do 78
   `FUN_005da7e0`): a landing spot by the target (`FUN_00645ca0`); none, in
-  reach a plain attack. Flags 0x1080, state 0x12, the target's state 0x36
-  cleared (`FUN_00570420`). Events by flags: 0x100 take off
+  reach a plain attack. Flags 0x1080, state 0x12, and a call to
+  `FUN_00570420` (`leap_stun`) only when the target has state 0x36.
+  Verified against a model (2026-12-16): the function returns when the
+  target has state 0x36, so through this caller the body does not run;
+  as read it skips a null target, a non-monster (type word not 1), a
+  unique-flag target (monster_flag_test mask 8) or a MonStats boss, and
+  else extends the target's stat list for state len (`FUN_006256b0`) to
+  frame [owner+0xa8] + len with event 0xc, or when none, makes a list
+  (`FUN_006251f0` kind 2, expiry frame +0x64 literal) with state word
+  0x15, end routine `0x56e900`, hangs it on the target, sets state 0x15
+  and queues event 0xc, then mode 1 on the target (`FUN_005a7e60` /
+  `FUN_005a7c20`) and target `+0xc4` bit 0 clear. Run: `cd tools/emu &&
+  .venv/bin/python leap_stun.py --exe /path/to/game.exe --mutation-check`.
+  Events by flags: 0x100 take off
   (`FUN_005da120` / `FUN_005da490`), 0x80 fly (`FUN_005d9f70`), 0x200
   strike (`FUN_005da660`: to-hit, knockback, calc1 % more damage, the
   element).
@@ -703,6 +798,8 @@ d2d: `ai.cpp` (`castable`, the action-frame dispatcher, the whirl block,
 probes): Cry Help, Bloodlust and the suicide turn, a suicide minion's blast,
 DeathMaul, Impregnate and its painworm, Madawc's Shout, Talic's whirl,
 Korlic's Leap Attack.
+**The wait at the landing** (`FUN_005da120`, the do's 0x100 event; `tools/emu/leap_land_wait.py`). It compares the unit's path x, y (`FUN_006488c0` / `FUN_00648900`: the words at +2 / +6, the integer parts of the 16.16 position, so its subtile) with the record's (+0x18, +0x1c), the landing: a unit on the landing's subtile short of its centre lands (the oracle's second world, the real getters). A monster not there yet returns 0 after `FUN_006212c0(unit, row)` (+0x38, the sequence position, to `row` keeping its low byte) and +0x48 (the length left) raised by one row: the row is 8 for MonStats BaseId (row +2, `FUN_00463860`) 0x4e (sandleaper1), 12 for 0x21c (the ancients) when `FUN_006417f0` to the landing is under 2, else 10, 0 for any other. The sequence steps a row each tick (`FUN_00623e00`: +0x38 on, +0x48 less) and the event rows are 11 / 13 (ancientleap) and 9 (leaperleap), so the event comes round the next tick and the length left holds while it waits. d2d: `leap_hold` (Leap Attack, whose landing is row 11): on the landing's subtile it lands; else the landing, `leap_until`, and the mode's end move on a tick, the row shown held at the rewound row + 1 (`Monster::leap_hold_row`), and once down the rows run on from it (`seq_shift_ms`); `tests/game/test_leap_landing_wait.cpp`. Not traced: the landing row of Leap (sandleaper1, seq_leaperleap events at rows 1, 7, 9, 11: d2d lands it at its mode's end); a rewind to row 0 (MonStats Skill1 Leap, Leap Attack: sandleaper1 and ancientbarb3 only); where the takeoff (`FUN_005d9f70`) starts the flight (d2d: the mode's start); the landing's own cut of +0x48 by a row (`FUN_005da120`, any BaseId but 0x4e) and `FUN_005da020` for 0x4e.
+
 Not in d2d: the overlays and anim rates, Bloodlust's and the turn's
 states beyond the cry slot, `FUN_0056bd10`'s and `FUN_00645ca0`'s own
 searches (the nearest foe by id, the nearest free spot), Leap Attack's
@@ -739,7 +836,7 @@ root, with `GAME_EXE` set to stock 1.14d:
 ```sh
 mkdir -p build/ai-baal-melee
 uv run --no-sync --project tools/emu python tools/emu/ai_baal_melee_choice.py --cpp > build/ai-baal-melee/cases.cpp
-c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-baal-melee/cases.cpp -o build/ai-baal-melee/cases
+c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-baal-melee/cases.cpp build/components/rules/librules.a -o build/ai-baal-melee/cases
 build/ai-baal-melee/cases > build/ai-baal-melee/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_baal_melee_choice.py --cases build/ai-baal-melee/cases.txt --exe "$GAME_EXE"
 ```
@@ -752,7 +849,7 @@ post-action seed is not compared because some d2d actions draw again.
 ```sh
 mkdir -p build/ai-baal-blocked
 uv run --no-sync --project tools/emu python tools/emu/ai_baal_blocked_choice.py --cpp > build/ai-baal-blocked/cases.cpp
-c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-baal-blocked/cases.cpp -o build/ai-baal-blocked/cases
+c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-baal-blocked/cases.cpp build/components/rules/librules.a -o build/ai-baal-blocked/cases
 build/ai-baal-blocked/cases > build/ai-baal-blocked/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_baal_blocked_choice.py --cases build/ai-baal-blocked/cases.txt --exe "$GAME_EXE"
 ```
@@ -775,7 +872,7 @@ IDs and levels are hooked. It compares action outcomes, with choices 2 and
 ```sh
 mkdir -p build/ai-baal-hands
 uv run --no-sync --project tools/emu python tools/emu/ai_baal_hand_predicate.py --cpp > build/ai-baal-hands/cases.cpp
-c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-baal-hands/cases.cpp -o build/ai-baal-hands/cases
+c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-baal-hands/cases.cpp build/components/rules/librules.a -o build/ai-baal-hands/cases
 build/ai-baal-hands/cases > build/ai-baal-hands/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_baal_hand_predicate.py --cases build/ai-baal-hands/cases.txt --exe "$GAME_EXE"
 ```
@@ -788,7 +885,7 @@ and does not compare the seed after the action.
 ```sh
 mkdir -p build/ai-baal-clear
 uv run --no-sync --project tools/emu python tools/emu/ai_baal_clear_choice.py --cpp > build/ai-baal-clear/cases.cpp
-c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-baal-clear/cases.cpp -o build/ai-baal-clear/cases
+c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-baal-clear/cases.cpp build/components/rules/librules.a -o build/ai-baal-clear/cases
 build/ai-baal-clear/cases > build/ai-baal-clear/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_baal_clear_choice.py --cases build/ai-baal-clear/cases.txt --exe "$GAME_EXE"
 ```
@@ -801,7 +898,7 @@ uv run --no-sync --project tools/emu python tools/emu/ai_baal_clear_choice.py --
 - Kept point: his own spot when he has none (FUN_0058ef40 kind 10).
 - Chooser FUN_005fc630(ECX him, EAX target; game, AI control, score, looked,
   point): AI control +0x14 non-zero is the act. No target: stuck
-  (FUN_0064d910 mask 0x40) 4, else low % 100 < 8 → 9, else 1. Far / very
+  (FUN_0064d910 pattern 2, mask 0x40, 0x5fc6b5) 4, else low % 100 < 8 → 9, else 1. Far / very
   far: the target past 0x4b / 100 off the point (FUN_005dc480, less its
   size / 2 + 1). The rest by weights rolled on his seed (first index past
   the roll; none → 1), `rules::mon_think` "BaalCrab" holds them:
@@ -815,8 +912,12 @@ uv run --no-sync --project tools/emu python tools/emu/ai_baal_clear_choice.py --
   max life (stat 7, FUN_00625d10) or it's no player, else Blood Mana
   (Skill7) at a player; 9 Tentacles (0x13b, S2); 10 A2; 11 Nova (0x13c,
   S3); 12 Inferno (0x13d, S1); 13 Cold Missiles (0x13e, A1); 14 Teleport
-  (Skill5) to him + (him − target) × 25 / FUN_006416d0 (uber Baal 0x2c5:
-  the target's spot); 15 a clone (FUN_005fc860), then stand 5; else stand 5.
+  (Skill5): him + (him − target) × 25 / FUN_006416d0 is worked out, then its
+  words are FUN_0054dc40's outputs (ECX game, EDX his room; no unit, his
+  class, &x, &y, 0; `ret 0x14`): 20 tries at random in his room on its
+  seed, the first FUN_005b2f20 places him at radius -1; none, act 0
+  (stand 5). So he lands somewhere in his room, never 25 off (uber Baal
+  0x2c5 skips it: the target's spot); 15 a clone (FUN_005fc860), then stand 5; else stand 5.
 - Clone (FUN_005fc860): none while one of his lives (FUN_0058f380 /
   FUN_005fc830); baalclone (0x23a) at his spot + low % 24 − 12 per axis
   (his seed), a third of his max life and life, regen 0, flags 0x4020000
@@ -850,7 +951,7 @@ comparison. From the worktree root with `GAME_EXE` set to stock 1.14d:
 ```sh
 mkdir -p build/ai-korlic
 uv run --no-sync --project tools/emu python tools/emu/ai_korlic_no_skill.py --cpp > build/ai-korlic/cases.cpp
-c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-korlic/cases.cpp -o build/ai-korlic/cases
+c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-korlic/cases.cpp build/components/rules/librules.a -o build/ai-korlic/cases
 build/ai-korlic/cases > build/ai-korlic/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_korlic_no_skill.py --cases build/ai-korlic/cases.txt --exe "$GAME_EXE"
 ```
@@ -863,7 +964,7 @@ approach branches are not checked.
 ```sh
 mkdir -p build/ai-madawc
 uv run --no-sync --project tools/emu python tools/emu/ai_madawc_no_skill.py --cpp > build/ai-madawc/cases.cpp
-c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-madawc/cases.cpp -o build/ai-madawc/cases
+c++ -std=c++23 -Icomponents -Icomponents/rules -Icomponents/d2s -Icomponents/txt build/ai-madawc/cases.cpp build/components/rules/librules.a -o build/ai-madawc/cases
 build/ai-madawc/cases > build/ai-madawc/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_madawc_no_skill.py --cases build/ai-madawc/cases.txt --exe "$GAME_EXE"
 ```
@@ -931,7 +1032,7 @@ No rel32 call, jcc or absolute pointer anywhere in the image reaches these
   `FUN_005a7c20`), its path flag 1 (`FUN_00649070`).
 - `FUN_005e9750`: an act chooser in the shape of Diablo's (`FUN_005e8810`,
   above): a pending act (AI control +0x14) wins; no target: on collision
-  bit 0x40 (`FUN_0064d910`) 4 one time in 1000 on the unit seed, else
+  bit 0x40 (`FUN_0064d910` pattern 2, 0x5e97da) 4 one time in 1000 on the unit seed, else
   0xb, and 0x10 off it; then 17-act weight tables by reach, the target's
   hands (skills 0x3b / 0x38, 0x33 over level 3, 0x1b over 7, as
   `FUN_005fc0c0`), life under 20 %, state 0xb, the merc gap (0x55 / 0x69),
@@ -1055,14 +1156,14 @@ think elsewhere. All are search type 1 (no target found: no think).
 
 Driver step 1. With MonStats flags byte +0xc & 8 (opendoors, DAT_006ce274):
 
-1. FUN_00648eb0(path): the collision word under it (FUN_0064d9b0, mask 0x7fff), cached at path +0x54. Bit 0x800 must be set.
+1. FUN_00648eb0(path): with the path's velocity (+0x7c) 0, the collision word under it (FUN_0064d9b0, mask 0x7fff), cached at path +0x54; else +0x54 as it is. FUN_00649970 zeroes +0x54 as a path is made, and each step's test (FUN_0064ff90, mask 0x3401 taken as 0x3c01) ors in the word it met, so a door stops an opendoors walker and leaves its 0x800 there. A monster's velocity is MonStats Velocity << 8 from FUN_005735a0 on, changed only in moving modes (FUN_00623f50). Bit 0x800 must be set.
 2. FUN_005dd0b0 mode 8 (FUN_005dce60 over the near rooms, callback FUN_005dcd50): an object (type 2) with Objects.txt +0x13a (IsDoor) set, in mode 0 (closed), the nearest by squared subtile distance (FUN_005b0bd0) under 9.
 3. Its Objects.txt row (FUN_00640e90, 0x1c0 bytes each) +0x16d (MonsterOK) set: FUN_00584540(2, id) operates it, stand 5 (FUN_005de080), and the driver stops. The stand comes whether or not it was operated.
 4. FUN_00584540 operates only in reach (FUN_00623660): FUN_00641530 (`unit_distance`, the object's SizeX) 0, else the monster within 2 of the object's rect (its spot less half SizeX / SizeY), the corners (both axes 2 out) not for a monster under size 3; an object without a size, within 1 of its spot. Then FUN_00584420 runs its OperateFn (FUN_00581d40 for a door: 500 ms since it last changed).
 
 In Act 1 the IsDoor objects are OperateFn 8 (MonsterOK on all but 47 and 75) and 229 / 230 (OperateFn 29, not MonsterOK). Most of Act 1's walkers have opendoors: the Fallen, Shamans, skeletons, Corrupt Rogues, Griswold, the Smith, Andariel.
 
-Ported: `ai.cpp think` runs it first at each think (an untraced AI, at its search), through `Fight::open_door` → `World::monster_door` (`rules::door_pick`, `rules::object_reach`, `operate_door`). The 0x800 test is a BlocksVis door's bit under its test shape (`on_door`; collision.md), read when it thinks, not what a moving path caches at +0x54. Ties go by the level's object order, not the near rooms' unit lists.
+Ported: `ai.cpp think` runs it first at each think (an untraced AI, at its search), through `Fight::open_door` → `World::monster_door` (`rules::door_pick`, `rules::object_reach`, `operate_door`). The 0x800 test is `on_door`: `UnitState::path_word` (+0x54, or'ed by `path_frame`'s steps, zeroed by a new path) for a monster with a Velocity, the bit under its test shape now for one without. Ties go by the level's object order, not the near rooms' unit lists.
 
 ## AI commands — FUN_0058ec90, FUN_0058f730 (traced 2026-11-02)
 
@@ -1160,7 +1261,7 @@ Minions and Leader election:
   counts unless its mode is Death/Dead, a monster killer unless Death/Kick
   and only if `UNITS_CheckIfCanAttackTarget` allows it (masked, not
   branched: `-(canAttack) & killer`); otherwise null. This is the
-  Overseer's `attacker` input (`act5.cpp:59`, `monsters.hpp:1343`: "the one
+  Overseer's `attacker` input (`act5.cpp:59`, `monsters.hpp:1001`: "the one
   that last struck at it").
 - **The catapult-gone check, `FUN_005edf70`/`AI_Monster_FindDeadMonsterNearby`**
   (`ECX` game, `EDX` unit; halts at 0x141b with no room): `MONSTERS_GetUpgradeSkillsAndCount`
@@ -1169,7 +1270,7 @@ Minions and Leader election:
   (`× try count`) and call `SUNITINACTIVE_CheckDeadMonsterAtCoords(game,
   room, x, y, classId − 0x13)`; the first hit's nonzero handle is returned,
   0 after three misses. This is the CatapultSpotter's "catapult gone" test
-  (`act5.hpp:239`, `monsters.hpp:1352`), despite the generic name.
+  (`act5.hpp:239`, `monsters.hpp:1010`), despite the generic name.
 - **The upgrade anim-flags getter, `FUN_0063ee10`/`MONSTERS_GetUpgradeSkillsAndCount`**
   (`MonStats.cpp`, `__stdcall`; halts at line 0x2c8/0x2c9 on a non-monster
   unit or an out-of-range upgrade index): `MONSTERTBLS_GetUpgradeDataByMonStatsId(classId,
@@ -1200,12 +1301,11 @@ Minions and Leader election:
 
 Approximated (`ponytail:` in ai.cpp, fight/, monsters.hpp):
 
-- FUN_005dd510's path test always finds a path, so a list 9 monster is taken only when nothing else was.
 - Mode 5's candidates are every foe in foes order, not the near rooms' units room by room; its area is the room_areas rect at the unit. List 8 is empty (no good monsters) and kind 1 (a player by id) and 4 aren't set.
 - A monster's missiles, poison and Mana Burn reach only the player's side; monsters block as the player does.
-- Conversion (do 79, FUN_005d0350; its end FUN_005d01a0): an evil monster no one owns that passes FUN_0056e2f0 turns at calc1 % (FUN_005d02b0) for auralen frames: alignment 2 (FUN_005543b0 DL 2) in its caster's list (FUN_005b1900 with the caster's +0xd0), so evil monsters take it as one of the player's pets and it hunts them (mode 5 as a good unit); its target and flag-8 states dropped; one above the caster's level comes down to it with its life in proportion (state 0x6d keeps its own in stats 0xb0 / 0xb1, put back at the end). d2d: `Monster::align` 2, `own_level` / `own_max_life`; the player's side's blows pass over it (FUN_00554200). The level scaling is MulDiv (FUN_00483360, `rules::mul_div`) of the whole life and max life by clvl / mlvl (ECX, EDX, the stack; 0x5d05ed / 0x5d0600), back in 256ths.
+- Conversion (st 32 FUN_005d7ea0, do 79 FUN_005d0350, gate FUN_005d02b0; its end FUN_005d01a0): `FUN_005d7ea0` pre-builds and stores a hit record in caster `+0xac` (`FUN_0057dbf0 -> FUN_0057ca80`). On the action frame, `FUN_005d0350` looks it up (`FUN_0057d690`, 0x5d03b4) without testing `record->flags & 1` (the hit bit); if a record exists, `FUN_005d02b0` checks not a hireling (`FUN_0063ee90`), monster type 1, evil alignment (`FUN_006259b0 == 0`), `FUN_0056e2f0(target, 0xb)`, and rolls `rand(100) < calc1` on the caster's seed (0x5d0326). When that succeeds and `auratargetstate` (`+0x82`) is in `0..nStates-1` (0x5d03d1..0x5d03f0), `FUN_005d0350` jumps to 0x5d040d and **skips `FUN_0057d4f0` completely** (zero damage dealt, pre-built hit record left on `+0xac`): it applies or extends state `0x35` (`FUN_006260b0`) for `max(auralen, 1)` frames, sets alignment 2 (`FUN_005543b0 DL 2`) in its caster's list (`FUN_005b1900` with caster `+0xd0`), clears the caster's path target (`FUN_00620c10(caster, 0)`, 0x5d0509), drops flag-8 states, and scales a monster above the caster's level down to it with its life in proportion (state `0x6d` keeps its own in stats `0xb0 / 0xb1`, put back at the end by `FUN_005d01a0`). Otherwise `FUN_005d0350` falls through to `FUN_0057d4f0` (0x5d03fa), dropping the pair's hit records (`FUN_0057c9f0`) and resolving the pre-built blow. Verified by `tools/emu/conversion_do.py` (28/28, 10 native functions, 6/6 mutations killed) and `tests/game/test_conversion_do.cpp` (`tests/conversion_do_cases.inc`). d2d: `Fight::start_swing` / `Fight::hit`, `Monster::align` 2, `own_level` / `own_max_life`; the player's side's blows pass over it (`FUN_00554200`). The level scaling is MulDiv (`FUN_00483360`, `rules::mul_div`) of the whole life and max life by `clvl / mlvl` (ECX, EDX, the stack; 0x5d05ed / 0x5d0600), back in 256ths.
 - A place is 16.16 subtiles (`Fine`), but movement outside a walk (`monster_step`) steps in cells, blocked as it has it, rounded in; the target's +0x68 offset is taken as 0.
 - A dead pet is skipped (game.exe takes it off the list), and a dead monster leaves list 9.
 - An untraced AI (none in Acts 1 and 2) goes at what it found from the next frame on.
 - A pace (`ThinkIn::pace` → `Monster::move_pct`) adds to the move's speed %; Spider Lay's −100 % leaves it creeping at the 10 % floor, and its slowed state on those about is left out. A foe's life % (`Foe::life_pct`) is the player's only.
-- VampireFirewall / VampireMeteor stand (no Act 1 vampire casts them). The Fetish's leader commands never come, and the pathers 2 / 0xd and FUN_005defe0's steps are `path_to`'s.
+- VampireFirewall / VampireMeteor stand (no Act 1 vampire casts them). The Fetish's leader commands never come; its pathers 2 / 0xd are `path_to`'s type 0.

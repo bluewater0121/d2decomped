@@ -5,6 +5,7 @@
 // magic, potions plain), the 6-item cap, TC upgrades.
 #include <d2s_items.hpp>
 #include <drops.hpp>
+#include <item_gen.hpp>
 #include <monsters.hpp>
 #include <object_ids.hpp>
 #include <object_sounds.hpp>
@@ -93,20 +94,18 @@ int main() try {
         assert(out.size() == 2 && out[0].quality == 4 && out[1].quality == 4);
     }
     // FUN_0055a6d0 step 4: a unique entry (flag 1) is quality 7 and a set
-    // entry (flag 2) is quality 5, neither drawing. The unique / set index
-    // (entry +0xa; 29 is Cow King's Leathers) is kept and does not draw:
-    // set 29 is chosen only later, from a Hell Bovine (flag 1 on the made
-    // item). A zero flag modifier (bin +0x30 / +0x32) does not change the
-    // roll: the seed matches the quality roll alone.
+    // entry (flag 2) is quality 5, neither drawing, even with a forced
+    // quality (a chest's). The unique / set index (entry +0xa; 29 is Cow
+    // King's Leathers) goes on the drop as row + 1 (struct +0x40) and does
+    // not draw: set 29 is chosen only later, from a Hell Bovine (flag 1 on
+    // the made item). A zero flag modifier (bin +0x30 / +0x32) does not
+    // change the roll: the seed matches the quality roll alone.
     {
-        const auto unique_cell = treasure_entry("\"rin,uni=4\"");
-        const auto set_cell = treasure_entry("hax,set=29");
         const auto gold_cell = treasure_entry("gld,mul=1280");
-        assert(unique_cell.code == "rin" && unique_cell.flags == 1 && unique_cell.index == 4);
-        assert(set_cell.code == "hax" && set_cell.flags == 2 && set_cell.index == 29);
         assert(gold_cell.code == "gld,mul=1280" && gold_cell.flags == 0 && gold_cell.index == 0);
-        tables.treasure["Uni"] = { .items = { { unique_cell.code, 1 } }, .entry_flags = { unique_cell.flags }, .entry_index = { unique_cell.index } };
-        tables.treasure["SetItem"] = { .items = { { set_cell.code, 1 } }, .entry_flags = { set_cell.flags }, .entry_index = { set_cell.index } };
+        assert(treasure_entry("\"rin,cu=4\"").code == "rin");
+        tables.treasure["Uni"] = { .items = { { "rin", 1 } }, .entry_flags = { 1 }, .entry_index = { 4 } };
+        tables.treasure["SetItem"] = { .items = { { "hax", 1 } }, .entry_flags = { 2 }, .entry_index = { 29 } };
         tables.treasure["UniOther"] = { .items = { { "rin", 1 } }, .entry_flags = { 1 }, .entry_index = { 0 } };
         Rng unique_seed{ 11 }, set_seed{ 11 }, other_seed{ 11 }, pick_only{ 11 };
         pick_only(1);                                                                    // the pick (NoDrop + total is 1); no quality draw
@@ -114,14 +113,13 @@ int main() try {
         roll_drops(tables, "Uni", 1, unique_seed, unique_out);
         roll_drops(tables, "SetItem", 1, set_seed, set_out);
         roll_drops(tables, "UniOther", 1, other_seed, other_out);
-        assert(unique_out.size() == 1 && unique_out[0].code == "rin" && unique_out[0].quality == 7 && unique_seed.low == pick_only.low);
-        assert(set_out.size() == 1 && set_out[0].code == "hax" && set_out[0].quality == 5 && set_seed.low == pick_only.low);
-        assert(other_out.size() == 1 && other_out[0].quality == 7 && other_seed.low == unique_seed.low);
-        assert(tables.treasure["SetItem"].entry_index[0] == 29);
+        assert(unique_out.size() == 1 && unique_out[0].code == "rin" && unique_out[0].quality == 7 && unique_out[0].special == 5 && unique_seed.low == pick_only.low);
+        assert(set_out.size() == 1 && set_out[0].code == "hax" && set_out[0].quality == 5 && set_out[0].special == 30 && set_seed.low == pick_only.low);
+        assert(other_out.size() == 1 && other_out[0].quality == 7 && other_out[0].special == 1 && other_seed.low == unique_seed.low);
         unique_out.clear();
         pick_only(1);
         roll_drops(tables, "Uni", 1, unique_seed, unique_out, 1, 0, 6, 4);
-        assert(unique_out.size() == 1 && unique_out[0].quality == 4 && unique_seed.low == pick_only.low);
+        assert(unique_out.size() == 1 && unique_out[0].quality == 7 && unique_seed.low == pick_only.low);
         tables.treasure["Plain"] = { .picks = -1, .items = { { "hax", 1 } } };
         tables.treasure["ZeroFlag"] = { .picks = -1, .items = { { "hax", 1 } }, .flag_mod = { 0, 0 } };
         Rng plain_seed{ 21 }, zero_seed{ 21 }, quality_seed{ 21 };
@@ -138,6 +136,16 @@ int main() try {
         std::vector<Drop> out;
         roll_drops(tables, "Lots", 1, rng, out);
         assert(out.size() == 6);
+    }
+    // A chest round places each drop as it's rolled (FUN_0055a550): one refused
+    // isn't made or counted, and the round's first quality is the first made one's.
+    {
+        tables.treasure["Chest A"] = { .picks = -2, .items = { { "hax", 1 }, { "rin", 1 } } };
+        Rng chest_seed{ 31 };
+        std::vector<Drop> out;
+        int asked = 0;
+        const int first = chest_round(tables, "Chest A", chest_seed, out, 2, [&](const Drop&, int) { return ++asked != 1; });
+        assert(asked == 2 && out.size() == 1 && out[0].code == "rin" && first == made_quality(tables, "rin", 2));
     }
     // More players: NoDrop 1 of 2 at /players 3 (n = 2) is 1 * 1/4 / (3/4)
     // = 0, so every pick drops.
@@ -307,12 +315,97 @@ int main() try {
     // Charsi's imbue (FUN_00579d60): a normal / superior / low item of a
     // base with bitfield1 & 1 comes back rare, ilvl clvl + 4 past 5.
     tables.item_base["hax"].bitfield1 = 1;
+    // A rare takes its names and affixes off the own seed (FUN_005c1bf0), so the tables need some.
+    tables.prefixes = { {}, { .level = 1, .group = 1, .frequency = 1, .spawnable = true, .rare = true, .itypes = { "axe" } } };
+    tables.suffixes = { {}, { .level = 1, .group = 2, .frequency = 1, .spawnable = true, .rare = true, .itypes = { "axe" } } };
+    tables.rare_prefix_names = { { .itypes = { "axe" } } };
+    tables.rare_suffix_names = { { .itypes = { "axe" } } };
     d2d::d2s::Item axe{ .code = "hax", .quality = 2 };
     assert(imbuable(tables, axe));
+    // Made as a drop (FUN_00558d90 -> FUN_00555230): two game seed steps, the first its unit seed (the fingerprint).
+    auto two_steps = rng;
+    const auto fingerprint = two_steps.next();
+    two_steps.next();
     const auto imbued = imbue_item(tables, axe, 8, rng);
     assert(imbued.code == "hax" && imbued.quality == 6 && imbued.ilvl == 12 && !imbuable(tables, imbued));
+    assert(rng.low == two_steps.low && rng.high == two_steps.high && imbued.uid == fingerprint);
     Rng imbue_low{ 1 };
     assert(imbue_item(tables, axe, 5, imbue_low).ilvl == 5);
+    {   // Its record's +0x80 (FUN_00579d60): 2 for a plain item, no ethereal draw; 4 for an ethereal one, ethereal
+        // with its stats (FUN_00556ca0), not the flag copied onto a plain roll (CodeRabbit on #815).
+        auto tough = tables;
+        tough.item_base["hax"].durability = 40;
+        int plain_eth = 0;
+        for (std::uint32_t seed = 1; seed <= 400; ++seed) {
+            Rng game_seed{ seed };
+            const auto made = imbue_item(tough, axe, 30, game_seed);
+            plain_eth += made.ethereal || made.max_durability < 40;      // no ethereal stats either (its halved 21)
+        }
+        assert(plain_eth == 0);
+        auto eth_axe = axe;
+        eth_axe.ethereal = true;
+        for (std::uint32_t seed = 1; seed <= 50; ++seed) {
+            Rng game_seed{ seed };
+            const auto made = imbue_item(tough, eth_axe, 30, game_seed);
+            assert(made.ethereal && made.max_durability == 40 / 2 + 1);
+        }
+    }
+    {   // A class item's staff mods (FUN_005c1260 -> FUN_005c0f90): the record's +0x80 bit 0x20, which the imbue sets (0x57a047),
+        // makes the item level the percent add. The count roll starts that much higher (a zero count becomes one) and each skill
+        // level roll half of it, so an imbued wand always has a class skill and mostly high ones; a drop of the same level has
+        // none three times in ten. tools/emu/imbue_oracle.py (FUN_00579d60 from its entry) agrees
+        // with this rule on the class-item imbues it was run on; the numbers here pin d2d's arithmetic, not the game's.
+        auto wands = tables;
+        wands.item_info["wnd"].type = "wand";
+        wands.item_info["wnd"].kind = 2;
+        wands.item_base["wnd"].level = 1;
+        wands.item_base["wnd"].durability = 15;
+        wands.item_base["wnd"].bitfield1 = 1;
+        wands.types["wand"].staff_mods = 2;
+        wands.types["wand"].equiv = { "weap", "" };
+        wands.class_first_skill[2] = 66;
+        wands.prefixes[1].itypes.push_back("wand");
+        wands.suffixes[1].itypes.push_back("wand");
+        wands.rare_prefix_names[0].itypes.push_back("wand");
+        wands.rare_suffix_names[0].itypes.push_back("wand");
+        const d2d::d2s::Item wand{ .code = "wnd", .quality = 2 };
+        // One wand, 600 seeds, a drop and an imbue of the same item level: how many roll no class skill, how many
+        // class skills and how many of them are level 3.
+        struct Tally { int none = 0, skills = 0, top = 0; };
+        auto tally = [&](int clvl, Tally& drop, Tally& imbue) {
+            for (std::uint32_t seed = 1; seed <= 600; ++seed) {
+                auto count = [](const d2d::d2s::Item& made, Tally& into) {
+                    int skills = 0;
+                    for (const auto& prop : made.props)
+                        if (prop.stat == d2d::d2s::kSingleSkill) { ++skills; into.top += prop.value == 3; }
+                    into.skills += skills;
+                    into.none += skills == 0;
+                };
+                Rng drop_game{ seed }, imbue_game{ seed };
+                Rng drop_unit{ drop_game.next() }, drop_own{ drop_game.next() };
+                const auto imbue_made = imbue_item(wands, wand, clvl, imbue_game);
+                const auto drop_made = generate_item(wands, "wnd", imbue_made.ilvl, 6, drop_own, &drop_unit, nullptr, false, 0, 0, false, kNoEthereal);
+                assert(drop_made.ilvl == imbue_made.ilvl);
+                count(drop_made, drop); count(imbue_made, imbue);
+            }
+        };
+        Tally drop_all, imbue_all;
+        tally(56, drop_all, imbue_all);                                  // ilvl 56 + 4 = 60
+        std::printf("wand staff mods over 600 seeds: drop none %d skills %d top %d; imbue none %d skills %d top %d\n", drop_all.none,
+                    drop_all.skills, drop_all.top, imbue_all.none, imbue_all.skills, imbue_all.top);
+        assert(drop_all.none > 120 && imbue_all.none == 0);              // 31 % of drops roll no staff mod; a +60 add makes every imbue roll one
+        assert(imbue_all.skills > drop_all.skills && imbue_all.top > drop_all.top * 2);
+        // The exact tallies pin the arithmetic: a level roll that adds the whole item level, not half, gives far more level 3s.
+        assert(imbue_all.skills == 1557 && imbue_all.top == 610);
+        // A low item level: the add is small, so rand(100) + add still falls to 30 or below now and then, and the game's rule
+        // (0x5c0ffa) lifts that zero count to one because the add is not 0. A drop has no add and keeps it.
+        Tally low_drop, low_imbue;
+        for (int clvl : { 1, 3, 5 }) tally(clvl, low_drop, low_imbue);
+        std::printf("wand staff mods at clvl 1, 3, 5: drop none %d skills %d; imbue none %d skills %d top %d\n", low_drop.none, low_drop.skills,
+                    low_imbue.none, low_imbue.skills, low_imbue.top);
+        assert(low_drop.none > 100 && low_imbue.none == 0);
+        assert(low_imbue.skills == 2547 && low_imbue.top == 279);
+    }
     axe.quality = 4;
     assert(!imbuable(tables, axe));
     // FUN_0062c590: flag 0x1000 refused; a throwable type only in a classic game.

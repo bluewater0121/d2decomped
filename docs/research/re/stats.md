@@ -42,7 +42,7 @@ tools/emu/boss_level.py hook it to record stat writes.
 
 Re-check: `python3 tools/ghidra/fn.py 00627260`.
 
-d2d: reads the same, cited from the decompile, no oracle run. components/rules/monsters.hpp:1190 and d2s_write.hpp:60 cite
+d2d: reads the same, cited from the decompile, no oracle run. components/rules/monsters/monsters.hpp:880 and d2s_write.hpp:60 cite
 it only as "stat set"; d2d has no player-only queue (no net-sync of stats).
 
 ## Capped gold set — FUN_00530ea0 (ECX unit, EDX stat, stack value)
@@ -184,7 +184,7 @@ Cited, read from the decompile.
 
 d2d: reads the same, cited from the decompile, no oracle run, as
 `components/game/fight/states.cpp:43` and
-`components/rules/monsters.hpp:3869` (the callback runs when the stat
+`components/rules/monsters/monsters.hpp:3869` (the callback runs when the stat
 list comes off); `weapon-switch.md:142` cites it too. Step 3's buffer
 is 16 ints with no count check: bugs.md #53.
 Re-check: `python3 tools/ghidra/fn.py 006269f0`.
@@ -208,7 +208,7 @@ entries whose row +4 bit 2 is clear are pushed up (`FUN_00626920`);
 `enable` nonzero: the flag is cleared and the entries are pushed up.
 Callers include `FUN_00643620`, `FUN_00570590`, `FUN_005aae10`,
 `FUN_005ab110` and `FUN_00557ab0`, each with enable 1.
-d2d: reads the same, cited from the decompile, no oracle run, as `components/rules/rules.hpp:682` (a socketed item's
+d2d: reads the same, cited from the decompile, no oracle run, as `components/rules/rules.cpp:319` (a socketed item's
 properties count as the parent's own); d2d has no flag 0x40000000.
 Re-check: `python3 tools/ghidra/fn.py 00626e10`, `python3 tools/ghidra/calls.py 00626e10`.
 
@@ -218,7 +218,7 @@ Re-check: `python3 tools/ghidra/fn.py 00626e10`, `python3 tools/ghidra/calls.py 
 function that only mirrors its last step; the 1071 bytes do much more.)
 Cited, read from the decompile; the random draws (`FUN_0045c390`,
 `FUN_0045c3e0`) are not checked here.
-- Item class `FUN_0062b400(unit) == 4` (gold, per `drops.hpp:114`):
+- Item class `FUN_0062b400(unit) == 4` (gold, per `drops.cpp:90`):
   stat 0xe = `FUN_0045c390() + drop[+0xc]`, at least 1, replaced by
   `drop[+0x54]` when that is positive; set through `FUN_00627260`. A branch
   that zeroes the stat for a unit of type 0 above `FUN_00622e70` cannot
@@ -237,9 +237,9 @@ Cited, read from the decompile; the random draws (`FUN_0045c390`,
   (`FUN_006251f0(unit +8, 0x40, 0, 4, unit +0xc)` attached by
   `FUN_00626e10`), stat 0x164 (356, d2d `kQuestItemDifficulty`) = byte
   `ctx +0x6d` (`FUN_00627150`), and item flag 0x10 (`FUN_006280d0`).
-d2d: reads the same, cited from the decompile, no oracle run, on the quest difficulty stat (`rules.hpp:1850`) and the
-gold draw (`drops.hpp:114`); the other branches are described in
-`rules.hpp:1715-1730` and not re-checked here.
+d2d: reads the same, cited from the decompile, no oracle run, on the quest difficulty stat (`rules.hpp:886`) and the
+gold draw (`drops.cpp:90`); the other branches are described in
+`rules.cpp:1103-1111` and not re-checked here.
 Re-check: `python3 tools/ghidra/fn.py 00557ab0`, `git grep -n 00557ab0 components`.
 
 ### Switch a state's list on or off — FUN_00643620 (stack on, EDI unit, EBX state)
@@ -303,7 +303,7 @@ floor of 5, the list found or made as for hit 16 (flags 2, callback
 `FUN_0056e900`), aurastats by `FUN_005c6cc0`, expiry renewed by
 `FUN_006260b0`, event 0xc queued, and it returns 3; a missing skill,
 source unit, target or an out-of-range state returns 1. The points read in
-`skills.md:955` and `ai.hpp:969` (`foe.marked`, hit 19) read the same, cited from the decompile, no
+`skills.md:955` and `ai.hpp:968` (`foe.marked`, hit 19) read the same, cited from the decompile, no
 oracle run. What the
 doc leaves out and this adds: the state's stat list is flagged 2, has the
 removal callback `FUN_0056e900`, and the new state bit is also set in a
@@ -315,11 +315,11 @@ Re-check: `python3 tools/ghidra/fn.py 005ab110`, `git grep -n FUN_005ab110 compo
 ## Stat list primitives, run against game.exe (oracles)
 
 Run, not cited: `tools/emu/stats_list_fields.py` (10041 cases),
-`tools/emu/stats_array_ops.py` (33425 cases) and `tools/emu/stats_propagate.py`
-(3000 cases) run these functions in the emulator against a hand-written model
+`tools/emu/stats_array_ops.py` (33425 cases), `tools/emu/stats_propagate.py`
+(3000 cases) and `tools/emu/stats_unit_list.py` (56292 cases) run these functions in the emulator against a hand-written model
 on random lists and rows and compare the return, the allocator and callback
 logs, the list bytes and the bytes `ret n` pops. Each also fails on its
-deliberate model defects (`--mutation-check`: 8, 10 and 8). Callees the
+deliberate model defects (`--mutation-check`: 8, 10, 8 and 10). Callees the
 oracles replace are written with an underscore (0x62_4f60) and are not
 claimed here. A list means the record at unit +0x5c; "row" an ItemStatCost
 row (0x144 bytes); the three flag masks are the bytes at 0x6ce270 (row +4,
@@ -397,6 +397,16 @@ value of a row with +0x53 set.
   the list has flag 0x80000000, else the plain array, at most `max`; returns
   the count copied (0 for a null list). `FUN_006261b0` stack list, stat, out,
   max (`ret 0x10`) is the same with stack arguments.
+- `FUN_006261d0` unit, stat, out, max (`ret 0x10`): the unit's list is
+  `unit +0x5c`; 0 for a null list **and** for a list without flag
+  0x80000000, with `out` untouched. Otherwise it passes the list in EAX,
+  `out` in ECX, stat and max on the stack to `FUN_00626110` and returns that
+  count. So it reads only the expanded array (+0x48): the plain-array branch
+  of `FUN_00626110` is unreachable through it (`FUN_006261b0` still reaches
+  it). It does not null-check the unit (not run). A negative `max` compares
+  signed and copies nothing. Entries are 8 bytes, stat id in the high word
+  of the key. Callers include the charged-skill recharge (`FUN_0055fe80`,
+  `items.md`).
 
 ### Fields and wrappers, in address order (stdcall)
 
@@ -425,6 +435,12 @@ value of a row with +0x53 set.
 - `FUN_00625a00` unit: sets flag 0x100 on the unit's list; `FUN_00625a20`
   unit: that flag as 0 or 1.
 - `FUN_00625a50` list, stat: `0x62_5420`(list, stat, 0).
+- `FUN_00625b70` unit, state (`ret 8`): 0 for a null unit, a null list or a
+  list without flag 0x80000000. Otherwise the state bitmap (list +0x58) dword
+  `state >> 5` (arithmetic shift, so a negative state reads before the
+  bitmap) ANDed with `1 << (state & 31)` (table 0x6ce268, 32 single bits).
+  It returns that masked dword, not 0 or 1, and has no bounds check. Other
+  flag bits of +0x10 do not matter. Caller of record: `FUN_00639df0`.
 - `FUN_00625bb0` unit: list +0x58 when the list has flag 0x80000000, else 0.
   `FUN_00625be0` unit: that pointer plus 4 x ((count at tables +0xc4 + 31)
   / 32, truncated toward zero); 0 without the flag.
@@ -441,6 +457,11 @@ value of a row with +0x53 set.
   list: set / get +0x1c. `FUN_006260f0` / `FUN_00626100`: set / get +0x20.
   `FUN_006260d0`, `FUN_006260e0`, `FUN_006260f0` and `FUN_00626100` have no
   null check (not run with null); `FUN_00626090` returns 0 for null.
+- `FUN_006260b0` list, value (`ret 8`): nothing for a null list. Otherwise
+  flag 2 is set in +0x10 when value is above zero (signed; a zero or
+  negative value never clears it) and value is stored at +0x18, the state's
+  expiry frame that `FUN_00626090` reads back. Missile hits 16 and 19 renew
+  an aura state with it (see above); game-calls.tsv lists 25 call sites in all.
 - `FUN_00626d10` unit: when the unit's list has flag 0x80000000 calls
   `0x62_6c00`(list); then zeroes unit +0x5c. A null list changes nothing.
 
@@ -465,3 +486,34 @@ value of a row with +0x53 set.
   4; modes 1, 12, 14 and 15 block (the oracle draws those; the switch default is the same arm for the rest). If nothing blocked and the value
   is nonzero it stores the value and recomputes and stores the stats whose
   ids are at row +0x5e (up to 64, stop at 0xffff). Returns the value.
+
+### Where d2d does the same
+
+d2d has no stat lists (`d2s::Stats` arrays, an item's props, a monster's
+state slots), so the sorted arrays, the queue and the push-up walks above
+stay oracle-only: d2d has no code to cite them at. These have a step d2d
+does the same, cited where it does it:
+
+| game.exe | What d2d does the same | d2d |
+|---|---|---|
+| `FUN_00625650` | finds a unit's node for a state (via `FUN_006256b0`) | `put_state`, `components/game/fight/states.cpp` |
+| `FUN_006256e0` | finds the curse node, kind 0x20 (via `FUN_00625760`) | `put_state` (`Monster::curse`) |
+| `FUN_00625ce0` | sets the node's end callback (`FUN_0056e970`: the put's, else `FUN_0056e900`) | `put_state` -> `end_state` |
+| `FUN_006252f0` | reads the node's state word (+0x14) | `put_state` |
+| `FUN_006260d0` | stores the node's skill (+0x1c) | `put_state` |
+| `FUN_006260e0` | reads the node's skill, compared with the put's | `put_state` |
+| `FUN_006260f0` | stores the node's skill level (+0x20) | `put_state` |
+| `FUN_00626100` | reads the node's level: same only runs longer, higher stays | `put_state` |
+| `FUN_00626110` | the entries of one stat id (via `FUN_006261d0`, which lists them only from a list with flag 0x80000000; d2d walks every prop, no such gate) | `recharge`, `components/rules/rules.cpp` |
+| `FUN_00628420` | stores the picture at item data +0x49 | `roll_item`, `components/rules/rules.cpp` |
+| `FUN_006296f0` | Items `minstack` (+0xe4, the loader's field table at 0x631b73), a new stack's base | `roll_item` |
+| `FUN_0062e8d0` | ItemTypes `varinvgfx` (+0x23, the loader's field table at 0x6391f5), the picture count | `roll_item` |
+
+Left uncited although a ported caller reads them: `FUN_00625e60`,
+`FUN_00625ef0` and `FUN_00626020` (an item's stats 21-24 and 31 totals for
+its hover text; d2d recomputes those from the base and props, not checked
+against the list's sum), `FUN_00625b70` (d2d has no one state-bit test) and
+`FUN_00625250` / `FUN_006252b0` (the caster of a curse or of a kill
+credit; d2d does not look the caster up that way).
+Re-check: `python3 tools/ghidra/fn.py 0056e970`, `python3 tools/ghidra/fn.py 00557ab0`,
+`git grep -n -E "00625650|006296f0|0062e8d0|00626110" components`.

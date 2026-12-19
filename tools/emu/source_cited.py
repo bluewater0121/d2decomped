@@ -133,7 +133,7 @@ def events(exe):
             check(calls, [(tag, window) for tag in (0x534D5348, 0x534D5349, 0x534D534A, 0x534D5347)], 'four-tag order')
             COUNTS[address] += 1
     machine.hook(0x420A70, lambda current: (calls.append((current.arg(0), current.arg(1), current.mu.reg_read(UC_X86_REG_EDI), current.mu.reg_read(UC_X86_REG_ESI))), 17)[1], 2)
-    for address, tag in zip((0x420BF0, 0x420C10, 0x420C30, 0x420C50), (0x534D5348, 0x534D5349, 0x534D534A, 0x534D5347)):
+    for address, tag in zip((0x420BF0, 0x420C10, 0x420C30, 0x420C50), (0x534D5348, 0x534D5349, 0x534D534A, 0x534D5347), strict=True):
         for window, code, handler in ((0, 0, 0), (0x1111, 0x2222, 0x3333), (0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)):
             calls.clear()
             check(rig.run(address, window, code, handler), 17, 'registration result')
@@ -164,8 +164,8 @@ def events(exe):
         view = current.view('storm_message', record)
         fields = (view.window, view.message, view.wparam, view.lparam, view.notification)
         calls.append(('dispatch', tag, window, code, fields))
-        view.result += 1
-        view.handled = 0xCAFE
+        view.handled += 1
+        view.result = 0xCAFE
         return 0
     machine.hook(0x426F90, dispatch, 4)
     for message, active, outputs in itertools.product((0x111, 0x100, 0x101, 0x82, 0x200), (0, 77), (False, True)):

@@ -2,7 +2,7 @@
 
 The quest scripts are D2Game's `Quests/aNqM.cpp`, linked into game.exe.
 The asserts name the files: a1q1.cpp, the Den of Evil, is at
-`0x58fd20..0x590830`. d2d's port is `components/rules/quests.hpp`
+`0x58fd20..0x590830`. d2d's port is `components/rules/quests/quests.hpp`
 (`DenQuest`, test_quests).
 
 ## Flags
@@ -10,6 +10,14 @@ The asserts name the files: a1q1.cpp, the Den of Evil, is at
 Each difficulty has 96 bytes of quest flags in the save (d2s +0x159), 16
 bits per quest. `FUN_0065c310` tests bit `q*16 + b`, `FUN_0065c360` sets
 it and `FUN_0065c3a0` clears it. `FUN_0065c3e0` clears bits 2..11.
+
+The save loader (`FUN_00532be0`, after "Woo!" version 6) copies each
+difficulty's block with `FUN_0065c4d0(dst, src, 0x60, 1)`: quest words
+0..41 (bit k = 14, 30, .. while k < 0x2ae) lose bits 13 and 14 and take
+bit 15 where bit 1 is set, so a game starts with no word's bit 13 or 14
+(`rules::quest_bits_loaded`, at `World::take_character`;
+`tools/emu/quest_load.py`). The client's copy of the packet (0x28, 0x29)
+passes 0 and takes the bytes as sent.
 
 Bit use in a1q1:
 
@@ -51,7 +59,7 @@ patterns, guard bytes, independent simultaneous buffers, release order,
 and null header/payload paths. Every call is bounded and must return.
 Run `uv run python quest_buffer.py` from the oracle's directory.
 
-d2d's `rules::QuestBits` (`components/rules/quests.hpp`) owns 96 bytes by
+d2d's `rules::QuestBits` (`components/rules/quests/quests.hpp`) owns 96 bytes by
 value; the save's three blocks (`components/d2s/d2s.hpp`) are initialized
 with `{}`. It has no separately allocated bit-buffer header or pool
 release calls. These helpers are verified stock behavior, rather than
@@ -74,7 +82,15 @@ gossip line; `rules::DenQuest` itself is unaffected.
 `FUN_00590720` sets up the record. Each quest has one record per game.
 
 - **Fields:**
-  - +0xc: state, set by `FUN_00544350`, which logs "changing state to %d".
+  - +0xc: state, set by `FUN_00544350` (ECX the record, EDX the state, the
+    source file and line pushed; `ret 8`): it keeps EDX's low byte, read back
+    unsigned (`jc` at `0x590041`, `movzx` at `0x59004f`). Its "changing state to %d" chat
+    (`FUN_0054a930`) needs `0x8846dc`, which nothing writes. Not every write
+    goes through it (150 call sites): some moves store the byte directly
+    (`0x5b763b` Lam Esen into Lower Kurast, `FUN_005bc3c0`'s Durance
+    0 → 1, `FUN_00589d80`'s Plateau 1 and temple 6, `FUN_0059a3f0`'s 3, the Cairn
+    Stone's 5 in `FUN_00593710`). d2d's `rules::quest::state_to` stands for the
+    call, at the sites that make it; tools/emu/quest_state.py.
   - +0xb: the quest log's state.
   - +0xe0: the quest number (1); +0xe4: the respec quest (0x29).
   - +0xdc: the message table (`0x7366b0`); +0x18: 0x8c bytes of the quest's own data.
@@ -90,6 +106,62 @@ gossip line; `rules::DenQuest` itself is unaffected.
   | +0xcc | `FUN_0058fdd0` | a message was heard (C→S 0x31) |
   | +0xd4 | `LAB_00590690` | a player joins |
   | +0xec | `FUN_005905b0` | the NPC has a quest ("!") |
+
+## Leaves: +0xc8 (`FUN_00543bd0`)
+
+A player leaving runs `FUN_00543bd0` (from `FUN_00539da0`, the client's
+removal, at 0x53a088): each quest item they carry goes to its record's
++0xc4, then `FUN_005438e0(1, 0)` with event 10 (0x543c9b: 0xa0 + 10 * 4)
+calls every record's +0xc8.
+With its first argument 1 the record's +0xa (open) isn't tested; with the
+second 0 neither is its act. ECX is the record, EDX an event whose +0xc
+is the leaving unit (its id at +0xc, -1 for none). Most hooks drop that
+id from a list (`FUN_00545240`). "If done" is `FUN_00545530`: the record's
++0x1c list, only when the player's word (record +0xe0) has bits 1 and 0
+both set (`FUN_0065c310` answers 0 or 1) and the list isn't empty.
+
+Each init in the table at `0x731510` stores its hook as an immediate
+(`mov [reg+0xc8], imm`, found by searching every such store). In init-table
+order:
+
+| record | init | hook | does |
+|---|---|---|---|
+| 1 Den of Evil | `FUN_00590720` | `LAB_005901f0` | +0x1c, data +0 |
+| 2 Burial Grounds | `FUN_00591210` | `LAB_00590c10` | +0x1c |
+| 3 Tools of the Trade | `FUN_00591f70` | `LAB_00591a60` | data +0x14 |
+| 4 Search for Cain | `FUN_005971b0` | `LAB_00592cf0` | if done; data +0xb4, +0x138 |
+| 5 Forgotten Tower | `FUN_00595920` | `LAB_00594bb0` | data +0x8c; data +0x34 (count +0x64) and data +0 (count +0x30), the same swap-in code inline |
+| 6 Andariel | `FUN_005965a0` (her death, 0x5967d1) | `LAB_005961c0` | if done; data +0, +0x84, +0x108 |
+| 7 Act 2 opening | `FUN_00598810` | `LAB_005987b0` | data +0 |
+| 8 Radament | `FUN_00599340` | `LAB_00598980` | if done |
+| 9 Horadric Staff | `FUN_0059eb00` | `LAB_00599a10` | if done |
+| 0xa Tainted Sun | `FUN_0059eea0` | `LAB_00599fb0` | if done; data +0x14 |
+| 0xb Arcane Sanctuary | `FUN_0059f2a0` | `LAB_0059ad40` | if done |
+| 0xc Summoner | `FUN_0059c280` | `LAB_0059bf70` | if done |
+| 0xd Seven Tombs | `FUN_0059d5b0` | `LAB_0059c6b0` | if done |
+| 0xf Lam Esen | `FUN_005b7e90` | `LAB_005b7610` | if done (not data +0x1c) |
+| 0x10 Khalim's Will | `FUN_005bda30` | `LAB_005b7fe0` | nothing (`ret`) |
+| 0x12 Golden Bird | `FUN_005baa70` | `LAB_005ba990` | if done |
+| 0x13 Blackened Temple | `FUN_005bbeb0` | `LAB_005bb400` | if done |
+| 0x14 Guardian | `FUN_005bcdc0` (again at Mephisto's death, `FUN_005bc8b0`) | `LAB_005bc710` | if done |
+| 0x16 Izual | `FUN_005b42b0` | `LAB_005b3e30` | +0x1c |
+| 0x18 Hellforge | `FUN_005b6610` | `LAB_005b6050` | +0x1c |
+| 0x1f Siege | `FUN_005876e0` | `LAB_005870d0` | +0x1c |
+| 0x20 Rescue | `FUN_00588510` | `LAB_00587f20` | +0x1c, data +0 |
+| 0x21 Prison of Ice | `FUN_0058a410` | `LAB_00589d20` | +0x1c, data +0; data +0xd8 (potions out) minus 1 when they carry `ice ` (`FUN_00558110`) |
+| 0x22 Betrayal | `FUN_0058bb20` | `LAB_0058b460` | +0x1c, data +0 |
+| 0x23 Rite of Passage | `FUN_0058ce30` | `LAB_0058c750` | +0x1c |
+| 0x24 Eve of Destruction | `FUN_0058e500` | `LAB_0058dcf0` | +0x1c, data +0 |
+
+The other inits (the openings but Act 2's, Blade `FUN_005b9850`, Terror's
+End `FUN_005b54c0`, rows 7, 15, 16, 24, 29, 30) write no +0xc8. Andariel's
+record has no hook until she dies. d2d: `World::quests_left` (setup.cpp's
+`World::leave` calls it), `rules::quest::left_rewarded`; the lists d2d
+doesn't keep (Tools' and Tainted Sun's data +0x14, Tower's data +0x8c, Act
+5's but the potions) are its ponytail. `tools/emu/quest_leave.py` runs
+each hook on game.exe, one list filled at a time, for every pair of bits 0
+and 1, with and without the potion; `tests/game/test_quest_leave.cpp` plays
+each row whose list d2d keeps through `World::leave`.
 
 ## Joins: +0xd4 and +0xd8 (`FUN_00546270`)
 
@@ -109,6 +181,24 @@ call (0x5344e9, 0) is an unreachable block. The game's quest list
   (0x546270's first loop, EDX {game, .., player} with the player at +4 /
   +0xc), then the quest states go to them (`FUN_0053d670`, `FUN_00544520`).
   No +0xd4, no closing.
+
+Both paths end at `LAB_0054652c`: S->C 0x5e (each record's +9), then
+`FUN_0053d670` (0x28 type 6, the player's 96 bytes of quest words) and
+`FUN_00544520` (0x29, the game's). None of them is a log (0x5d): that goes
+only through `FUN_00544300` with flag 1 (`FUN_005537d0` over the players,
+the record's per-player callback, `FUN_00544190`). Of the +0xd4s two send:
+a2q3's `FUN_0059a5d0`, with quest 11 bit 2 and neither bit 0 nor 1, calls
+`FUN_0059a570`, whose `FUN_0059a350` sends log 1 (0x59a364) before the
+join writes the record's own log (2 with bit 3 or 4); a5q4's `FUN_0058b990`,
+its record open (+9) and quest 38 bit 1 clear, sends log 2 with bit 3
+(0x58ba3a), else log 1 with bit 2 (0x58ba86). The rest only write +0xb
+(the Den's `LAB_00590690` at 0x5906dd) or nothing, so the client's log
+starts at 0 for them. Of the +0xd8s a3q1's (0x5b7c05) and a3q4's
+(0x5baa5a) send, to every player. Read in the disassembly
+(`uv run --project tools/emu python tools/emu/disasm.py 59a350`, `58b990`,
+and each +0xd4 / +0xd8 in the table below); no oracle run. d2d:
+`rules::join_log_sends`, the View's `sent_log` at a game's first View
+(tests/game/test_quest_log_as_sent.cpp).
 
 So a +0xd4 reads the game's first player's flags and items into the
 record; a +0xd8 only adds a later player's part. The init table
@@ -188,15 +278,24 @@ States: 1 not given, 2 given, 3 in the Den, 4 cleared, 5 rewarded.
   - bit 4 → state 3, log 2
   - bit 3 → state 3, log 1
   - bit 2 → state 2, log 1
-- **Akara's A1Q1InitAkara (string 64) heard:** state 2. `LAB_0058fc90`
+- **Akara's A1Q1InitAkara (string 64) heard:** state 2, data +0x86 set. `LAB_0058fc90`
   then sets each player's flag for the state:
   - state 2 → bit 2
   - state 3 → bit 3 if the log state is 1, else bit 4
+- **A talk closes** (+0xa8, `LAB_0058fc40`): Akara's, with data +0x86: log 1 sent
+  (flag 1), data +0x86 and +0xa8 cleared (the hook fires once). +0xa8 is also
+  cleared by the Den's entry and the out-of-town step when they send, the clear,
+  the first "monsters remaining" branch and the reward with bit 13.
+- **Out of town** (`FUN_00590470`, from level 1 to any level but 8): at state
+  2, for a player neither done nor due: state 3, every player's flags marked
+  (by the log as it stands: bit 4 if the talk hasn't closed), then log 1 sent
+  unless it is 1.
 - **Entering level 8:** state 1 or 2 becomes 3. The log goes to 2 and the
   flags are marked as above.
 - **A monster dies** (`FUN_00590260`):
   - Remaining = the Den level's +0x2cc − +0x2d0. Those counters move with
-    monster modes (`FUN_00547d90`..`FUN_00547ed0`).
+    monster modes (`FUN_00547d90`..`FUN_00547ed0`); `FUN_00547d90` is oracled
+    by tools/emu/spawn_count_or_unit_mark.py (spawn-count-or-unit-mark.md).
   - Only once every room of the Den has populated: the level's record
     (`FUN_00547bb0(.., 8)`) +4, the rooms populated so far (objects.md:
     bumped per eligible room), at least `FUN_0061abf0` → `FUN_00642be0`
@@ -368,7 +467,7 @@ sends message 9 when `FUN_00599510` says so and returns 0.
 | `FUN_005b6e20` / `FUN_005b6e30` / `FUN_005b6930` | quest 39's status filter (clears the status byte, false), active filter (true for class 0xf5 until the player has spoken to it) and an empty stub |
 
 d2d has no port of these; the only one it cites is `FUN_005913c0`
-(`components/rules/quests.hpp`, the Den talk close).
+(`components/rules/quests/quests.hpp`, the Den talk close).
 
 ## Frontier accessors (stock executable)
 
@@ -504,6 +603,18 @@ and frees the state itself. All frees use the pool at game +0x1c. The state
 pointer in the game is not cleared here. `tools/emu/quest_destroy.py` checks
 24 acyclic synthetic cases, with allocator and buffer free hooked.
 
+`FUN_005424f0` (named `quest_panel_build`) takes a quest record in EDX and the
+game in ECX and builds the panel listing for one quest page. It reads the room
+table global at [0x744304], walks the record's node chain (next +0xc), and for
+each node reads the word flags at node +0x18 and +0x14 to choose a branch. The
+low-byte bits select a panel builder (panel_b, panel_a, else panel_c); the
++0x100 bit routes to a room drop with a room link, and the +0x400 bit with a
+negative low byte marks the entry done. Each visited node is freed through the
+record pool when the +0x24 word bit is set. The internal-error trap reached on
+malformed flags is left off the working path. `tools/emu/quest_panel_build.py`
+checks 10 fixed cases plus randomized chains against stock with the panel
+builders, room helpers and node free hooked.
+
 `tools/emu/quest_frontier.py` checks these nine functions on synthetic records
 against stock 1.14d (216 cases, nine deliberate model defects caught). The
 quest lookup `FUN_00543640` is hooked: its arguments are checked, but its
@@ -555,7 +666,7 @@ a new game's Den is dark again).
   function 23 (`FUN_004d4b80`) tops its life back to 500 below 100: they
   stay. The Den's ambient goes back to its own (0).
 
-d2d: `Town::den_tick` / `den_ambient` (the View's `den_cleared`, the
+d2d: `ClientSession::den_tick` / `den_ambient` (the View's `den_cleared`, the
 DenQuest state ≥ 4); the beams are client missiles drawn and lit like the
 World's.
 
@@ -574,11 +685,20 @@ about 14.06 frames/s, not 9 frames/s. `FUN_004b3380` creates kind 3:
 `FUN_00470c30` loops it without applying npcalert's LoopWaitTime 7000.
 The client keeps an independent start clock for each NPC's alert, so a
 new balloon begins at frame 0. Clocks reset with the level and on
-`Town::enter` (the same Town is reused for the next game);
+`ClientSession::enter` (the same Town is reused for the next game);
 joined alerts take their start from the host packet's arrival time,
-including a repeated packet while already showing. The joined game's
-existing local expiration after 16 * 111 ms and palace-guard handling
-remain open (`Town::net_quests`). See states.md for the original-code
+including a repeated packet while already showing (`FUN_00470390`
+first removes the unit's overlay of that row, `FUN_0046f0c0`). A kind-3
+loop has no end in `FUN_00470c30`; the "!" goes when an NPC's talk
+opens: `FUN_004b6dd0` (S->C 0x28 of a unit other than our own, type 6)
+runs `FUN_004b2390` over the client's monster hash (`FUN_00464990` ->
+`FUN_00463c90`, hash `0x7a6070`), and a unit whose MonStats `+0xd` bit 0
+(npc) is set loses overlay row 0x48. d2d: `NpcAlertBoard`
+(`npc_alert.hpp`), cleared by `NetGame::npc_talk_opened`; `test_npc_alert`.
+Not ported: `FUN_004b6dd0`'s check that its unit exists client-side
+(`FUN_00463990`) before the removal, and which of a frame's 0x28 and 0x8a
+comes first (the board clears before it rings). The palace-guard harem
+check remains open (`ClientSession::net_quests`). See states.md for the original-code
 timing oracle and regression cases.
 
 ## Akara's Reset Stat/Skill Points (quest 41)
@@ -724,6 +844,299 @@ server sends it from `FUN_00544190` (each log change sent per player) and
 `FUN_00545920` (log 12, "another player"). Flags 2 are sounds: event 4
 (Akara's ring, `FUN_005458e0(player, 4)`) plays item_ring (241).
 
+**What one send does (`FUN_00544190`, fastcall game, unit, quest id; `ret 4`).**
+It walks the game's quest records (`game[+0x10f4]`, list head, next at +0xf4)
+for the one whose +0 is the quest id; none, nothing. It sends only if the
+unit's level (`FUN_00620bb0` -> `FUN_0061a1b0`) has the record's act
+(`FUN_006427f0` of the level against the record's byte +8). The packet is
+0x5d, the quest id, the record's byte +0x14, then the log state: the
+record's callback +0xe8 with (record, unit, game's player bits, `&state`) when
+it has one, else `FUN_00543f90` on the unit's bits for the game's difficulty
+(`game[+0x6d]`); it goes out through `FUN_0053d710` -> `FUN_0053b280` (6
+bytes). After it: quest 1 runs `FUN_005901e0`, quest 0x24 `FUN_00588c50`
+(their results are dropped), then `FUN_0053d710`'s send. It's the callee of
+the "quest update" notifiers above and of the per-player callbacks
+`FUN_00544300` (record, log, callback, game, flag) runs for each player when
+its flag is 1: the log is stored in the record (+0xb) either way, and with flag
+0 nobody is sent it. In the decompile 85 `FUN_00544300(...)` calls pass
+flag 1, 18 pass 0 (`FUN_00587b00`, `FUN_0058fdd0`, `FUN_00590980`,
+`FUN_00591ac0`, `FUN_00592250`, `FUN_00595c60`, `FUN_00596010`,
+`FUN_00596de0`, `FUN_0059af50`, `FUN_0059d1c0`, `FUN_005b39a0`,
+`FUN_005b6100`, `FUN_005b7740`, `FUN_005b7a60`, `FUN_005b9240`,
+`FUN_005bb210`, `FUN_005bc3c0`, `FUN_005bc5a0`) and two compute it
+(`FUN_00599420`, `FUN_005bcf60`). The result of a record's own +0xe8
+callback is tested after the call (`CMP AL, 1` at 0x5442af); that branch isn't read.
+
+d2d sends a quest's log as an event (`ev::QuestNews`) where its record's
+flag-1 sites are ported (`news`: act 1's six, act 2's five but a2q2, act 3's five but a3q2, a4q2 .. a4q4,
+act 5's six except a5q4's unmodeled first-think site); the client
+doesn't also read a change in their View's log for a send
+(`rules::quest_log_sent_by_event`, `tests/test_quest_log_sends.cpp`). a1q5's
+sites, read in game.exe, all pass flag 1: the Moldy Tome's message heard
+(`FUN_00594960`: log 1, and log 2 when it was 3), a level change
+(`FUN_00595010`: into level 0x14 log 3 or 4, into 0x19 log 2) and the
+kill's timer (0x5954c0, state 5: log 0xd); the dead `FUN_00595160` isn't
+ported. Each goes to a player unless done (bit 0; bit 15 isn't read) without bit 13 / 14
+(`FUN_00594830`; `tools/emu/quest_log_sends.py`). The View's log is what was sent
+(`World::Player::sent_log`): what the join sent at a game's first View ("Joins" above), then each `ev::QuestNews` that passes
+the act test; a record's log moving with no send leaves it (`tests/game/test_quest_log_as_sent.cpp`).
+
+Act 1's other records' `FUN_00544300` calls, read at each call site in game.exe (the flag is
+the first push, the log EDX; `tests/test_quest_log_sends_act1.cpp`). Each record's callback
+(a1q1 `FUN_0058fbe0`, a1q2 `FUN_00590830`, a1q3 `FUN_005912e0`, a1q4 `FUN_005920d0`, a1q6
+`FUN_00595b20`) sends to a player unless done or closed (bit 0 or 15) without bit 13 / 14. In
+call-site order:
+
+| call site | record | log | flag | when | d2d |
+|---|---|---|---|---|---|
+| 0x58fc6f | a1q1 | 1 | 1 | Akara's talk closes after 64 (`LAB_0058fc40`, data +0x86) | `DenQuest::talk_closed` |
+| 0x58fef8 | a1q1 | 0xd | 0 | the reward (`FUN_0058fdd0`) | `DenQuest::said` |
+| 0x59024e | a1q1 | 5 | 1 | the clear's 8-tick timer, still state 4 (`LAB_00590230`) | `World::act1_quest_step` |
+| 0x59041d | a1q1 | 4 | 1 | a death, all rooms up and under 6 left (`FUN_00590260`) | `DenQuest::killed` |
+| 0x590455 | a1q1 | 4 | 1 | a death at log 4 with 6 or more left | `DenQuest::killed` |
+| 0x5904d3 | a1q1 | 2 | 1 | into the Den under log 2 (`FUN_00590470`) | `DenQuest::enter_den` |
+| 0x590595 | a1q1 | 1 | 1 | out of town at state 2, log not 1 (`FUN_00590470`) | `DenQuest::left_town` |
+| 0x59094c | a1q2 | 1 | 1 | Kashya's talk closes after 81 (`LAB_00590920`, data +3) | `BurialQuest::talk_closed` |
+| 0x590a54 | a1q2 | 0xd | 0 | the reward (`FUN_00590980`) | `BurialQuest::said` |
+| 0x590c04 | a1q2 | 3 | 1 | the kill's timer (`LAB_00590bf0`) | `BurialQuest::tick` |
+| 0x590ff4 | a1q2 | 2 | 1 | into the Burial Grounds at log 0 or 1 (`FUN_00590fa0`) | `BurialQuest::enter` |
+| 0x5913ff | a1q3 | 1 | 1 | Charsi's talk closes after 146 (0x5913c0, data +2) | `ToolsQuest::talk_closed` |
+| 0x591421 | a1q3 | 0xd | 1 | Charsi's talk closes after the return (data +3) | `ToolsQuest::talk_closed` |
+| 0x591891 | a1q3 | 1 | 1 | out of town at state 2, log not 1 (`LAB_00591810`) | `ToolsQuest::enter` |
+| 0x59191b | a1q3 | 1 | 1 | the last carrier loses the malus (`FUN_005918d0`, event 6: nothing calls its wrapper) | none |
+| 0x5919b4 | a1q3 | 2 | 1 | the malus picked up (`FUN_00591960`) | `ToolsQuest::picked_up` |
+| 0x591a59 | a1q3 | 3 | 1 | the last carrier leaves, the stand used (0x591a20, event 9) | not ported (d2d's log goes by what each player holds) |
+| 0x591c21 | a1q3 | 1 | 0 | the stand drops the malus (`FUN_00591ac0`) | `ToolsQuest::operate` |
+| 0x5921e9 | a1q4 | 1 | 1 | Akara's talk closes after 97 (`FUN_005921b0`, data +0x53) | `CainQuest::talk_closed` |
+| 0x59221f | a1q4 | 3 | 1 | Akara's talk closes after the decipher (data +0x64) | `CainQuest::talk_closed` |
+| 0x592371 | a1q4 | 3 | 0 | the decipher heard (`FUN_00592250`) | `CainQuest::said` |
+| 0x592c11 | a1q4 | 1 | 1 | the scroll gone, the tree used (`FUN_00592bd0`) | not ported (the rewind) |
+| 0x592c5a | a1q4 | 1 | 1 | the scroll gone, the tree not used | not ported (the rewind) |
+| 0x593446 | a1q4 | 6 | 1 | the Gibbet's mode ends (`FUN_00593290`) | `CainQuest::rescued` |
+| 0x593a65 | a1q4 | 4 | 1 | the fifth stone, under log 4 (`FUN_00593710`) | `CainQuest::stone` |
+| 0x593c3d | a1q4 | 2 | 1 | the tree drops the scroll (`FUN_00593af0`) | `CainQuest::tree` |
+| 0x595baf | a1q6 | 1 | 1 | Cain's talk closes after 166 (0x595b80, data +0x195) | `AndyQuest::talk_closed` |
+| 0x595d63 | a1q6 | 0xd | 0 | the reward (`FUN_00595c60`) | `AndyQuest::said` |
+| 0x596071 | a1q6 | 2 | 1 | into Catacombs 4 under log 2 (`FUN_00596010`) | `AndyQuest::enter` |
+| 0x596092 | a1q6 | 1 | 0 | into Catacombs 1..3 at log 0 | `AndyQuest::enter` |
+| 0x59656a | a1q6 | 3 | 1 | the kill's timer at 12, log not 3 or 0xd (0x596500) | `AndyQuest::tick` |
+| 0x596e59 | a1q4 | 4 | 0 | into Tristram, state past 5 (`FUN_00596de0`) | `CainQuest::enter` |
+| 0x596ff6 | a1q4 | 5 | 1 | into Lut Gholein before the rescue (`FUN_00596de0`) | `CainQuest::rogues` |
+| 0x5973c4 | a1q4 | 5 | 1 | the same from `FUN_00597310` | `CainQuest::rogues` |
+
+Act 2's `FUN_00544300` calls, read the same way (a linear sweep of 0x5985b0 .. 0x59f940 for
+`call 0x544300` finds these 24; `tests/test_quest_log_sends_act2.cpp`). Each record's callback (a2q1
+`FUN_005988b0`, a2q3 `FUN_00599f50`, a2q4 `FUN_0059ad50`, a2q5 `FUN_0059bcb0`, a2q6 `FUN_0059c650`) sends
+to a player unless done or closed (bit 0 or 15) without bit 13 / 14, as act 1's do; it hands
+`FUN_00544190` the record id (the word less one). a2q2 (record 9, quest 10) has no `FUN_00544300` call:
+its log is its own (+0xe8 `FUN_0059e630`), sent straight to the one player by `FUN_00544190(9)` from the
+item pickup (`FUN_00599a30`, `FUN_00599570`), which d2d still reads from the View's change. In call-site
+order:
+
+| call site | record | log | flag | when | d2d |
+|---|---|---|---|---|---|
+| 0x5989bc | a2q1 | 1 | 1 | Atma's talk closes after 304 (`LAB_00598990`, data +8) | `RadamentQuest::talk_closed` |
+| 0x598b42 | a2q1 | 0xd | 1 | Atma's 334 with bits 1 and 13, state not 5 (`FUN_00598a70`) | `RadamentQuest::said` |
+| 0x598f8e | a2q1 | 3 | 1 | the kill's 12-tick timer, state 4 (`LAB_00598f70`) | `RadamentQuest::tick` |
+| 0x5994c1 | a2q1 | 2 | 1 the first time (data +9), then 0 | Radament takes a non-melee think (past the A1/A2 branches) in Sewers 3 under state 3 or log 2 (`FUN_00599420`, from `FUN_005f2b10` at `0x5f2c47`) | `RadamentQuest::engaged` (`World::act2_update`; verified by `tools/emu/radament_think_quest.py`) |
+| 0x59a364 | a2q3 | 1 | 1 | the sun goes out (`FUN_0059a350`): its timer (`LAB_0059ed80`), the altar's room, the join, into town with it pending | `TaintedSunQuest::tick`, `TaintedSunQuest::altar_seen`; the join's (`FUN_0059a5d0` -> `FUN_0059a570`) not ported (whether the joining player is on the list then isn't traced); the pending one (data +3, the act not loaded, `FUN_0059ee00`) d2d doesn't hold |
+| 0x59a455 | a2q3 | 2 | 1 | the altar's room comes up at log 0 (`FUN_0059a3f0`) | `TaintedSunQuest::altar_seen` |
+| 0x59a71e | a2q3 | 3 | 1 | the altar's 10-tick timer, state 4 (`LAB_0059a700`) | `TaintedSunQuest::tick` |
+| 0x59ae8e | a2q4 | 2 | 1 | Drognan's talk closes after 373 (`LAB_0059ae60`, data +4) | `ArcaneQuest::talk_closed` |
+| 0x59b07f | a2q4 | 5 | 0 | the journal's 396, open, under log 5 (`FUN_0059af50`) | `ArcaneQuest::said` |
+| 0x59b199 | a2q4 | 3 | 1 | Jerhyn's 377 (`FUN_0059af50`) | `ArcaneQuest::said` |
+| 0x59b6b0 | a2q4 | 1 | 1 | the staff made, open, log 0 (`FUN_0059b660`) | `ArcaneQuest::staff_made` |
+| 0x59be04 | a2q5 | 0xd | 1 | the thanks (419..429) with bits 1 and 13 (`FUN_0059bd70`) | `SummonerQuest::said` |
+| 0x59c006 | a2q5 | 4 | 1 | the death's timer's second run (`LAB_0059bfd0`) | `SummonerQuest::tick` |
+| 0x59c389 | a2q5 | 2 | 1 | his first think, under log 2 (`FUN_0059c330`) | `SummonerQuest::engaged` |
+| 0x59c798 | a2q6 | 4 | 1 | Tyrael's talk closes after 302 (`LAB_0059c760`, data +9) | `SevenTombsQuest::talk_closed` |
+| 0x59c7c4 | a2q6 | 1 | 1 | Jerhyn's talk closes after 430 (data +8) | `SevenTombsQuest::talk_closed` |
+| 0x59c7e2 | a2q6 | 6 | 1 | Jerhyn's talk closes after 442 (data +0xa) | `SevenTombsQuest::talk_closed` |
+| 0x59cdfc | a2q6 | 0xd | 1 | Meshif's 450 with bits 4 and 13 (`FUN_0059cb20`) | `SevenTombsQuest::said` |
+| 0x59cf07 | a2q6 | 3 | 1 | Duriel's 8-tick timer, log not 3..5 (`LAB_0059cee0`) | `SevenTombsQuest::tick` |
+| 0x59d299 | a2q6 | 1 | 1 | into the Canyon at log 0, Duriel alive (`FUN_0059d1c0`) | `SevenTombsQuest::enter` |
+| 0x59d2e1 | a2q6 | 2 | 0 | into the true tomb or the Lair at log 0 or 1 | `SevenTombsQuest::enter` |
+| 0x59ec56 | a2q3 | 0xd | 0 | the thanks (362..372) with bit 13, open, state not 5 (`LAB_0059ebe0`) | `TaintedSunQuest::said` |
+| 0x59ecd4 | a2q3 | 2 | 0 | Drognan's 348 at log 1 | `TaintedSunQuest::said` |
+| 0x59f110 | a2q4 | 4 | 1 | into the Sanctuary under log 4 (`FUN_0059f0c0`) | `ArcaneQuest::enter` |
+
+Unlike act 1's, act 2's rewards (a2q1's, a2q5's and a2q6's log 0xd) are flag 1; a2q3's is flag 0.
+
+Act 3's `FUN_00544300` calls, read the same way (a linear sweep of 0x5b6ed0 .. 0x5bde70, a3q0's first
+function to a3q2's last, finds these 34; `tests/game/test_quest_log_sends_act3.cpp`,
+`tests/game/test_guardian_log.cpp`). Each record's callback (a3q1 `FUN_005b7340`, a3q3 `FUN_005b8bf0`, a3q4
+`FUN_005b9e70`, a3q5 `FUN_005baf70`, a3q6 `FUN_005bc210`) sends to a player unless done or closed (bit 0 or 15)
+without bit 13 / 14, and hands `FUN_00544190` the record id (the word less two); a3q2's `FUN_005b7f90` sends
+unless bit 0 or 15, 13 and 14 not read. a3q2 stays on the View's change: its item pickup (`FUN_005b8210`, +0xb0)
+sends its own 0x5d to the one player (`FUN_005b81c0`: 0x5d, 0x10, the record's +0x14, the log the code picks).
+a3q1's, a3q3's and a3q4's logs are their +0xe8's (`FUN_005b7d70`, `FUN_005b8cc0`, `FUN_005ba170`; a3q4's last
+case reads +0xb); a3q5's and a3q6's the usual `quest_log` on +0xb. In call-site order:
+
+**Khalim-part pickup (`FUN_005b8210`, 0x5b8210).** `FUN_005bda30` stores this
+handler in record 0x10's item-event slot `+0xb0`. Its EDX event has the game
+at `+0`, item at `+8`, and event player at `+0xc`. It gets that unit's player
+data with `FUN_006221a0`, selects the difficulty's quest-bit buffer through
+player data `+0x10` and game byte `+0x6d`, and returns unless word 0xf bit 0 is
+set and Khalim word 0x12 bit 0 is clear (`FUN_0065c310`). `FUN_00628590`
+supplies the event item's code. Five `FUN_00558110` calls, in flail, Will,
+eye, brain, heart order, test the event player's cursor and inventory; that
+helper applies the quest-item difficulty checks described under
+`World::carries`. Bits 5 and 7 are also read. There are no walks over other
+players and no game-global writes.
+
+For an eye, the sent state is 2 without the brain, else 3 without the flail,
+else 4 without the heart, else 7. For a heart it is 2 without the brain, then
+3 without the flail, 1 without the eye, else 7. For a brain it is 4 without
+the heart, then 3 without the flail, 1 without the eye, else 7. For a flail
+it is 1 without the eye, 2 without the brain, 4 without the heart, else 5
+when bit 5 is clear and 7 when it is set. A Will changes record byte `+0xb`
+to 7 when that byte was nonzero. It then repeats the word 0xf bit-0 test and,
+because the entry gate required that bit, returns at 0x5b8350: the apparent
+state-5 / state-6 sends below that branch are unreachable. Unknown item codes
+do nothing.
+
+The eye, heart, brain and flail state branches call `FUN_005b81c0` (0x5b81c0). That helper builds
+six stack bytes `{0x5d, 0x10, record[+0x14], state, 0, 0}`, resolves only the
+event player's client with `FUN_005531c0(event[+0xc])`, and passes that client
+and packet to `FUN_0053d710`; the latter copies the six bytes to the server's
+client queue through `FUN_0053b280`. The helper has no return value and no
+other data effect. `tools/emu/khalim_pickup_news.py` runs both functions over
+330 gate, bit and carried-part combinations and captures that final packet.
+d2d ports the branch matrix as `KhalimQuest::pickup_log_state` and raises
+`ev::QuestNews` only on the acting player's queue in `World::item_event`.
+`ev::QuestNews` carries the packet's state byte (the record's log, the
+pickup matrix's choice), which the client keeps as its own log state
+(`QuestLog::shown`, game.exe's 0x7bf380, written by `FUN_004a2cb0`); a2q2's
+is the View's working-out of record 9's log at the pickup.
+
+| call site | record | log | flag | when | d2d |
+|---|---|---|---|---|---|
+| 0x5b76af | a3q1 | 1 | 1 | out of the docks at state 2, not done, log not 1 (`LAB_005b7620`) | `LamEsenQuest::enter` |
+| 0x5b77c6 | a3q1 | 1 | 1 | Alkor's 549 (`FUN_005b7740`) | `LamEsenQuest::said` |
+| 0x5b78c7 | a3q1 | 0xd | 0 | Alkor's 564 | `LamEsenQuest::said` |
+| 0x5b79ab | a3q1 | 2 | 1 | the tome into an inventory, open (`FUN_005b7970`, event 4) | `LamEsenQuest::picked_up` |
+| 0x5b7a4f | a3q1 | 1 | 1 | the tome dropped, open (`LAB_005b7a00`, event 5) | `LamEsenQuest::dropped` |
+| 0x5b7b71 | a3q1 | 1 | 0 | the stand drops the tome, log not 1 (`FUN_005b7a60`) | `LamEsenQuest::take` |
+| 0x5b7bb1 | a3q1 | 8 | 1 | the last carrier leaves, one taken, state up to 3 (`LAB_005b7b80`, +0xc4; data +5) | not ported (d2d's log goes by what each player holds) |
+| 0x5b7c05 | a3q1 | 2 | 1 | a joiner brings the first tome back with data +5 (`LAB_005b7bc0`, +0xd8) | not ported (data +5 comes only from 0x5b7bb1) |
+| 0x5b804b | a3q2 | 1 | 1 | Cain's talk closes after 543 (`LAB_005b8020`, data +1) | `KhalimQuest::talk_closed` |
+| 0x5b8c84 | a3q3 | 2 | 1 | Hratli's talk closes after 571 (`LAB_005b8c50`, data +1) | `BladeQuest::talk_closed` |
+| 0x5b934b | a3q3 | 0xd | 0 | Ormus's 587 (`FUN_005b9240`) | `BladeQuest::said` |
+| 0x5b9581 | a3q3 | 4 | 1 | the Gidbinn into an inventory, open (`FUN_005b9520`) | `BladeQuest::picked_up` |
+| 0x5b95e9 | a3q3 | 3 | 1 | the same, after state 4 | `BladeQuest::picked_up` |
+| 0x5ba0e9 | a3q4 | 5 | 1 | Alkor's talk closes with data +8 (`LAB_005ba0b0`) | `GoldenBirdQuest::talk_closed` |
+| 0x5ba114 | a3q4 | 2 | 1 | Cain's with data +9 | `GoldenBirdQuest::talk_closed` |
+| 0x5ba134 | a3q4 | 4 | 1 | Cain's with data +0xa | `GoldenBirdQuest::talk_closed` |
+| 0x5ba15c | a3q4 | 3 | 1 | Meshif's with data +0xb | `GoldenBirdQuest::talk_closed` |
+| 0x5ba73d | a3q4 | 3 | 1 | the bird picked up, neither bit 0 nor 1 (`FUN_005ba6a0`) | `GoldenBirdQuest::picked_up` |
+| 0x5ba75d | a3q4 | 1 | 1 | the figurine picked up | `GoldenBirdQuest::picked_up`; a save's corpse's at the join not sent (whether the joiner is on the list then isn't traced) |
+| 0x5ba9d1 | a3q4 | 6 | 1 | the last carrier leaves, state under 4 (`LAB_005ba9a0`, +0xc4; data +0x15) | not ported (as a3q1's) |
+| 0x5baa5a | a3q4 | 1 / 3 | 1 | a joiner brings the first back with data +0x15 (`FUN_005ba9e0`, +0xd8) | not ported (as a3q1's) |
+| 0x5bac45 | a3q4 | 1 | 1 | its carrier's death at log 0 (`FUN_005bab60`) | `GoldenBirdQuest::killed` |
+| 0x5bb0ee | a3q5 | 2 | 1 | Ormus's talk closes after 594 (`LAB_005bb0c0`, data +4) | `BlackenedTempleQuest::talk_closed` |
+| 0x5bb1c0 | a3q5 | 2 | 0 | out of the docks told, log under 3 (`LAB_005bb120`) | `BlackenedTempleQuest::enter` |
+| 0x5bb35c | a3q5 | 0xd | 0 | Cain's 626 with bits 4 and 13, state not 7 (`FUN_005bb210`) | `BlackenedTempleQuest::said` |
+| 0x5bb5ec | a3q5 | 1 / 3 | 1 | a Council member made, log not that (`FUN_005bb550`) | `BlackenedTempleQuest::council_made_one` |
+| 0x5bbdb3 | a3q5 | 4 / 0xd | 1 | the last Council member's death (`FUN_005bbc00`) | `BlackenedTempleQuest::council_died` |
+| 0x5bc39e | a3q6 | 2 | 1 | Ormus's talk closes after 628 (`LAB_005bc370`, data +3) | `GuardianQuest::talk_closed` |
+| 0x5bc450 | a3q6 | 2 | 0 | out of the docks told, log under 3 (`FUN_005bc3c0`) | `GuardianQuest::enter` |
+| 0x5bc4e2 | a3q6 | 3 | 1 | into the Durance 1 at log 0 or 2 | `GuardianQuest::enter` |
+| 0x5bc53b | a3q6 | 4 | 1 | into the Durance 3, log not 4 | `GuardianQuest::enter` |
+| 0x5bc6b1 | a3q6 | 0xd | 0 | the report with bits 0xb and 13 (`FUN_005bc5a0`) | `GuardianQuest::said` |
+| 0x5bc73d | a3q6 | 4 | 1 | Mephisto's 12-tick timer, log not 4 (0x5bc720) | `GuardianQuest::quest_step` |
+| 0x5bcfc2 | a3q6 | 6 / 7, or the saved one | state past 0 | `FUN_005bcf60` | not ported (nothing calls it) |
+
+d2d takes a record's `news` at the end of the World's tick (`World::act1_update`, `World::act2_update`,
+`World::act3_update`), so the
+callback reads each player's bits then, not at the call (the Gibbet's credit passes,
+`FUN_00593130` / `LAB_005931c0`, come before `FUN_00593290`'s send in game.exe as in d2d;
+a bit set between a call and the tick's end elsewhere is not traced).
+
+Act 4's `FUN_00544300` calls, read the same way (a linear sweep of 0x5b3780 .. 0x5b6e00;
+`tests/game/test_quest_log_sends_act4.cpp`). Each callback (`FUN_005b3940`, `FUN_005b4e40`,
+`FUN_005b59c0`) sends unless done or closed (bit 0 or 15) without bit 13 / 14, and hands
+`FUN_00544190` record 0x16, 0x17 or 0x18. In call-site order:
+
+| call site | record | log | flag | when | d2d |
+|---|---|---|---|---|---|
+| 0x5b3ad0 | a4q1 | 0xd | 0 | Tyrael's 676 reward (`FUN_005b39a0`) | `IzualQuest::said` |
+| 0x5b3ba4 | a4q1 | 4 | 1 | Izual's ghost says 675 | `IzualQuest::said` |
+| 0x5b3e90 | a4q1 | 3 | 1 | the death's 3-tick timer, state 4, log not 4 / 13 (`FUN_005b3e60`) | `IzualQuest::ghost_timer` |
+| 0x5b41bf | a4q1 | 1 | 0 | into the fortress at state 2, log 0 (`LAB_005b4140`) | `IzualQuest::enter` |
+| 0x5b41fc | a4q1 | 1 | 1 | Tyrael's talk closes after 670 (`LAB_005b41d0`, data +0x11) | `IzualQuest::talk_closed` |
+| 0x5b43bd | a4q1 | 2 | 1 | Izual's first think under log 2 (`FUN_005b4390`) | `IzualQuest::greet` |
+| 0x5b4f16 | a4q2 | 1 | 0 | into the fortress at state 2, log 0 (`LAB_005b4ea0`) | `TerrorQuest::enter` |
+| 0x5b4f6b | a4q2 | 1 | 1 | into the Chaos Sanctuary under log 1 | `TerrorQuest::enter` |
+| 0x5b4fc0 | a4q2 | 1 | 1 | Tyrael's talk closes after 681 (`FUN_005b4f90`, data +0) | `TerrorQuest::talk_closed` |
+| 0x5b5438 | a4q2 | 0xd | 1 | Diablo dies while the record is open (`FUN_005b52e0`) | `TerrorQuest::diablo_died`, `World::act4_kill` |
+| 0x5b5a6f | a4q3 | 2 | 1 | the forge's InitFn, open, log not 2 / 3 / 13 (`FUN_005b5a20`) | `HellforgeQuest::forge_seen` |
+| 0x5b5dbe | a4q3 | 0xd | 1 | the third hammer blow | `HellforgeQuest::operate` |
+| 0x5b5e64 | a4q3 | 3 | 1 | the soulstone is set in the forge (`FUN_005b5c10`) | `HellforgeQuest::operate` |
+| 0x5b6228 | a4q3 | 0xd | 0 | Cain's 680 reward (`FUN_005b6100`) | `HellforgeQuest::said` |
+| 0x5b6473 | a4q3 | 4 with the stone given, else 1 | 1 | Cain's talk closes after 678 / 679 (`FUN_005b6440`, data +2) | `HellforgeQuest::talk_closed` |
+
+Act 5's `FUN_00544300` calls, from the linear sweep of 0x586b50 .. 0x58e990
+(`tests/game/test_quest_log_sends_act5.cpp`). Its six callbacks send unless done or closed (bit 0 or
+15) without bit 13 / 14, and hand `FUN_00544190` records 0x1f..0x24. In call-site order:
+
+| call site | record | log | flag | when | d2d |
+|---|---|---|---|---|---|
+| 0x586dad | a5q1 | 1 | 1 | Larzuk's talk closes after 20077 (`LAB_00586d80`, data +8) | `SiegeQuest::talk_closed` |
+| 0x586dcd | a5q1 | 4 | 1 | Larzuk's talk closes after 20090 (data +0x16) | `SiegeQuest::talk_closed` |
+| 0x586fb8 | a5q1 | 0xd | 1 | Larzuk's 20090 with bits 1 and 13 (`FUN_00586e70`) | `SiegeQuest::said` |
+| 0x5873d0 | a5q1 | 3 | 1 | Shenk dies, log under 3 (`FUN_00587330`) | `SiegeQuest::killed` |
+| 0x5874bc | a5q1 | 1 | 1 | out of Harrogath at state 2 and log 0 (`FUN_005873e0`) | `SiegeQuest::enter` |
+| 0x587941 | a5q1 | 2 | 1 | Shenk's first think, open, log under 2 (`FUN_00587900`) | `SiegeQuest::shenk_seen` |
+| 0x587a68 | a5q2 | 1 | 1 | Qual-Kehk's talk closes after 20096 (`LAB_00587a30`, data +0x84) | `RescueQuest::talk_closed` |
+| 0x587c1e | a5q2 | 0xd | 0 | Qual-Kehk's 20110 reward (`FUN_00587b00`) | `RescueQuest::said` |
+| 0x588145 | a5q2 | 0xc | 1 | the fifth caged prisoner dies (`FUN_00588040`) | `RescueQuest::prisoner_died` |
+| 0x588264 | a5q2 | 1 | 1 | into the Highlands / Plateau at log 0 (`FUN_00588200`) | `RescueQuest::enter` |
+| 0x58832f | a5q2 | 1 | 1 | out of Harrogath at state 2 and log 0 | `RescueQuest::enter` |
+| 0x588707 | a5q2 | 1 | 1 | a cage's InitFn, log 0 and under five dead (`FUN_005886a0`) | `RescueQuest::cage` |
+| 0x588b5b | a5q2 | 3 | 1 | every cage is resolved with at least 12 freed (`FUN_005888d0`) | `RescueQuest::portal_opened` |
+| 0x588c2e | a5q2 | 2 | 1 | a cage portal opens before every cage is resolved | `RescueQuest::portal_opened` |
+| 0x588e08 | a5q2 | 5 | 1 | a caged prisoner's think sees a nearby player (`FUN_00588dd0`) | `RescueQuest::cried` |
+| 0x588fb7 | a5q3 | 1 | 1 | Malah's talk closes after 20116 (`LAB_00588f80`, data +0xac) | `PrisonQuest::talk_closed` |
+| 0x588fe6 | a5q3 | 4 | 1 | Malah's talk closes after giving the potion (data +0x101) | `PrisonQuest::talk_closed` |
+| 0x58976a | a5q3 | 6 | 1 | Malah gives the resistance scroll before Anya's reward (`FUN_00589580`) | `PrisonQuest::said` |
+| 0x589a3c | a5q3 | 3 | 1 | frozen Anya's 20131, log under 3 | `PrisonQuest::said` |
+| 0x589df3 | a5q3 | 1 | 1 | into the Crystalline Passage / Frozen River at log 0 (`FUN_00589d80`) | `PrisonQuest::enter` |
+| 0x589ea5 | a5q3 | 1 | 1 | out of Harrogath at state 2 and log 0 | `PrisonQuest::enter` |
+| 0x58aa3d | a5q3 | 2 | 1 | frozen Anya's InitFn under log 2 (`FUN_0058aa10`) | `PrisonQuest::fana_seen` |
+| 0x58aa9a | a5q3 | 2 | 1 | the same from `FUN_0058aa50` | `PrisonQuest::fana_seen` |
+| 0x58ac23 | a5q3 | 3 | 1 | frozen Anya used without the potion, at log 1 (`FUN_0058abc0`) | `PrisonQuest::thaw` |
+| 0x58acf9 | a5q3 | 5 | 1 | the potion is poured | `PrisonQuest::thaw` |
+| 0x58b082 | a5q4 | 1 | 1 | Anya's talk closes after 20137 (`FUN_0058b050`, data +0x86) | `BetrayalQuest::talk_closed` |
+| 0x58b230 | a5q4 | current | 1 | Anya's 20148 reward (`FUN_0058b1c0`) | `BetrayalQuest::said` |
+| 0x58b78d | a5q4 | 4 | 1 | Nihlathak's death timer (`FUN_0058b770`) | `BetrayalQuest::log_timer` |
+| 0x58ba3a | a5q4 | 2 | 1 | a join with bit 3 (`FUN_0058b990`) | `BetrayalQuest::join` |
+| 0x58ba86 | a5q4 | 1 | 1 | a join with bit 2 | `BetrayalQuest::join` |
+| 0x58bb09 | a5q4 | 2 | 1 | into Nihlathak's Temple with log 1 (`LAB_0058bab0`) | `BetrayalQuest::enter` |
+| 0x58bc6d | a5q4 | 3 | 1 | Nihlathak's think while the log is under 3 (`FUN_0058bc40`, from `FUN_005ee5d0` each think) | `BetrayalQuest::nihlathak_think` (`Monster::quest_think`) |
+| 0x58bea9 | a5q5 | 1 | 1 | Qual-Kehk's talk closes after 20153 (`LAB_0058be80`, data +1) | `RiteQuest::talk_closed` |
+| 0x58c2f2 | a5q5 | 1 | 1 | Qual-Kehk's 20153, log not 1 (`FUN_0058c290`) | `RiteQuest::said` |
+| 0x58c33d | a5q5 | 3 | 1 | the Ancients' 20002, log not 3 | `RiteQuest::said` |
+| 0x58cb86 | a5q5 | 0xd | 1 | the last Ancient dies (`FUN_0058c9a0`) | `RiteQuest::ancient_died` |
+| 0x58cc2e | a5q5 | 1 | 1 | out of Harrogath at state 2, log not 1 (`FUN_0058cba0`) | `RiteQuest::enter` |
+| 0x58cc6f | a5q5 | 2 | 1 | into the Summit after state 2, log under 2 | `RiteQuest::enter` |
+| 0x58d3ca | a5q5 | 3 | 1 | the Summit altar is used, log not 3 (`FUN_0058d310`) | `RiteQuest::altar` |
+| 0x58df72 | a5q6 | 4 | 1 | Baal dies (`FUN_0058df20`) | `EveQuest::killed` |
+| 0x58e24b | a5q6 | 1 | 1 | out of Harrogath at state 2, log not 1 (`FUN_0058e190`) | `EveQuest::enter` |
+| 0x58e289 | a5q6 | 2 | 1 | into a level past 130, open, log under 2 | `EveQuest::enter` |
+| 0x58e3ce | a5q6 | 1 | 1 | a5q5's chain opens the record (`LAB_0058e390`) | `EveQuest::opened` |
+| 0x58e637 | a5q6 | 3 | 1 | Baal walks into the Chamber portal, log under 3 (`FUN_0058e600`) | `EveQuest::baal_gone_in` |
+
+Both local paths (the View's log change and `ev::QuestNews`) apply the act test
+above through `rules::quest_log_send_in_act`; a joined game's 0x5d is not
+tested again (the host's `FUN_00544190` sent it, and `FUN_004a2cb0` has no act
+test). A log word's act is its record's +8: the word's record is 0x723f30's
+row +8, and `FUN_00545d80` copies each record's act from the init table
+0x731510 (row +4; the id at +0x10) into the record's +8. Read from both: words
+1..6 only in Act 1, 9..14 in Act 2, 17..22 in Act 3, 25..27 in Act 4 and 35..40
+in Act 5; word 34 is record 30, an Act 1 record with no shown slot; words with
+record 37 (24 among them) have none. `test_quest_log_act_send` covers every
+record and adjacent gap. The unported flag-1 sites named in the per-act tables remain gaps.
+
 `FUN_004a2a80` draws it like New Stats (levelsocket, level, the label
 3928 "Quest Log" centred over it). Its row (0x7241c0, 20 bytes x0, x1,
 y0, y1, label bottom, filled for 640 × 480 at 0x6cac30, drawn + H − 480;
@@ -764,6 +1177,18 @@ player-data list; kinds 0/1/2/4 use the 6/11/7/7 words at 0x7318b0, c8, f4,
 910, kind 3 and above 4 nothing), `FUN_00545090` / `FUN_00545100` (0x91 state
 packet of the words `FUN_00572470` accepts), `FUN_00545530`, `FUN_005455b0`,
 `FUN_005456f0` (0x89), `FUN_00545780` (0x27; the tail `FUN_00661480` packs at +6 is not checked, only the opcode, kind byte and id) and `FUN_00545920` (0x5d: six bytes 5d, DL, 0, 0xc, 0, 0; an owner without a level sends nothing; the level rank byte is compared unsigned against the stack byte). The state ids of 00544f60 / 00545090 / 00545100 are the NPC-intro ids, FUN_00545830's tag 0x49 is the portal from Duriel and 00545780 is the gossip packet. Names are Redivivus candidates, verified here by the oracles.
+
+`tools/emu/quest_record_zero_init.py`: row 0's initializer of the init table at
+0x731510, `FUN_0058fb80` (thiscall, ECX a fresh record; read from the disassembly
+of 0x58fb80..0x58fbdd). It clears the callback block from +0xa0 (0x3c bytes), then
+stores +0xa0 := `0x58fad0`, byte +0xc and +0xb := 0, dword +0x18 := 0, dword
++0xe0 := 0 — its quest number stays 0 where the named-record inits store a word
+of their own — +0xcc := `0x58fa90` (the message-heard gate testing word 0x9b),
+dword +0xdc := `0x736460` (its message table), byte +0xa := 1 (open), +0xe8 :=
+`0x58fb40` (plain ret 0xc returning 0) and +0xec := `0x58fb50`
+(`quest_record_bit0_gate`, which has its own doc). It writes no +0xc8 hook, the
+property quests.md's init-table section already notes for record 0. Verified on a
+fresh junk-filled record per call, the memset thunk hooked as a recorder.
 
 ## Quest-chain SequenceFilter (`fpSequenceFilter`)
 

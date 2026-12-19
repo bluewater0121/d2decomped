@@ -9,13 +9,15 @@
 // (0x580713). A right skill set clears it (FUN_005701b0, 0x5701db), a
 // left one doesn't. Needs the game data.
 
-#include <ai.hpp>
+#include <ai/units.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
 #include <d2s_items.hpp>
 #include <fight.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <level.hpp>
+#include <level_ids.hpp>
 #include <protocol.hpp>
 #include <rules.hpp>
 #include <skills.hpp>
@@ -142,6 +144,16 @@ int main() try {
     actor.merc_aura_next = 0;
     life = 256; mana = 0;
     actor.no_mana_regen = true;
+    // In town its walk (FUN_0056b7e0) takes no one: Prayer's aurafilter has 0x2000, no town room. The merc, the caster,
+    // takes its aurastats all the same (FUN_0056b740).
+    fight.aura_pulse(now);
+    assert(life == 256 && actor.merc->hit_points > 1 && mana == 0);
+    // Out of town the player beside it is healed too.
+    Level open = *data->level(d2d::rules::level_ids::kBloodMoor);
+    world.level = &open;
+    fight.enter(&open);
+    actor.merc->hit_points = 1;
+    actor.merc_aura_next = 0;
     fight.aura_pulse(now);
     assert(life > 256 && actor.merc->hit_points > 1 && mana == 0);
     assert(actor.no_mana_regen);                                  // the merc's pulse leaves the player's state alone

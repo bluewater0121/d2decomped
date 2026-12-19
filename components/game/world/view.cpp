@@ -4,27 +4,33 @@
 #include "world.hpp"
 
 #include "ai.hpp"
+#include "ai/units.hpp"
 #include "character.hpp"
+#include "effect_policy.hpp"
 #include "fight.hpp"
 #include "gamedata.hpp"
 #include "internal.hpp"
 #include "inventory.hpp"
+#include "level.hpp"
 #include "log.hpp"
 #include "protocol.hpp"
 
 #include <combat.hpp>
+#include <compcode.hpp>
 #include <d2s_items.hpp>
 #include <d2s_write.hpp>
 #include <light.hpp>
 #include <merc.hpp>
 #include <monsters.hpp>
+#include <player_relations.hpp>
+#include <quest_log_send.hpp>
 #include <quests.hpp>
 #include <rules.hpp>
 #include <skills.hpp>
+#include <wear.hpp>
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -32,26 +38,33 @@
 #include <exception>
 #include <expected>
 #include <format>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace d2d::game {
 
+// What a client draws this frame. Another player is hostile as our relation
+// flag 8 toward them says (FUN_004dc440).
 auto World::view() const -> View {
         View view;
         view.level = level;
         view.player = actor->player;
+        view.path_target_x = actor->target_x; view.path_target_y = actor->target_y;
         view.running = actor->running;
         view.dead = fight.dead();
         view.poisoned = std::ranges::any_of(actor->regen, [](const Fight::Regen& regen_entry) { return regen_entry.poison; });
         view.chilled = fight.chill_rate(now) != 0;
         view.stamina_shrine = now < actor->boost.until && shrine_code(actor->boost.shrine) == 14;   // 14: the stamina shrine (state 0x88)
-        view.stamina_blue = now < actor->stamina_pot.until || view.stamina_shrine;
+        view.stamina_blue = now < actor->stamina_pot.until || view.stamina_shrine
+                         || std::ranges::any_of(actor->potion_states, [&](const Fight::PotionState& state) { return state.state == "staminapot" && now < state.until; });   // a pSpell 6 potion's
+        view.uninterruptable = fight.uninterruptable();
         // The globes' preview: the client's stat 0x4a / 0x1a, S->C 0x18's
         // percents as last sent (life_update_frame) plus the gear's regen,
         // while the healthpot / manapot state is on.
@@ -61,15 +74,41 @@ auto World::view() const -> View {
         if (potion_on(true)) view.life_preview = actor->life_sent.life_percent + actor->player_combat.life_regen;
         if (potion_on(false)) view.mana_preview = actor->life_sent.mana_percent + int(actor->psum[d2d::d2s::kManaRecovery]);
         view.curse = now < actor->curses[0].until ? actor->curses[0].skill : -1;
-        view.flash_overlay = actor->flash_overlay; view.flash_at = actor->flash_at;
+        view.one_shots = actor->one_shots;
         view.stunned = now < actor->stunned;
         view.pmode = actor->pmode;
         view.prate = actor->prate;
+        view.pmode_until = actor->pmode_until; view.knocked = actor->knock.has_value(); view.fhr = actor->player_combat.fhr;
         view.walk_percent = walk_percent(*actor, now);
+        view.stance_rate = std::clamp(actor->other_rate, 15, 175);
+        view.armor_pool = actor->absorb_pool * 256 + actor->absorb_frac; view.armor_max = actor->absorb_max;
         view.seq.assign(actor->seq.begin(), actor->seq.end()); view.seq_frame_ms = actor->seq_frame_ms; view.seq_loop = actor->seq_loop;
         view.gfx = fight.gfx();
+        // The friendly auras over a unit (do 65, FUN_005cf010) from every player here: its own, its merc's and its
+        // totems', each its aurafilter takes on that unit (FUN_0056b7e0 -> FUN_0056b3e0) as `owner`'s side. FUN_00554de0
+        // stands a pet or merc for its owner; two players are one side when the same or in one party.
+        const auto allied = [](const Player& one, const Player& other) { return &one == &other || (one.party >= 0 && one.party == other.party); };
+        // `gear`: whose gear's enemy auras also show their aurastate on it (Fight::gear_aura_states), -1 none, 0 the player, 1 its merc.
+        const auto states_over = [&](float x, float y, int own_aura, const Player& owner, const Monster* pet, bool dead, int gear = -1) {
+            std::vector<Fight::AuraOn> auras;
+            for (const auto& source : players)
+                if (here(*source)) {
+                    const bool ally = allied(*source, owner);
+                    auto found = fight.auras_of(*source, x, y, false, [&](const d2d::rules::Skill& skill, float from_x, float from_y) {
+                        return pet ? fight.aura_takes(skill, *pet, from_x, from_y, ally) : fight.player_takes(skill.aura_filter, x, y, dead, ally, from_x, from_y);
+                    });
+                    std::ranges::move(found, std::back_inserter(auras));
+                }
+            auto states = fight.aura_states_of(own_aura, auras);
+            if (gear >= 0)
+                for (const auto state : fight.gear_aura_states(owner, gear == 1))
+                    if (!std::ranges::contains(states, state)) states.push_back(state);
+            return states;
+        };
         if (actor->merc && actor->merc_npc) {
-            view.merc = View::Merc{ actor->merc->unit, actor->merc_npc, actor->merc->mode, 0, actor->merc->flash_overlay, actor->merc->flash_at };
+            view.merc = View::Merc{ actor->merc->unit, actor->merc_npc, actor->merc->mode, 0, actor->merc->one_shots, {}, actor->merc->id, actor->merc->type };
+            if (actor->merc->alive() && actor->merc->mode != "DT")   // its own aura runs while it lives (Fight::auras_at)
+                view.merc->states = states_over(actor->merc->unit.x, actor->merc->unit.y, actor->merc_aura, *actor, &*actor->merc, false, 1);
             const auto fighter = fight.merc_fighter();
             view.merc->fhr = fighter.fhr;
             const auto gear = fight.merc_gear();
@@ -92,18 +131,26 @@ auto World::view() const -> View {
                 const auto* skill = game_data->skills.get(pet.skill);
                 view.pets.push_back({ pet.monster.npc, pet.monster.unit, pet.monster.mode, skill ? std::string_view(skill->pettype) : std::string_view{},
                                       std::clamp(pet.monster.hit_points * 100 / std::max(pet.monster.stats.hit_points, 1), 0, 100),
-                                      pet.monster.flash_overlay, pet.monster.flash_at });
+                                      pet.monster.one_shots, 0,
+                                      pet.monster.alive() ? states_over(pet.monster.unit.x, pet.monster.unit.y, pet.aura, *actor, &pet.monster, false) : std::vector<std::string_view>{},
+                                      pet.monster.id, std::uint32_t(actor->id), pet.monster.type });
             }
         for (const auto& player : players) {                  // the party's mercs and summons, as ours
             if (player.get() == actor || !here(*player)) continue;   // split levels: this level's party
-            if (player->merc && player->merc_npc)                  // its life isn't shown (our own pets' portraits only)
-                view.party_pets.push_back({ player->merc->npc, player->merc->unit, player->merc->mode, "hireable", 100, -1, 0,
-                                            int(fight.merc_gear(*player).sum[std::size_t(d2d::d2s::kFasterGetHitRate)]) });
+            if (player->merc && player->merc_npc) {                // its life isn't shown (our own pets' portraits only)
+                const bool live = player->merc->alive() && player->merc->mode != "DT";
+                view.party_pets.push_back({ player->merc->npc, player->merc->unit, player->merc->mode, "hireable", 100, {},
+                                            int(fight.merc_gear(*player).sum[std::size_t(d2d::d2s::kFasterGetHitRate)]),
+                                            live ? states_over(player->merc->unit.x, player->merc->unit.y, player->merc_aura, *player, &*player->merc, false, 1) : std::vector<std::string_view>{},
+                                            player->merc->id, std::uint32_t(player->id), player->merc->type });
+            }
             for (const auto& pet : player->pets)
                 if (pet.where == level) {
                     const auto* skill = game_data->skills.get(pet.skill);
                     view.party_pets.push_back({ pet.monster.npc, pet.monster.unit, pet.monster.mode, skill ? std::string_view(skill->pettype) : std::string_view{},
-                                                std::clamp(pet.monster.hit_points * 100 / std::max(pet.monster.stats.hit_points, 1), 0, 100) });
+                                                std::clamp(pet.monster.hit_points * 100 / std::max(pet.monster.stats.hit_points, 1), 0, 100), pet.monster.one_shots, 0,
+                                                pet.monster.alive() ? states_over(pet.monster.unit.x, pet.monster.unit.y, pet.aura, *player, &pet.monster, false) : std::vector<std::string_view>{},
+                                                pet.monster.id, std::uint32_t(player->id), pet.monster.type });
                 }
         }
         // Run on draws RN only while they walk and have stamina (FUN_0057f090), as our own player.
@@ -111,30 +158,73 @@ auto World::view() const -> View {
         for (const auto& player : players)                    // the others in the game, as their client draws them
             if (player.get() != actor && here(*player)) {
                 const int cls = std::max(player->character.character_class, 0);
-                std::vector<std::string_view> states;
+                auto states = states_over(player->player.x, player->player.y, player->aura, *player, nullptr, player->ghost, 0);
                 for (const auto& state : player->self_states)
-                    if (const auto* skill = now < state.until ? game_data->skills.get(state.skill) : nullptr) states.push_back(skill->aurastate);
+                    if (const auto* skill = now < state.until ? game_data->skills.get(state.skill) : nullptr; skill && !std::ranges::contains(states, std::string_view(skill->aurastate)))
+                        states.push_back(skill->aurastate);
                 view.others.push_back({ player->player, cls, player->character.name, std::uint32_t(player->id),
                                         player->character.appearance ? *player->character.appearance : game_data->starting_gear[std::size_t(cls)],
-                                        player->ghost ? -1 : player->pmode, running(*player), std::move(states), player->ghost, walk_percent(*player, now),
-                                        player->flash_overlay, player->flash_at });
+                                        player->ghost ? -1 : player->pmode, running(*player), std::move(states), player->ghost,
+                                        actor->relations.get(actor->id, player->id, d2d::rules::kRelationHostile) != 0, false, walk_percent(*player, now),
+                                        player->one_shots });
             }
+        // FUN_0047a560: any roster record whose relation to the local player has bit 8 (FUN_004dc440(record, local, 8)),
+        // wherever that player is.
+        view.hostile_to_us = std::ranges::any_of(players, [&](const auto& player) {
+            return player.get() != actor && player->relations.get(player->id, actor->id, d2d::rules::kRelationHostile) != 0;
+        });
         for (const auto& player : players)
             if (player->body && player->body->level == level)
                 view.bodies.push_back({ player->body->x, player->body->y, player->body->dir, player->body->gfx, player->id, std::max(player->character.character_class, 0),
                                         player->body->raised, player->body->raisers });
+        const auto roster_row = [&](const Player& player) {
+            if (&player == actor) return;
+            const Level* theirs = level_of(player);
+            // 0x7f's life % (FUN_0053cdf0's FUN_00621f20): stat 6's and the
+            // maximum's whole points, 0 with no whole maximum.
+            const auto& values = player.character.stats.values;
+            const auto most = values[d2d::d2s::kMaxLife] >> 8;
+            const int life = most != 0 ? int((values[d2d::d2s::kLife] >> 8) * 100 / most) : 0;
+            view.roster.push_back({ std::uint32_t(player.id), player.character.name, std::max(player.character.character_class, 0), int(player.character.stats.get(d2d::d2s::kLevel)),
+                                    player.party, same_party(player, *actor) && theirs ? theirs->id : 0, actor->relations.party_state(actor->id, player.id), life,
+                                    actor->relations.get(actor->id, player.id, 0xffff) });
+        };
+        for (const auto& player : players) roster_row(*player);
+        for (const Player* player : elsewhere) roster_row(*player);
+        view.party = actor->party;
         view.ghost = actor->ghost;
         view.all_dead = shared_screen() && !anyone_alive();
         if (level == fight.mon_level) {
-            // What's near the player (D2 sends the units of the rooms round
-            // each player). ponytail: a radius of 28 cells, not rooms; waits for
-            // networking (what a client is sent).
+            // The client's rooms: the near list of the player's room (unit
+            // +0x1b4, d2d_act5_rooms_near). As the player changes rooms,
+            // FUN_00537b50 sends the units of each room new to it
+            // (FUN_0053a8e0: 0x07, then FUN_00571f90 per unit in its list) and
+            // hides each room that left it (FUN_0053a9b0), so a client has a
+            // monster exactly while it stands in one of those rooms. A level
+            // with no rooms (a test's) shows them all. A room is any of the
+            // act's (FUN_005545c0), so a chaser that came over an outdoor edge
+            // (Fight::monsters_cross) and still stands in the level left is in
+            // that level's room, next door (Level::nearby).
+            const auto client_rooms = near_rooms(*game_data, *level, actor->player.x, actor->player.y);
+            const auto in_client_rooms = [&](const Monster& monster) {
+                if (level->rooms.empty()) return true;
+                const Level* holder = level;
+                int room = room_of(*level, monster.unit.x, monster.unit.y);
+                for (std::size_t next = 0; room < 0 && next < level->nearby.size(); ++next) {
+                    holder = level->nearby[next].level;
+                    room = room_of(*holder, float(monster.unit.x) - float(level->nearby[next].dx), float(monster.unit.y) - float(level->nearby[next].dy));
+                }
+                return room >= 0 && std::ranges::contains(client_rooms, std::pair<const Level*, int>{ holder, room });
+            };
             for (const auto& monster : fight.monsters)
-                if (!monster.gone && std::abs(monster.unit.x - actor->player.x) < 28 && std::abs(monster.unit.y - actor->player.y) < 28) {
+                if (!monster.gone && in_client_rooms(monster)) {
                     view.monsters.push_back(monster);
                     view.monsters.back().npc.colour = monster_colour(monster);
                 }
-            for (const auto& missile : fight.missiles) if (missile.info) view.missiles.push_back({ missile.info, missile.x, missile.y, missile.dir, missile.born, missile.sound, missile.anim_rate });
+            for (const auto& missile : fight.missiles)
+                if (missile.info && !missile.unseen)   // the server's alone (Blizzard's shards): the client shows its own
+                    view.missiles.push_back({ missile.info, missile.x, missile.y, missile.dir, missile.born, missile.sound, missile.anim_rate, missile.motion_z, missile.dies,
+                                              missile.client_seeded ? std::optional{ missile.client_seed } : std::nullopt, missile.motion, missile.light, missile.born });
         }
         if (actor->attack_mon >= 0 && std::size_t(actor->attack_mon) < fight.monsters.size()) view.attack = fight.monsters[std::size_t(actor->attack_mon)].id;
         view.attack_skill = actor->attack_skill;
@@ -167,31 +257,57 @@ auto World::view() const -> View {
             keys_of(*neighbour.level);
         }
         if (now < actor->boost.until) { view.boost = actor->boost.stats; view.boost_code = shrine_code(actor->boost.shrine); }
+        view.tome_counts = actor->tomes.entries;   // the S->C 0x22s the client has had (FUN_0045ddb0: each sets its entry's count)
+        if (now < actor->boost.until)
+            view.effects.push_back({ 1, shrine_code(actor->boost.shrine), actor->boost.instance, actor->boost.until - now, dismiss_effects && actor->boost.instance != 0 && dismissible_shrine_effect(shrine_code(actor->boost.shrine), actor->boost.stats) });
+        for (const auto& state : actor->self_states) {
+            if (now >= state.until) continue;
+            const auto* skill = game_data->skills.get(state.skill);
+            view.effects.push_back({ 0, state.skill, state.instance, state.until - now,
+                                     dismiss_effects && state.instance != 0 && skill && dismissible_self_effect(skill->name) });
+        }
         view.aura = actor->aura;
+        view.aura_states = states_over(actor->player.x, actor->player.y, actor->aura, *actor, nullptr, actor->ghost, 0);
         view.gold_lost = int(actor->gold_lost);
+        view.hand_status = actor->hand_status;
         for (const auto& state : actor->self_states) view.buffs.push_back(state.skill);
         view.day = day;
         view.den_cleared = den.state >= 4;
         view.diablo_red = terror.released && (lead().character.header.expansion() || !terror.dead);   // event 13 only in a classic game (LAB_005b5369)
         {   // FUN_00544190: a record's +0xe8 if it has one (Tools), else FUN_00543f90
-            // ponytail: worked out as the view's built, not sent as it changes;
-            // the send's skip for done quests (bits 0 / 15 without 13 / 14) reads as 0;
-            // waits for networking (deltas).
+            // The log as the client has it: what the join sent, then only what a 0x5d sent (the records'
+            // FUN_00544300 flag-1 sends, ev::QuestNews: rules::quest_log_sent_by_event), each through FUN_00544190's
+            // act test. The join's own sends (FUN_00546270: its FUN_0053d670 and FUN_00544520 are the 0x28 quest
+            // words and the 0x29 game flags, no log) are the first player's two +0xd4 sends (rules::join_log_sends);
+            // a later player's +0xd8s send to everyone as the World's. A done quest (bits 0 / 15 without 13 / 14)
+            // isn't sent (the records' per-player callbacks), so it reads as 0.
             const auto& quest_bits = actor->character.header.quests[std::size_t(std::clamp(actor->character.header.active_difficulty(), 0, 2))];
-            act1_log(view.quest_log, quest_bits);
-            act2_log(view.quest_log, quest_bits);
-            act3_log(view.quest_log, quest_bits);
-            act4_log(view.quest_log, quest_bits);
-            act5_log(view.quest_log, quest_bits);
-            for (int quest = 1; quest < int(view.quest_log.size()); ++quest) {
+            d2d::rules::QuestLogStates worked_out{};
+            act1_log(worked_out, quest_bits);
+            act2_log(worked_out, quest_bits);
+            act3_log(worked_out, quest_bits);
+            act4_log(worked_out, quest_bits);
+            act5_log(worked_out, quest_bits);
+            for (int quest = 1; quest < int(worked_out.size()); ++quest) {
                 const bool bit0 = d2d::rules::quest::bit(quest_bits, quest, 0) || d2d::rules::quest::bit(quest_bits, quest, 15);
-                if (bit0 && !d2d::rules::quest::bit(quest_bits, quest, 13) && !d2d::rules::quest::bit(quest_bits, quest, 14)) view.quest_log[std::size_t(quest)] = 0;
+                if (bit0 && !d2d::rules::quest::bit(quest_bits, quest, 13) && !d2d::rules::quest::bit(quest_bits, quest, 14)) worked_out[std::size_t(quest)] = 0;
             }
+            if (!std::exchange(actor->sent_log_joined, true)) {
+                actor->sent_log = actor->later_join ? d2d::rules::QuestLogStates{} : d2d::rules::join_log_sends(quest_bits, betrayal.open);
+                for (int quest = 1; quest < int(actor->sent_log.size()); ++quest)
+                    if (!d2d::rules::quest_log_send_in_act(quest, act())) actor->sent_log[std::size_t(quest)] = 0;
+            }
+            for (const auto& event : actor->events)
+                if (const auto* news = std::get_if<ev::QuestNews>(&event);
+                    news && news->quest > 0 && std::size_t(news->quest) < actor->sent_log.size() && d2d::rules::quest_log_send_in_act(news->quest, act()))
+                    actor->sent_log[std::size_t(news->quest)] = news->state >= 0 ? std::uint8_t(news->state) : worked_out[std::size_t(news->quest)];
+            view.quest_log = actor->sent_log;
             for (std::size_t quest = 1; quest < view.game_quests.size(); ++quest)
                 view.game_quests[quest] = std::uint16_t((game_quest_done(quest) ? 1 << 13 : 0)
                                                         | (closed_at_join[quest] ? 1 << 15 : 0));
         }
         view.den_left = std::max(den_left, 0);
+        view.arreat_left = rescue.left();
         {
             d2d::rules::StatSum sum{};
             (void)fight.player_fighter(nullptr, nullptr, nullptr, &sum);
@@ -211,15 +327,16 @@ auto World::view() const -> View {
     }
 
 auto World::save_header() -> d2d::d2s::Header {
-        stow_held(*game_data, actor->character.items, actor->held);                  // the item in hand goes back first
+        stow_held(*game_data, actor->character.header.cls, actor->character.items, actor->held);                  // the item in hand goes back first
         auto header = actor->character.header;
         if (header.right_skill == std::uint32_t(kResurrectSkill)) header.right_skill = actor->right_before;   // co-op's only: never in a save
         if (header.right_swap == std::uint32_t(kResurrectSkill)) header.right_swap = 0;
         header.level = std::uint8_t(std::clamp<std::int64_t>(actor->character.stats.get(d2d::d2s::kLevel), 1, 99));
-        header.last_played = std::uint32_t(std::time(nullptr));
+        header.last_played = std::uint32_t(std::uint64_t(std::time(nullptr)) & 0xffffffffu);   // the save's 32 bits
         header.map_id = game_data->map_seed;
         if (actor->character.appearance)   // the save's tints leave states out (FUN_0062c100's state loop sets no tint byte)
-            header.set_look(game_data->item_pieces.empty() || game_data->comp.empty() ? *actor->character.appearance : game_data->look_of(actor->character.items));
+            header.set_look(game_data->item_pieces.empty() || game_data->comp.empty() ? *actor->character.appearance
+                : game_data->look_of(actor->character.items, {}, d2d::compcode::LookTarget::save));
         return header;
     }
 
@@ -251,6 +368,9 @@ auto World::save_bytes(std::span<const std::byte> raw) -> std::expected<std::vec
         }
     }
 
+// The character to the CharacterStore: the save's header with what the
+// game changed (level, when last played, the gear's look), its stats and
+// items. "" when it's written, else why not.
 auto World::save() -> std::string {
         if (!characters) return "no character store";
         const auto header = save_header();

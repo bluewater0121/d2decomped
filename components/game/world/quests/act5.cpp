@@ -2,9 +2,12 @@
 // Act 5's quests at the World's quest hooks (world.hpp: World::actN_*;
 // rules/quests_act5.hpp, docs/research/re/quests-act5.md).
 #include "ai.hpp"
+#include "ai/units.hpp"
 #include "character.hpp"
 #include "gamedata.hpp"
+#include "level.hpp"
 #include "log.hpp"
+#include "npc.hpp"
 #include "world.hpp"
 #include <algorithm>
 #include <cmath>
@@ -16,6 +19,7 @@
 #include <level_ids.hpp>
 #include <missiles.hpp>
 #include <monsters.hpp>
+#include <object_ids.hpp>
 #include <quest_clock.hpp>
 #include <quests.hpp>
 #include <quests_act5.hpp>
@@ -23,11 +27,13 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include <vendor.hpp>
 
 namespace d2d::game {
 
 namespace {
 int subtile(float cells) { return int(std::floor(cells * 5)); }
+constexpr std::uint32_t kAnyaHomeStand = 20;   // FUN_005e6800: the first think's stand, frames (rules::npc_think)
 // FUN_00619790's list (room2 +8): the player's room is the dead one's or on
 // its near list.
 bool rooms_near(const GameData& game_data, const Level& where, float x, float y, float dead_x, float dead_y) {
@@ -54,8 +60,9 @@ auto World::act5_join() -> void {
         prison = {};
         prison.join(quests(), carries(d2d::rules::PrisonQuest::kPotionCode));
         betrayal = {};
-        betrayal.join(quests());
+        betrayal.join(quests(), has_waypoint(waypoint_index(*game_data, d2d::rules::level_ids::kHallsOfPain)));
         betrayal_log_in = 0;
+        anya_think_ms = 0;
         rite = {};
         rite.join(quests());
         statues_at = 0;
@@ -91,14 +98,14 @@ auto World::act5_chain() -> void {
         eve.opened(quests(), d2d::rules::level_ids::act_of(level->id) == 4);
     }
 
-auto World::act5_enter(const Level& from) -> void {
-        siege.enter(quests(), from.id, level->id);
-        rescue.enter(quests(), from.id, level->id);
-        prison.enter(quests(), from.id, level->id);
+auto World::act5_enter(const Level& from, const Level& into) -> void {
+        siege.enter(quests(), from.id, into.id);
+        rescue.enter(quests(), from.id, into.id, actor->id);
+        prison.enter(quests(), from.id, into.id);
         act5_hide();
-        betrayal.enter(quests(), from.id, level->id);
-        eve.enter(quests(), from.id, level->id);
-        rite.enter(quests(), from.id, level->id, int(actor->character.stats.get(d2d::d2s::kLevel)), actor->character.header.active_difficulty());
+        betrayal.enter(quests(), from.id, into.id);
+        eve.enter(quests(), from.id, into.id);
+        rite.enter(quests(), from.id, into.id, int(actor->character.stats.get(d2d::d2s::kLevel)), actor->character.header.active_difficulty());
     }
 
 auto World::act5_talk_closed(int hc_idx) -> void {
@@ -109,26 +116,28 @@ auto World::act5_talk_closed(int hc_idx) -> void {
         // Tyrael's talk closed, once (LAB_0058d870 -> FUN_0058d7d0): the last
         // portal (object 565) 5 subtiles east of each player in the Chamber.
         if (eve.talk_closed(hc_idx) && level->id == d2d::rules::EveQuest::kChamber && game_data->builder) {
-            auto rgn = d2d::rules::Rng{ fight.rng.next() };
             const auto [spot_x, spot_y] = level->nearest_free(actor->player.x + 1.f, actor->player.y);
-            add_object(*game_data, game_data->builder->objects, game_data->builder->obj_row, const_cast<Level&>(*level), d2d::rules::EveQuest::kLastPortal, subtile(spot_x), subtile(spot_y), rgn);
+            make_quest_object(*level, d2d::rules::EveQuest::kLastPortal, subtile(spot_x), subtile(spot_y));
             d2d::log::info("Eve of Destruction: Tyrael opens the way home");
         }
-        // Anya's red portal to Nihlathak's Temple (FUN_0058af90: FUN_0056d130,
-        // object 60 at her spot +10, +5 subtiles), its twin at the temple's
-        // portal spot.
-        if (betrayal.talk_closed(hc_idx)) {
-            const auto anya = std::ranges::find(level->npcs, d2d::rules::BetrayalQuest::kAnya, &Npc::hc_idx);
-            const Level* nihlathaks = game_data->level(d2d::rules::level_ids::kNihlathaksTemple);
-            if (anya == level->npcs.end() || !nihlathaks || nihlathaks->ds1.width() == 0) { d2d::log::warn("Betrayal of Harrogath: no Anya or no temple; her portal stays shut"); return; }
-            const auto [spot_x, spot_y] = level->nearest_free(anya->x + 10.f / 5, anya->y + 5.f / 5);
-            portal[kTemplePortal] = { level, spot_x, spot_y, now };
-            const auto [to_x, to_y] = nihlathaks->portal_spot.first >= 0 ? nihlathaks->nearest_free(nihlathaks->portal_spot.first, nihlathaks->portal_spot.second)
-                                                                    : nihlathaks->nearest_free(float(nihlathaks->ds1.width()) / 2, float(nihlathaks->ds1.height()) / 2);
-            portal[kTemplePortal + 1] = { nihlathaks, to_x, to_y, now };
-            cues.cue("object_townportal", now, spot_x, spot_y);
-            d2d::log::info("Betrayal of Harrogath: Anya opens the way to Nihlathak's Temple");
-        }
+        if (betrayal.talk_closed(hc_idx) && !anya_portal(now)) d2d::log::warn("Betrayal of Harrogath: no Anya or no temple; her portal stays shut");
+    }
+
+// Anya's red portal to Nihlathak's Temple (FUN_0058af90: FUN_0056d130,
+// object 60 at her spot +10, +5 subtiles), its twin at the temple's portal
+// spot. False when she isn't on this level or the temple didn't build.
+auto World::anya_portal(std::uint32_t now_ms) -> bool {
+        const auto anya = std::ranges::find(level->npcs, d2d::rules::BetrayalQuest::kAnya, &Npc::hc_idx);
+        const Level* nihlathaks = game_data->level(d2d::rules::level_ids::kNihlathaksTemple);
+        if (anya == level->npcs.end() || !nihlathaks || nihlathaks->ds1.width() == 0) return false;
+        const auto [spot_x, spot_y] = level->nearest_free(anya->x + 10.f / 5, anya->y + 5.f / 5);
+        portal[kTemplePortal] = { level, spot_x, spot_y, now_ms };
+        const auto [to_x, to_y] = nihlathaks->portal_spot.first >= 0 ? nihlathaks->nearest_free(nihlathaks->portal_spot.first, nihlathaks->portal_spot.second)
+                                                                : nihlathaks->nearest_free(float(nihlathaks->ds1.width()) / 2, float(nihlathaks->ds1.height()) / 2);
+        portal[kTemplePortal + 1] = { nihlathaks, to_x, to_y, now_ms };
+        cues.cue("object_townportal", now_ms, spot_x, spot_y);
+        d2d::log::info("Betrayal of Harrogath: Anya opens the way to Nihlathak's Temple");
+        return true;
     }
 
 auto World::act5_talk(std::vector<d2d::rules::QuestMsg>& out, int hc_idx) -> void {
@@ -136,7 +145,7 @@ auto World::act5_talk(std::vector<d2d::rules::QuestMsg>& out, int hc_idx) -> voi
         const bool potion = carries(d2d::rules::PrisonQuest::kPotionCode);
         std::ranges::copy(d2d::rules::Act5Opening::talk(actor->character.header.intros[std::size_t(diff)], hc_idx, actor->character.header.cls), std::back_inserter(out));
         std::ranges::copy(siege.talk(quests(), hc_idx), std::back_inserter(out));
-        std::ranges::copy(rescue.talk(quests(), hc_idx), std::back_inserter(out));
+        std::ranges::copy(rescue.talk(quests(), hc_idx, actor->id), std::back_inserter(out));
         std::ranges::copy(prison.talk(quests(), hc_idx, potion), std::back_inserter(out));
         std::ranges::copy(betrayal.talk(quests(), hc_idx), std::back_inserter(out));
         std::ranges::copy(rite.talk(quests(), hc_idx), std::back_inserter(out));
@@ -148,7 +157,7 @@ auto World::act5_said(int hc_idx, int message_string) -> void {
         if (d2d::rules::Act5Opening::said(actor->character.header.intros[std::size_t(diff)], hc_idx, message_string)) siege.malah_heard();
         if (siege.said(quests(), hc_idx, message_string)) act5_chain();
         // Rescue on Mount Arreat (FUN_00587b00): Qual-Kehk's runes, one by one (FUN_005466b0).
-        if (const auto heard = rescue.said(quests(), hc_idx, message_string); heard.runes || heard.chain) {
+        if (const auto heard = rescue.said(quests(), hc_idx, message_string, actor->id); heard.runes || heard.chain) {
             for (int rune = 0; rune < heard.runes; ++rune) give_item(d2d::rules::RescueQuest::kRunes[std::size_t(rune)], now);
             if (heard.runes) d2d::log::info("Rescue on Mount Arreat: Qual-Kehk's {} runes", heard.runes);
             if (heard.chain) act5_chain();
@@ -224,7 +233,8 @@ auto World::act5_kill(const Fight::Kill& kill, std::uint32_t now_ms) -> void {
                 const auto frames = velocity > 0 ? std::uint32_t((std::int64_t(apart) << 16) / (std::int64_t(velocity) << 4)) : 0u;
                 Missile missile{ &center->second, kill.x, kill.y, dx / length * speed, dy / length * speed, missile_facing(kill.x, kill.y, dx, dy), now_ms, now_ms + std::max<std::uint32_t>(frames, 1) * kTickMs, {} };
                 missile.visual_only = true; missile.owner = kill.id; missile.sub = &cloud->second;
-                missile.to = std::pair{ statue_at->x, statue_at->y };
+                missile.aim_at = std::pair{ statue_at->x, statue_at->y };
+                missile.seed = d2d::rules::Rng{ fight.spawning.game.next() };   // FUN_0058c8d0 -> FUN_0059fa30: a server missile's step
                 fight.missiles.push_back(std::move(missile));
             }
         }
@@ -239,14 +249,14 @@ auto World::act5_kill(const Fight::Kill& kill, std::uint32_t now_ms) -> void {
                 if (clvl + 1 < next.size()) exp = std::min(exp, next[clvl + 1] - next[clvl]);   // FUN_00611800 rows clvl+1 and clvl
                 else exp = 0;
                 const auto save_class = std::size_t(std::max(actor->character.character_class, 0));
-                if (exp > 0 && d2d::rules::gain_exp(stats, exp, next, game_data->class_gains[save_class]))
-                    actor->character.panel = panel_stats(*game_data, actor->character.header, actor->character.items, stats);
+                const auto before = stats;
+                if (exp > 0 && d2d::rules::gain_exp(stats, exp, next, game_data->class_gains[save_class], game_data->max_level))
+                    fight.levelled_up(before, now_ms);
                 d2d::log::info("Rite of Passage: +{} exp", exp);
             });
             // Object 561 where the last fell (FUN_00555230): OperateFn 69, their farewell.
             if (game_data->builder) {
-                auto rgn = d2d::rules::Rng{ fight.rng.next() };
-                add_object(*game_data, game_data->builder->objects, game_data->builder->obj_row, const_cast<Level&>(*level), d2d::rules::RiteQuest::kFarewell, subtile(kill.x), subtile(kill.y), rgn);
+                make_quest_object(*level, d2d::rules::RiteQuest::kFarewell, subtile(kill.x), subtile(kill.y));
             }
             act5_chain();
             d2d::log::info("Rite of Passage: the Ancients are dead");
@@ -262,14 +272,15 @@ auto World::act5_kill(const Fight::Kill& kill, std::uint32_t now_ms) -> void {
             eve.killed();
             const auto killer = std::ranges::find(players, kill.killer, [](const auto& player) { return player->id; });
             const bool first = killer != players.end() && !d2d::rules::quest::bit((*killer)->character.header.quests[std::size_t(std::clamp((*killer)->character.header.active_difficulty(), 0, 2))], d2d::rules::EveQuest::kQuest, 0);
-            // The passes (FUN_0058dea0, LAB_0058dd90, LAB_0058dde0): those in the
-            // Chamber; then, with one of them done, the party's in Act 5 bits 0 and
-            // 13 (FUN_0058dc60); then the rest bit 14.
+            // The passes (FUN_0058dea0, LAB_0058dd90, LAB_0058dde0): those whose OWN
+            // level is the Chamber (every player of the game, on any level); then each
+            // with bit 13 brings their party in Act 5, bits 0 and 13 (LAB_0058dd90 ->
+            // FUN_00540510 -> FUN_0058dc60); then the rest bit 14.
             int done_here = 0;
-            const bool in_chamber = level->id == d2d::rules::EveQuest::kChamber;
-            each_player([&](Player&) { if (in_chamber && d2d::rules::EveQuest::reward(quests(), true)) { open_act(5); ++done_here; } });
+            const auto in_chamber = [&](const Player& player) { return level_of(player)->id == d2d::rules::EveQuest::kChamber; };
+            each_in_game([&](Player& player, int) { if (in_chamber(player) && d2d::rules::EveQuest::reward(quests(), true)) { open_act(5); ++done_here; } });
             if (done_here > 0 && act() == 4) party_bits_all(d2d::rules::EveQuest::kQuest, { 0, 13 });
-            each_player([&](Player&) { if (!in_chamber || !d2d::rules::quest::bit(quests(), d2d::rules::EveQuest::kQuest, 13)) d2d::rules::EveQuest::reward(quests(), false); });
+            each_in_game([&](Player& player, int) { if (!in_chamber(player) || !d2d::rules::quest::bit(quests(), d2d::rules::EveQuest::kQuest, 13)) d2d::rules::EveQuest::reward(quests(), false); });
             if (first) {
                 const int diff = std::clamp(actor->character.header.active_difficulty(), 0, 2);
                 for (int pile = 0; pile < done_here; ++pile) {
@@ -426,9 +437,7 @@ auto World::prison_update(std::uint32_t now_ms) -> void {
         if (const auto river = marker(d2d::rules::PrisonQuest::kRiverMarker); river != level->npcs.end() && prison.open && !prison.fana_made && room_up(*river)) {
             if (!fana_at) fana_at = now_ms + d2d::rules::PrisonQuest::kFanaFrames * kTickMs;
             else if (now_ms >= fana_at && game_data->builder) {
-                auto rgn = d2d::rules::Rng{ fight.rng.next() };
-                add_object(*game_data, game_data->builder->objects, game_data->builder->obj_row, const_cast<Level&>(*level), d2d::rules::PrisonQuest::kFana,
-                           subtile(river->x), subtile(river->y), rgn);
+                make_quest_object(*level, d2d::rules::PrisonQuest::kFana, subtile(river->x), subtile(river->y));
                 fana = { level, int(level->npcs.size()) - 1 };
                 prison.fana_made = true; fana_at = 0;
                 prison.fana_seen();
@@ -527,7 +536,8 @@ auto World::eve_update(std::uint32_t now_ms) -> void {
             }
             if (std::exchange(monster.baal_leaves, false)) {
                 born.push_back(make_monster(*game_data, int(game_data->mon_bin[std::size_t(d2d::rules::EveQuest::kBaalStairs)]), monster.unit.x, monster.unit.y, fight.rng,
-                                            actor->character.header.active_difficulty(), true, int(players.size()), level->id));
+                                            actor->character.header.active_difficulty(), true, fight.game_players(), level->id,
+                                            d2d::rules::Rng{ fight.spawning.game.next() }, fight.spawning.region(level->id)));
                 monster.gone = true;
                 d2d::log::info("Eve of Destruction: Baal leaves his throne");
             }
@@ -564,10 +574,10 @@ auto World::act5_operate(int npc_index, std::uint32_t now_ms) -> bool {
             }
             return true;
         }
-        // The Throne's portal (563, OperateFn 70, FUN_0058e6a0): with Baal gone
-        // in, to the Chamber (FUN_0053aec0(0x84, 11): its town-portal tile);
-        // elsewhere back to the Throne.
-        if (object.object_id == d2d::rules::EveQuest::kChamberPortal) {
+        // Baal's portals (563 / 569, OperateFn 70, FUN_0058e6a0): on the Throne,
+        // with Baal gone in, to the Chamber (FUN_0053aec0(0x84, 11): its
+        // town-portal tile); elsewhere back to the Throne.
+        if (object.operate_fn == d2d::rules::operate_fn::kBaalsPortal) {
             const bool on_throne = level->id == d2d::rules::EveQuest::kThrone;
             if (on_throne && !eve.baal_in) return true;
             const Level* dest = game_data->level(on_throne ? d2d::rules::EveQuest::kChamber : d2d::rules::EveQuest::kThrone);
@@ -617,7 +627,11 @@ auto World::act5_operate(int npc_index, std::uint32_t now_ms) -> bool {
         }
         if (object.object_id != d2d::rules::PrisonQuest::kFana) return false;
         if (hosted_quests) return true;
-        if (prison.thaw(quests(), carries(d2d::rules::PrisonQuest::kPotionCode))) {
+        const bool potion = carries(d2d::rules::PrisonQuest::kPotionCode);
+        // Without the potion she speaks her 20131 to the clicker (0x58abfb: FUN_005456a0, S->C 0x27, as the
+        // Moldy Tome's), the speech box that sends the player to Malah.
+        if (!potion) actor->events.push_back(ev::Speech{ npc_index, d2d::rules::PrisonQuest::kNoPotion });
+        if (prison.thaw(quests(), potion)) {
             take_carried(d2d::rules::PrisonQuest::kPotionCode);
             // LAB_00589aa0 (FUN_005537d0): the rest, bit 14.
             each_player([&](Player&) {
@@ -640,18 +654,38 @@ auto World::act5_quest_step() -> void {
     }
 
 auto World::act5_update(std::uint32_t now_ms) -> void {
+        // Nihlathak's think's quest step (FUN_0058bc40): any of his units that thought since.
+        for (auto& monster : fight.monsters)
+            if (std::exchange(monster.quest_think, false) && !hosted_quests) betrayal.nihlathak_think();
         if (hosted_quests) return;
+        // Anya's think (Npc AI FUN_005e7130, class 0x200 at 0x5e72a8 -> FUN_0058bc80,
+        // EDX her unit): a portal to try again from the join, in act 5, her portal
+        // again; data +0x89 cleared once made (+0x88 not looked at). Her first think
+        // (2 frames after her room comes up: file_first_think) only homes her and
+        // stands 20 (FUN_005e6800), so the try comes at her second; d2d runs no
+        // think for her (no path), so World times it from that first one.
+        if (betrayal.try_portal_again(d2d::rules::level_ids::act_of(level->id))) {
+            const auto anya = std::ranges::find(level->npcs, d2d::rules::BetrayalQuest::kAnya, &Npc::hc_idx);
+            const auto index = std::size_t(anya - level->npcs.begin());
+            if (anya != level->npcs.end() && index < npc_states.size() && npc_states[index].filed && anya_think_ms == 0)
+                anya_think_ms = npc_states[index].wait_until + kAnyaHomeStand * kTickMs;
+            if (anya == level->npcs.end()) anya_think_ms = 0;
+            if (anya_think_ms != 0 && now_ms >= anya_think_ms && anya_portal(now_ms)) betrayal.portal_again = false;
+        }
         rescue_update(now_ms);
         prison_update(now_ms);
         rite_update(now_ms);
         eve_update(now_ms);
-        // A log moved with flag 1 (FUN_00544300): sent again (S->C 0x5d) to a
-        // player it's for (act5_detail::told).
-        for (auto [news, quest] : { std::pair{ &siege.news, d2d::rules::SiegeQuest::kQuest }, { &rescue.news, d2d::rules::RescueQuest::kQuest },
-                                    { &prison.news, d2d::rules::PrisonQuest::kQuest }, { &betrayal.news, d2d::rules::BetrayalQuest::kQuest } })
-            if (std::exchange(*news, false) && d2d::rules::act5_detail::told(quests(), quest)) actor->events.push_back(ev::QuestNews{ quest });
-        if (std::exchange(eve.news, false) && d2d::rules::act5_detail::told(quests(), d2d::rules::EveQuest::kQuest)) actor->events.push_back(ev::QuestNews{ d2d::rules::EveQuest::kQuest });
-        if (std::exchange(rite.news, false) && d2d::rules::act5_detail::told(quests(), d2d::rules::RiteQuest::kQuest)) actor->events.push_back(ev::QuestNews{ d2d::rules::RiteQuest::kQuest });
+        // A log moved with flag 1 (FUN_00544300): sent again (S->C 0x5d) to each player its record's callback
+        // passes (FUN_00586c80, FUN_005879d0, FUN_00588eb0, FUN_0058aea0, FUN_0058be20, FUN_0058d770).
+        for (auto [news, quest, log] : { std::tuple{ &siege.news, d2d::rules::SiegeQuest::kQuest, &siege.log }, std::tuple{ &rescue.news, d2d::rules::RescueQuest::kQuest, &rescue.log },
+                                    std::tuple{ &prison.news, d2d::rules::PrisonQuest::kQuest, &prison.log }, std::tuple{ &betrayal.news, d2d::rules::BetrayalQuest::kQuest, &betrayal.log },
+                                    std::tuple{ &rite.news, d2d::rules::RiteQuest::kQuest, &rite.log }, std::tuple{ &eve.news, d2d::rules::EveQuest::kQuest, &eve.log } })
+            if (std::exchange(*news, false))
+                for (auto& player : players) {
+                    const auto difficulty = std::size_t(std::clamp(player->character.header.active_difficulty(), 0, 2));
+                    if (d2d::rules::quest_log_goes_to(player->character.header.quests[difficulty], quest)) player->events.push_back(ev::QuestNews{ quest, *log });
+                }
     }
 
 }  // namespace d2d::game

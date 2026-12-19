@@ -101,12 +101,14 @@ CINEMATICS and EXIT are the classic ones (indices 0xd to 0xf) in both
 0x7090a0    6  264  433  ...  WideButton    OTHER MULTIPLAYER (was y=333)
 ```
 
-The records after them aren't the title's (which screens add them is
-not traced):
+The records after them aren't the title's. The Change Password screen
+(frontend-mainmenus.md) adds 0x15, 0x16, 0x18, 0x19 (field backgrounds)
+and 0x1a, 0x1b, 0x1d, 0x1e (their labels); which screens add the rest is
+not traced:
 
 ```
-0x709100..1c0  2 (five text-label boxes at x=319, w=169, h=26)
-0x7091f0..2b0  4 (five clickable rects, w=300, h=32)
+0x709100..1c0  2 (five field backgrounds at x=319, w=169, h=26)
+0x7091f0..2b0  4 (five text boxes, w=300, h=32: field labels)
 0x709370..3a0  1 (two hotspot markers)
 0x7093d0..    6 (cinema/credits sub-menu buttons)
 0x709520..640  4 (char-select silhouette rects, off-screen y=615)
@@ -131,7 +133,7 @@ In order:
 2. `FUN_0043c4f0`: tear down the last screen (`FUN_0042f480`), add records
    8, 6, 7 (TitleScreen and the two logo halves; record 5, the static
    `Diablo2.dc6`, isn't added), the palette (`FUN_0042f2e0`), and
-   `FUN_00432ef0` (in language 9 it moves 16 records of other screens).
+   `FUN_00432ef0` (the [language 9 positions](#language-9-positions)).
 3. With the expansion (`FUN_00408f20`): 0x12 (gateway, kept at
    `0x7795ac`), `FUN_00431af0`, 0x11 (BATTLE.NET), 0x13 (OTHER
    MULTIPLAYER), 0x10 (SINGLE PLAYER). Without: 0xa, 0xb (gateway,
@@ -146,6 +148,10 @@ In order:
    0x47 follows. `FUN_004fcff0(record, text, 0)` sets it.
 6. With `FUN_00514d80` (`DAT_008817c0`) nonzero, `FUN_005148f0(1)` turns
    the frontend playlist on (sound.md "Frontend music").
+
+`tools/emu/title_screen.py` reruns both record-selection branches and the
+version formatting with the surrounding callees hooked, and reads record
+0x115 directly.
 
 `FUN_00431af0` writes the gateway's label: the current gateway's name
 (the client's +0x98, `BNGatewayAccess::Name`) put in a TBL string
@@ -164,10 +170,9 @@ The buttons' handlers (record +0x20, read from the table):
 | 0xe | CINEMATICS | `FUN_00431600` |
 | 0xf | EXIT DIABLO II | `0x431c30`: `0x7795e8` = 0, `FUN_00515f50(0xb4)`, `FUN_004f9190` |
 
-d2d (`title_ui`, apps/d2d/frontend.cpp) has the seven LoD buttons, with
-the LoD positions with or without the expansion. It doesn't draw the
-0x115 version text. Its SINGLE PLAYER opens character select even when
-the save folder has no `.d2s`.
+d2d (`title_ui`, apps/d2d/frontend/frontend.cpp) uses the matching classic or LoD
+four-button positions, draws record 0x115's version text, and sends SINGLE
+PLAYER to character creation when the filtered save list is empty.
 
 ## Button labels (`FUN_00500db0`, `FUN_00500c50`)
 
@@ -236,7 +241,7 @@ BATTLE.NET, OTHER MULTIPLAYER and EXIT follow the 0x23 row, and CREDITS
 and CINEMATICS the 0x19 row, at their own bottoms.
 
 d2d draws every frontend button's label this way (`draw_button_label`,
-apps/d2d/frontend.cpp, with `button_label_spot` in
+apps/d2d/frontend/frontend.cpp, with `button_label_spot` in
 components/font/button_label.hpp). It used to draw them in Font16, whose
 capitals in the Sky palette are mostly index 31 (196, 196, 196) where
 FontExocet10's are mostly index 15 (12, 12, 8) with 29, 31 and 32, and
@@ -264,6 +269,26 @@ Working hypothesis after cross-checking the sprite dimensions:
   y=568..603 (off-screen) and overlapped BATTLE.NET (y=366, h=35) with
   GATEWAY (y=391, h=25). Bottom-left stacks them flush. d2d converts with
   `rec_top()` in apps/d2d/main.cpp. The label sits as "Button labels" says.
+
+## Language 9 positions
+
+`FUN_00432ef0` changes the bottom Y field at record offset `+8` only
+when `FUN_00525150` returns 9. The original does not move the adjacent
+buttons, checkboxes, or name edit control. Run `tools/emu/language.py`
+to verify the changed record pool for every language id.
+
+| Records | Original Y → language 9 Y | Screen or caller |
+|---|---|---|
+| 0x1a, 0x1b, 0x1c | 340→334, 394→388, 448→442 | Account fields (0x1a and 0x1b in `FUN_00432100` and `FUN_00435330`) |
+| 0x1f, 0x20 | 260→240, 350→344 | Change Password and Battle.net login |
+| 0x51, 0x5f | 173→155, 173→156 | Create Account and Please Read |
+| 0xbd, 0xca | 581→575, 561→555 | Character creation Hardcore labels, both assigned string 0x1406 |
+| 0xbf, 0xc1, 0xc3, 0xd3 | 561→555, 581→575, 601→595, 561→555 | Character creation alternate and ladder records |
+| 0xc9 | 512→506 | Character Name prompt, string 0x1405 |
+| 0x103, 0x10c | 76→70, 250→238 | TCP/IP heading and join prompt |
+
+d2d applies the stock shifts to its Character Name and Hardcore
+labels and to the TCP/IP heading and join prompt.
 
 ## Follow-ups
 

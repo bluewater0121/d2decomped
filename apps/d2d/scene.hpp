@@ -3,8 +3,11 @@
 #pragma once
 
 #include "common.hpp"
+#include "input/keyconfig.hpp"
 
+#include <blend.hpp>
 #include <cof.hpp>
+#include <colour_text.hpp>
 #include <compcode.hpp>
 #include <d2s.hpp>
 #include <d2s_items.hpp>
@@ -19,14 +22,15 @@
 #include <cstdint>
 #include <exception>
 #include <map>
+#include <atomic>
 #include <functional>
 #include <memory>
-#include <atomic>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace d2d::client {
@@ -38,6 +42,11 @@ d2d::dcc::Sprite dc6_as_dcc(std::span<const std::byte> bytes);
 // palettes. The frontend's come from FUN_0042e6d0 (main-menu loader) —
 // see docs/research/re/frontend-menu-table.md.
 struct Scene : GameData {
+    Scene() = default;
+    // load_scene builds one in place from the tables (emplace): a constructor,
+    // as Coverity's front end can't parse aggregate init through construct_at.
+    explicit Scene(GameData&& tables) : GameData(std::move(tables)) {}
+    keys::Table default_keys = keys::defaults();
     d2d::palette::Palette pal;                // Sky — title/credits palette
     d2d::palette::Palette charselect_pal;     // fechar — char-select/create palette
     d2d::palette::Pl2     sky_pl2;            // Sky PL2 (title logo additive)
@@ -51,6 +60,7 @@ struct Scene : GameData {
     d2d::dc6::Sprite      btn_narrow;         // NarrowButtonBlank
     d2d::dc6::Sprite      btn_short;          // ShortButtonBlank
     d2d::dc6::Sprite      credits_bg;         // creditsbckgexpand.dc6 (or classic fallback)
+    bool                   title_expansion = true; // FUN_004336c0 chooses title records 0x10..0x13 when true
     // Character-creation screen (loaded by FUN_004326f0). SP button hops here.
     d2d::dc6::Sprite      charcreate_bg;      // charactercreationscreenEXP.dc6
     d2d::dc6::Sprite      fire;               // fire.DC6 — campfire between the classes
@@ -79,6 +89,7 @@ struct Scene : GameData {
     d2d::font::Font       font_exocet10;      // FontExocet10 (font id 9): labels on buttons 0x23 high and up
     d2d::font::Font       font_ridiculous;    // FontRidiculous (font id 10): labels on lower buttons
     d2d::dc6::Sprite      cursor;             // CURSOR\ohand.dc6 — D2's gauntlet, 8 frames
+    std::array<d2d::dc6::Sprite, 6> cursor_rows;   // CURSOR\<kCursorRows[i].name> for rows 0..5 (Gaunt .. protate), CursorAnim's
     d2d::dc6::Sprite      cursor_buysell;     // CURSOR\buysell.dc6 — the item-use cursors (frame 0 identify)
     // Character composites (in-game player, char-select portraits). The
     // COF names the body-part layers and their per-frame draw order; each
@@ -183,12 +194,15 @@ struct Scene : GameData {
     // our left-to-right visual order (barb/necro/pally/ama/sorc/druid/assn)
     // to match Scene::class positions.
     mutable std::array<std::array<d2d::dc6::Sprite, 5>, 7> class_anims;   // through hero_anims(): loaded when shown
+    // Each state's overlay, drawn over its frame (rules::kClassAnims); none: no frames.
+    mutable std::array<std::array<d2d::dc6::Sprite, 5>, 7> class_overlays;
     [[nodiscard]] const std::array<std::array<d2d::dc6::Sprite, 5>, 7>& hero_anims() const;
+    [[nodiscard]] const std::array<std::array<d2d::dc6::Sprite, 5>, 7>& hero_overlays() const;
     void drop_hero_anims() const;
     d2d::font::Font       font;
     d2d::font::Font       font_small;         // font8 — long panel values
     d2d::font::Font       font_tiny;          // font6 — panel labels
-    // Credits.txt / ExpansionCredits.txt parsed to plain Latin-1 lines.
+    // Credits.txt / ExpansionCredits.txt parsed to UTF-8 lines.
     // A '*' prefix on a line marks a section header in D2's format.
     std::vector<std::string> credits;
     // Character saves from <user dir>/save/*.d2s, most recently played first,
@@ -239,6 +253,8 @@ struct Scene : GameData {
     d2d::dc6::Sprite inv_panel;                       // PANEL\invchar6.dc6
     d2d::dc6::Sprite inv_tab;                         // PANEL\invchar6Tab.dc6: weapon switch set II's tabs
     d2d::dc6::Sprite border_frame;                    // PANEL\800BorderFrame.dc6: frames 0..4 round a left panel, 5..9 a right one
+    d2d::dc6::Sprite loading_screen;                  // the act's loading screen (FUN_00456550: Loading\Loadingscreen, a local LoadingScreen)
+    std::optional<d2d::palette::Palette> loading_pal; // and its palette (FUN_00454740: Palette\Loading\pal.dat), when read
     // A level's "entering" art (FUN_00455510): data\local\UI\ENG\ACT<n> (or EXPANSION past level 108)
     // \<Levels.txt EntryFile>, by level Id; the Den's A1Q1 / the Tower's A1Q5 while that quest's open (0x70f860).
     std::unordered_map<std::string, d2d::dc6::Sprite> entry_art;   // by path
@@ -248,6 +264,8 @@ struct Scene : GameData {
     // Char panel stat buttons (docs/research/re/char-panel.md): PANEL\level
     // (frame 1 pressed) on PANEL\levelsocket, the PANEL\skillpoints box.
     d2d::dc6::Sprite level_button, level_socket, points_box;
+    d2d::dc6::Sprite duro_icon;   // PANEL\DuroIcon: the worn items' durability alerts (0x7bef60, rules::durability_icons)
+    d2d::dc6::Sprite ammo_icon;   // PANEL\Invwarn: the hands' ammunition alerts (0x7bef24, rules::ammo_icons)
     // Skill tree (docs/research/re/skill-tree.md): SPELLS\skltree_<c>_back
     // (frames 0..3 the panel, 4t..4t+3 tab t on top) and <Cl>Skillicon.
     std::array<d2d::dc6::Sprite, 7> skill_tree_bg, skill_icons;   // by d2s class
@@ -268,11 +286,15 @@ struct Scene : GameData {
     // it as the player changes act.
     d2d::palette::Palette                    act_pal;
     std::array<d2d::palette::Palette, 32>    act_lit;   // act_pal at each light level (PL2 +0x400)
+    // The act PL2's blend tables and their Blender, installed while it's the act's (FUN_004fb1e0).
+    std::shared_ptr<const d2d::palette::Pl2> act_pl2;
+    std::shared_ptr<d2d::palette::Blender>   act_blender;
     d2d::palette::Palette act_text_red;              // act_pal through PL2's text colour 1 shift (the last 13 x 256: FUN_004f64b0's colour)
     d2d::palette::Palette act_text_blue;             // ... and its text colour 3 (blue): a hovered list row, a mode-1 menu line
     d2d::palette::Palette act_text_grey;             // text colour 5 (grey): a skill icon that cannot take a point (FUN_004abf60)
+    // act_pal as each colour code draws (Pl2::colour_palette), index colour - tbl::kLowestColour.
+    std::array<d2d::palette::Palette, d2d::tbl::kHighestColour - d2d::tbl::kLowestColour + 1> act_colours;
     int                                      palette_act = -1;   // the act act_pal is (0-based)
-    d2d::dc6::Sprite focus16;                          // UI\CURSOR\focus16: menu hover marks
     d2d::font::Font  font_formal10;                    // FontFormal10 (font id 4): skill levels from 10 up
     d2d::font::Font  font_formal11;                    // FontFormal11: NPC speech (font id 8)
     d2d::font::Font  font_chat;                        // FontInGameChat (font id 0xd): chat lines
@@ -280,12 +302,13 @@ struct Scene : GameData {
     d2d::dc6::Sprite you_died, you_died_inst;          // UI\ENG\youdiedhardcore, youdiedinst (FUN_00453100)
     // The game menu and the mini-panel (docs/research/re/menu.md): the menus'
     // text images by name (UI\ENG\<name>), the slider (Widgets\OptBar,
-    // OptBarC, OptSkull), CURSOR\pentspin, PANEL\menubutton, minipanel_s
-    // and minipanelbtn.
+    // OptBarC, OptSkull), CURSOR\pentspin, PANEL\menubutton, minipanel_s,
+    // minipanel (the wide bar of a multiplayer game) and minipanelbtn.
     std::unordered_map<std::string, d2d::dc6::Sprite> menu_text;
-    d2d::dc6::Sprite pentspin, opt_bar, opt_bar_c, opt_skull, menu_button, minipanel, minipanel_btn;
-    d2d::dc6::Sprite boxpieces, textslid;   // Configure Controls: UI\menu\boxpieces (its frame), textslid (its scroll bar)
+    d2d::dc6::Sprite pentspin, opt_bar, opt_bar_c, opt_skull, menu_button, minipanel, minipanel_wide, minipanel_btn;
+    d2d::dc6::Sprite boxpieces, textslid;   // UI\menu\boxpieces (a menu box's frame, FUN_00452e50), textslid (a scroll bar)
     d2d::dc6::Sprite help_border, help_white_bullet, help_yellow_bullet;   // the Help screen: UI\Menu\800helpborder, helpwhitebullet, helpyellowbullet
+    d2d::dc6::Sprite scroll, scroll_symbols, scroll_glow;   // the Scroll of Inifuss read: UI\MENU\scroin, scroin2 (the stones' symbols), scroin3 (their glow)
     // The Hireling screen (FUN_004868b0): PANEL\NPCInv, the empty slots' inv_armor, inv_helm_glove, inv_weapons.
     d2d::dc6::Sprite npc_inv, inv_armor, inv_helm_glove, inv_weapons;
     d2d::dc6::Sprite party_panel, party_buttons, party_boxes, party_bar;   // the Party screen: UI\Menu\party, partybuttons, partyboxes, partybar
@@ -300,6 +323,7 @@ struct Scene : GameData {
     d2d::dc6::Sprite gold_coin;                                   // PANEL\goldcoinbtn
     d2d::dc6::Sprite gold_dialog, spinner;                       // MENU\dialogbackground, MENU\spinner (the gold box)
     d2d::dc6::Sprite use_item_panel;                              // MENU\upgrade: an NPC service's item panel (0x7c5494, FUN_004bf9d0)
+    d2d::dc6::Sprite horadric_panel;                              // MENU\horadricback: the orifice's (kind 0, 0x7c5498)
     d2d::dc6::Sprite gem_socket;                                  // PANEL\GemSocket (0x7bef14)
     d2d::dc6::Sprite wp_bg, wp_icons;
     std::array<d2d::dc6::Sprite, 2> wp_tabs;                      // [expansion]: waygatetabs / expwaygatetabs
@@ -324,6 +348,10 @@ struct Scene : GameData {
     [[nodiscard]] const PlayerAnim* npc_anim_if_loaded(const Npc& npc, std::string_view mode) const;   // null: not read yet   // by root/code/mode/components
     const PlayerAnim& npc_anim(const Npc& npc, std::string_view mode) const;
     const PlayerAnim& composite(int d2s_class, int mode, const Appearance& gfx) const;
+    // A player holding a disguise state with a monster's look (a Druid's
+    // wolf or bear): that monster's animation for player mode `mode`; null
+    // with no such state (GameData::disguise_of).
+    const PlayerAnim* disguise_anim(std::span<const std::string_view> held, int mode) const;
     // D2D_ANIM_LOG=<file>: each animation's first draw ("chars AMA1HTH",
     // "monsters FANUHTH", "missiles firebolt", ...) is appended to it, for
     // tools/anim_coverage.py. Nothing is written when it isn't set.

@@ -6,6 +6,8 @@ hit on PRs #15-#97, and the patterns behind most of their review comments.
     tools/presubmit.py                  # everything: lint, strict build, clang-tidy, ctest
     tools/presubmit.py --quick          # lint, review checks, and GCC + clang-tidy on the changed
                                         # files when an earlier build left compile_commands.json
+                                        # (GCC: an incremental build when it has the flags;
+                                        # clang-tidy: one TU per changed header)
     tools/presubmit.py --docker         # CI's tools/validate-linux.sh in place of the local build
     tools/presubmit.py --base REF       # diff base (default: upstream/main, else origin/main)
     tools/presubmit.py --build DIR      # build dir (default: build-presubmit)
@@ -377,11 +379,44 @@ def find_gcc():
     return None
 
 
-def select_units(tree, build, sources):
-    """The translation units that compile the changed files (tools/tidy-pr-select.py)."""
+def build_has_ci_flags(build):
+    """True when `build` compiles with GCC and CI_FLAGS' warnings (CMake's D2D_MSVC_PROXY_WARNINGS, on
+    for GCC): then the build's own compile reports what check_gcc would, for what it rebuilds."""
+    try:
+        entries = json.loads((build / "compile_commands.json").read_text())
+    except (OSError, ValueError):
+        return False
+    entry = next((entry for entry in entries if "/_deps/" not in entry["file"] and entry["file"].endswith(".cpp")), None)
+    if not entry:
+        return False
+    args = entry.get("arguments") or shlex.split(entry["command"])
+    if not {"-Wshadow", "-Wconversion"} <= set(args):
+        return False
+    version = subprocess.run([args[0], "--version"], capture_output=True, text=True, check=False).stdout
+    return "Free Software Foundation" in version
+
+
+def check_gcc_build(build):
+    """An incremental build of `build` (its GCC has CI_FLAGS' warnings): ninja recompiles only what
+    changed since the last build, and its errors are check_gcc's."""
+    run = subprocess.run(["cmake", "--build", str(build), "--", "-k", "0", "-j", str(build_jobs())],
+                         capture_output=True, text=True, check=False)
+    errors = sorted(set(re.findall(r"^\S+:\d+:\d+: (?:fatal )?error: .*$", run.stdout + run.stderr, re.M)))
+    if run.returncode and not errors:
+        errors = re.findall(r"^FAILED: .*$", run.stdout, re.M) or [f"cmake --build {build} exited {run.returncode}"]
+    report("FAIL" if errors else "ok", "gcc", "\n      ".join(errors[:15]) if errors else
+           f"the build's own GCC ({CI_FLAGS}), incremental: {build.name}")
+
+
+def select_units(tree, build, sources, base=None, transitive=False, lean=False):
+    """The translation units to check for the changed files (tools/tidy-pr-select.py): for
+    clang-tidy its pick (a header's own includers; one TU for a comment-only header, against
+    `base`, or for any header with `lean`), for GCC's warnings every TU that reaches a changed
+    file (`transitive`)."""
     # tidy-pr-select reads changed.txt from its cwd: run it in the build dir, not the worktree
     (build / "changed.txt").write_text("".join(f"{tree / path}\n" for path in sources))
-    select = subprocess.run([sys.executable, str(tree / "tools/tidy-pr-select.py")], cwd=build, capture_output=True,
+    flags = (["--transitive"] if transitive else []) + (["--lean"] if lean else []) + (["--base", base] if base else [])
+    select = subprocess.run([sys.executable, str(tree / "tools/tidy-pr-select.py"), *flags], cwd=build, capture_output=True,
                             text=True, env={**os.environ, "BUILD_DIR": str(build)}, check=False)
     return select.stdout.split() if select.returncode == 0 and select.stdout.strip() else \
         [str(tree / path) for path in sources if path.endswith(".cpp")]
@@ -428,14 +463,21 @@ def check_tidy(tree, build, units, numbers, changed):
     if not clang_tidy:
         report("WARN", "clang-tidy", "not installed (brew install llvm)")
         return
+    finding = re.compile(r"^(\S+?):(\d+):\d+: (?:warning|error): (.*)$", re.M)
     def tidy(unit):
-        return subprocess.run([clang_tidy, "-p", str(build), "--quiet", "--extra-arg=-Wno-unknown-warning-option", unit],
-                              capture_output=True, text=True, check=False).stdout
+        # a clean result for the same input is skipped (tools/tidy-cache.py, ~/.cache/d2d-tidy)
+        run = subprocess.run([sys.executable, str(tree / "tools" / "tidy-cache.py"), "--clang-tidy", clang_tidy, "-p", str(build),
+                              "--quiet", "--extra-arg=-Wno-unknown-warning-option", unit],
+                             capture_output=True, text=True, check=False)
+        # a failure with no finding is the run's own (no config, a load error, the wrapper): not a pass
+        broken = run.returncode != 0 and not finding.search(run.stdout)
+        return run.stdout, f"{os.path.relpath(unit, tree)}: clang-tidy exited {run.returncode}: {run.stderr.strip()[:200]}" if broken else ""
     mine, elsewhere = [], 0
     with concurrent.futures.ThreadPoolExecutor(build_jobs()) as pool:   # CI: xargs -P 4; capped by memory
-        outputs = list(pool.map(tidy, units))
-    for output in outputs:
-        for hit in re.finditer(r"^(\S+?):(\d+):\d+: (?:warning|error): (.*)$", output, re.M):
+        results = list(pool.map(tidy, units))
+    mine.extend(failure for _, failure in results if failure)
+    for output, _ in results:
+        for hit in finding.finditer(output):
             path = os.path.relpath(hit.group(1), tree)
             # an include the branch dropped shows on old lines: any include-cleaner hit in a changed file
             if int(hit.group(2)) in numbers.get(path, set()) or (path in changed and "misc-include-cleaner" in hit.group(3)):
@@ -447,7 +489,7 @@ def check_tidy(tree, build, units, numbers, changed):
            f"{len(units)} TUs ({elsewhere} findings on lines this branch didn't add; CI's older tidy may not flag them)")
 
 
-def check_cpp(tree, changed, numbers, build, quick, docker):
+def check_cpp(tree, changed, numbers, build, quick, docker, base=None):
     sources = [path for path in changed if path.endswith((".cpp", ".hpp")) and (tree / path).is_file()]
     if quick:
         report("WARN", "build", "skipped (--quick): no build or ctest")
@@ -459,9 +501,12 @@ def check_cpp(tree, changed, numbers, build, quick, docker):
                 # configured yet (a new test) would pass unchecked
                 report("FAIL", "compile commands", f"{known.name}/compile_commands.json lacks {', '.join(stale[:8])}: "
                        f"run `cmake --build {os.path.relpath(known, tree)}` (or a full tools/presubmit.py) first")
-            units = select_units(tree, known, sources)
-            check_gcc(known, units)
-            check_tidy(tree, known, units, numbers, set(changed))
+            if build_has_ci_flags(known):
+                check_gcc_build(known)
+            else:
+                check_gcc(known, select_units(tree, known, sources, transitive=True))
+            # one TU per changed header: --quick reports only what shows on the branch's own lines
+            check_tidy(tree, known, select_units(tree, known, sources, base, lean=True), numbers, set(changed))
         elif sources:
             report("WARN", "gcc", "no compile_commands.json yet: one full tools/presubmit.py run makes it")
         return False
@@ -512,9 +557,9 @@ def check_cpp(tree, changed, numbers, build, quick, docker):
     report("ok", "strict-build", CI_FLAGS)
     if not sources:
         return True
-    units = select_units(tree, build, sources)
-    check_gcc(build, units)
-    check_tidy(tree, build, units, numbers, set(changed))
+    if not build_has_ci_flags(build):                 # a GCC strict build already compiled every TU with CI_FLAGS
+        check_gcc(build, select_units(tree, build, sources, transitive=True))
+    check_tidy(tree, build, select_units(tree, build, sources, base), numbers, set(changed))
     return True
 
 
@@ -571,6 +616,37 @@ RISKY = [   # error paths CodeRabbit kept finding (unchecked-error 12, leaks 9, 
 STATE = re.compile(r"^\s+(?:bool|int|unsigned|float|double|std::\w+(?:<[^;]*>)?|[A-Z]\w*\*?)\s+(\w+)\s*(?:=[^;]*|\{[^;]*\})?;")
 
 
+# A local handed on by copy where it could move (Coverity's COPY_INSTEAD_OF_MOVE, 256 of its 541
+# findings here, 199 in tests): declared in the same block as the line that copies it, never named after.
+LOCAL = re.compile(r"^(\s*)(?:const\s+)?(?:[A-Z]\w*(?:::\w+)*(?:<[^;=]*>)?|d2d::[\w:]+(?:<[^;=]*>)?"
+                   r"|std::(?:string|vector<[^;=]*>|array<[^;=]*>|map<[^;=]*>))\s+([a-z_]\w*)\s*(?:;|\{|=)")
+HANDED = re.compile(r"\.(?:push_back|insert|push)\(\s*([a-z_]\w*)\s*\)|=\s*([a-z_]\w*)\s*;|\{\s*([a-z_]\w*)\s*\}")
+
+
+def last_use_copies(lines, added):
+    """(line, name) for each added line copying a local of its block that nothing reads after it."""
+    found, scope = [], {}
+    for index, text in enumerate(lines):
+        if text[:1] not in ("", " ", "\t", "#"):
+            scope = {}                                              # a top-level line: the next function
+        indent = len(text) - len(text.lstrip())
+        local = LOCAL.match(text)
+        head = text.split("=")[0]
+        if local and "&" not in head and "*" not in head and not text.lstrip().startswith(("return", "//")):
+            scope[local.group(2)] = indent
+        if index + 1 not in added or "std::move" in text:
+            continue
+        for match in HANDED.finditer(text):
+            name = next(group for group in match.groups() if group)
+            if scope.get(name) != indent:                           # another block's: a loop may read it again
+                continue
+            end = next((k for k in range(index + 1, len(lines)) if lines[k].startswith("}")), len(lines))
+            word = re.compile(rf"\b{name}\b")
+            if len(word.findall(text)) == 1 and not any(word.search(line) for line in lines[index + 1:end]):
+                found.append((index + 1, name))
+    return found
+
+
 def check_review(tree, base, changed, texts):
     code = {path: rows for path, rows in texts.items() if path.endswith((".cpp", ".hpp"))}
     # siblings from the change itself, not its tests (#90: a test's `std::vector<Missile>` read as a missile path),
@@ -607,6 +683,11 @@ def check_review(tree, base, changed, texts):
     tests = [path for path in changed if path.startswith("tests/") or "/test_" in path]
     if src and not tests:
         report("WARN", "test-gap", f"{len(src)} source files changed, no test changed (86 of 189 findings a test would have caught)")
+    for path, rows in texts.items():
+        if path.startswith("tests/") and path.endswith(".cpp") and (tree / path).is_file():
+            for num, name in last_use_copies((tree / path).read_text().splitlines(), {num for num, _ in rows}):
+                report("WARN", "last-use-copy", f"{path}:{num}: `{name}` isn't read after this: std::move it, or build it "
+                                                "in place (tests/README.md \"Moves, a caught main, bounded input\")")
     for path, rows in texts.items():
         if path.startswith("tests/"):
             for num, text in rows:
@@ -714,7 +795,7 @@ def main():
     check_review(tree, args.base, changed, texts)
     check_short_names(texts)
     check_sorted(tree, changed)
-    built = check_cpp(tree, changed, numbers, build, args.quick, args.docker)
+    built = check_cpp(tree, changed, numbers, build, args.quick, args.docker, args.base)
     check_ctest(build, args.quick, args.docker, built)
 
     fails = sum(1 for level, _, _ in results if level == "FAIL")

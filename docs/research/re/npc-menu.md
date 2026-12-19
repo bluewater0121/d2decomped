@@ -92,6 +92,26 @@ FUN_006637f0 on {entry seed, 666}): the row pick, then the level roll —
 no other draw; the name is the entry's. The window's list box
 (FUN_004bf8f0) shows seven of them and scrolls.
 
+**How a hire names its offer** (read from the decompile, no oracle):
+C->S 0x36 (size 9, `FUN_0054bbd0`) carries the NPC's unit id (u32 +1) and the
+offer as a u16 (+5), both handed to `FUN_00577fe0`, which looks the NPC up
+(`FUN_00552f60`) and, when it is the player's talking NPC (`FUN_00554d00`),
+runs `FUN_005770e0`. That one takes the u16 as the entry's name id: it must
+lie in NameFirst..NameLast (`d2d_rules_hire_names`), the record is
+`(id - NameFirst) * 0x10` into the list, and the record's own first u16 must
+equal it, its hired word (+8) clear, else a refusal (lines 0x685, 0x693,
+0x69a). Offers are not numbered 0..9: they are the entries whose offered word
+(+0xc) is set. d2d: `cmd::Hire::name` is `HireEntry::name` (from NameFirst),
+the entry the World takes when it's for hire (`for_hire`). Buying names its item the same
+way (store.md): C->S 0x32 (size 0x11, `FUN_0054bac0`) has the NPC (u32 +1),
+the item's unit id (u32 +5), a dword at +9 (bit 31 the multibuy fill, the
+rest split into a u16 high and low word, `FUN_00577f30` ->
+`FUN_00577830`) and the cost (u32 +0xd); the server finds the item by id
+(`FUN_00552f60`). d2d's `cmd::Buy::item` is that id: the World numbers its
+stock items as a store opens (`World::store_ids`) and finds the item on any tab;
+a non-perm item moves with its id, a perm item's copy is a new unit; a host's
+stock items come with the host's ids (`test_game`).
+
 **The window** (`FUN_004b7eb0` with ECX (W − 490) / 2, EDX H / 2 − 0xc3,
 width 0x1ea, height 0x15e, +0x58 0): with +0x58 0, `FUN_004b85f0` centres
 each line (`FUN_004b83a0`) and lays out nothing, so the window stays
@@ -153,8 +173,20 @@ and the defaults.
   `FUN_004b79d0` and 0x1b to `FUN_004b76d0`. Key-downs have their own
   rows (type 3): 0x26 `FUN_004b7870`, 0x28 `FUN_004b78f0`, 0x27
   `FUN_004b7770`, 0x25 `FUN_004b77f0`, 0xd `FUN_004b79d0`, 0x1b
-  `FUN_004b76d0`. So the box never sees a key-down. Not traced: whether
-  this table's WM_CHAR row runs before the chat box's when both are up.
+  `FUN_004b76d0`. So the box never sees a key-down. The chat box's own
+  WM_CHAR handler (`FUN_0047ca70`, chat-commands.md) is registered in the
+  same Storm table (tag 0x534d5347, code 0x102) when UI 5 turns on
+  (`FUN_00455720` case 5 -> `FUN_0047b090`). Storm's dispatch
+  (`FUN_00420b00` -> `FUN_00426f90`) runs every handler of the code, newest
+  registered first, whether an earlier one set the message's handled word
+  (+0x18) or not; the only level pushes (`FUN_00426370`) are at start-up
+  (`FUN_00451f10`). So with the chat box open over a hire list both take
+  Enter: the list hires its row (`rules::enter_takers`) and the chat sends
+  its line. Opening the hire panel (`FUN_00455f20` case 0x18) doesn't shut UI
+  5. Oracle: `tools/emu/storm_char_dispatch.py` (registers the two handlers
+  with `FUN_00426420` in both orders and dispatches with `FUN_00426f90`).
+  Not traced: `FUN_004b7a90` and `FUN_0047ca70` run whole on one message
+  (hooked), and what the list's key-down rows do with the chat open.
 
 - The scroll bar (`FUN_004bee90`, `UI\menu	extslid`, `FUN_004be020`;
   each cel by its bottom-left through `FUN_004f6480`): the up arrow (frame
@@ -206,6 +238,52 @@ Checked: `tools/emu/hire.py` — 720 offers (seeds × acts 1–2 × difficulties
 (entries_dump, 41 and 21 names) against `drlg-dump ... hirelist`: all
 identical, the game seed after too.
 
+**The hire's send** (`FUN_004b1e80`, called at `0x4b2e92` and `0x4b36e7`,
+code with no entry in `game-functions.tsv`): C->S 0x36 through
+`FUN_004786a0` (CL 0x36, EDX the NPC `0x7c0c64`, the pushed u16 the
+name of offer `[0x7c0c60]`, `0x7c0c85` + 16 × it); then the hire window
+`0x7c0d77` goes (`FUN_004b8020`) with its list box `0x7c0d83` (slot
+`+0x00` with 1), the dialog state `0x7c0c6b` = 0xa, and a wait window
+(`FUN_004b7eb0`, callback `0x4b1dc0`, kept at `0x7c0d67`) in menu mode
+0 with string 0xd19 as its line (`FUN_004b85f0`); `0x7c0d53` = the tick
++ 60000, `0x7c0d57` = 0. Who reads the 60 s was not traced.
+
+## The dialog's handlers (UI/dialog.cpp)
+
+`dialog_open` (`FUN_004b7cd0`) registers two handler tables on the
+window (`window_handle_get`, `FUN_00451db0`, 12-byte rows {type,
+message, handler}): 14 rows from `0x7273f0` (0x4b7e63..0x4b7e71) and
+the one row at `0x7273e4` (0x4b7e76..0x4b7e83). Type 3 rows are key
+downs. The keys of the first two rows (`0x7273f4`, `0x727400`) are
+rewritten from Clear Screen's two keys (key function 0x26, controls.md;
+`dialog_keys_cache`). Every handler works on the newest dialog
+(`0x7c0e54`) and, unless noted, takes the message (`+0x18` = 1, `+0x1c`
+= 0, `FUN_00420290`). For 80 ms after opening (the tick at `+0` +
+0x50) a press is taken and does nothing else, and a move does nothing.
+"Each widget's slot" walks the dialog's widget list (`+0xb08`, next
+`+4`) and stops at the first that returns 1 (ui-widgets.md).
+
+| Message | Handler | What it does |
+|---|---|---|
+| 0x20a wheel | `FUN_004b7610` | notches = the event's s16 `+0xa` / 120. None: taken. Else each widget's `+0x08` (one taking it ends the handler, the message left as it is); with none, the line selection moves (`FUN_004b7100`) one up a notch up, one down a notch down |
+| keys `[0x7273f4]`, `[0x727400]` | `FUN_004b75d0` | while `+0x20` is 0 and the chat box (UI 5, `FUN_004538d0(5)`) is up, nothing (the chat keeps the key); else `FUN_004b7570` with 1 when `+0x1c` is 0 |
+| 0x201 / 0x204 press | `FUN_004b73e0` | each widget's `+0x0c`; with none, `+0x10` = 1 and the line under the mouse (`FUN_004b7200`): a new line takes the message, and so does a press within 4 px of the box (`+0x2c` .. `+0x30` by `+0x34` × `+0x38`, edges in). Outside: on the mini-panel row (UI 0x15 up and `FUN_0047f190(x, y)`: W / 2 − 0x4a < x < W / 2 + 0x47 and H − 0x45 < y < H − 0x32, W and H at `0x71146c` / `0x711470`) not taken; with an outside callback `+0x64`, its 0 leaves the message, else it is taken only when UI 6 or UI 7 is up and `FUN_004a6580` / `FUN_004a6630` (on `FUN_0045ae90(y)` and x) answer; with no `+0x64`, the close callback `+0x60` (internal error line 0x1aa when none) |
+| 0x202 / 0x205 release | `FUN_004b72e0` | on the mini-panel row, nothing but `+0x10` = 0 when it was 1. Else taken; with no press in the box (`+0x10` not 1), each widget's `+0x10`. After a press: past the 80 ms, the line under the mouse (`FUN_004b7180`); when it is the line `+0x48` (in range), the callback (`+0x170` of line `+0x44`, lines `0x110` apart) runs, and `+0x10` stays 1 only when it returns non-zero; every other case past the 80 ms sets `+0x10` = 0 |
+| 0x26, 0x28, 0x27, 0x25, 0xd, 0x1b | (above, "The list box") | |
+| 0x102 character | `FUN_004b7a90` | (above) |
+| 0x200 move | `FUN_004b7270` | past the 80 ms: each widget's `+0x14`; a widget taking it takes the message, none moves the hovered line (`FUN_004b7200`, the message left) |
+
+- `FUN_004b7570` (EAX the message, one stack flag): takes it; with the
+  flag, once the dialog has been drawn 5 times (`+0x54` ≥ 5, as Esc's
+  `FUN_004b76d0`), the close callback `+0x60` and `FUN_00453ae0`.
+- `FUN_004b7100` (EDI dialog, ECX the step): with more than one at
+  `+0x4c`, from line `+0x44` it steps (wrapping at `+0x50` lines) to the
+  next selectable line (`+0x174`), plays Sounds.txt row 1 (cursor_pass,
+  `FUN_004b9a00` ECX 1) and keeps it at `+0x44`. The arrow keys' handlers
+  call it with −1 (`FUN_004b7870`) and 1.
+- `FUN_004b8580` (ECX dialog): its line `+0x44`, −1 for no dialog.
+  Called at `0x4b1a87` and `0x4b1ad8`.
+
 ## Resurrect (FUN_004b1dd0, server FUN_00579c00)
 
 - Text (FUN_004b4830): entry 0x1507 isn't drawn from its id (string.tbl's
@@ -239,9 +317,15 @@ identical, the game seed after too.
   standalone helper elsewhere, to put the merc beside the player; see
   also hireling.md "Spawning the merc" (`FUN_005774f0`), which creates
   the unit a dead-merc resurrect here is reviving.
+- The answer: S→C 0x2a (FUN_0053d740 at 0x579d54, 15 bytes) with result 9
+  (another NPC, no dead merc), 0xc (short of gold) or 5 (back, +7 the merc's
+  id). The client, in dialog state 10 (FUN_004b1dd0, a wait box), takes it
+  in FUN_004b5640: 5 runs FUN_004939b0 (the panels shut, the hireling hint
+  armed while PopupHireling isn't 1) and reopens the NPC's menu
+  (FUN_004b4830); 7..0x10 go to state 0xc and the store's refusal box.
 - d2d: `rules::merc_resurrect_cost` / `resurrect_merc`, `cmd::ResurrectMerc`,
-  `ui.cpp resurrect_line`. ponytail: the refusal / done messages back to the
-  client aren't sent; a joined game doesn't send 0x62. The stat relink
+  `ui.cpp resurrect_line`, `ev::TradeResult` (with the NPC) and
+  `ClientSession::trade_result`. Not ported: the wait box; a joined game doesn't send 0x62. The stat relink
   (`FUN_00577470`) and the spawn/reposition helpers aren't ported; d2d's
   stats presumably stay attached since nothing detaches them, so no
   disagreement is expected, just unported.
@@ -280,15 +364,167 @@ camp"). d2d stands him on FUN_00545340's size-2 spot there.
 
 ## Drawing (`FUN_004b8100`)
 
-- The box: `FUN_004f6300(x, y, x+w, y+h, colour 0, draw mode 1)`, black
-  at half transparency.
+- The box, while the window's +0xc is 0 (`FUN_004b7eb0` zeroes it):
+  `FUN_004f6300(x, y, x+w, y+h, colour 0, draw mode 1)`, black at half
+  transparency (`FUN_0046efd0`), then its frame, `FUN_00452e50` on the
+  rect {x, y, x + w − 1, y + h − 1}. With +0xc set it draws the cel at +8
+  instead (not traced: which window sets it).
+- The frame (`FUN_00452e50`): `UI\menu\boxpieces` (handle 0x7a2798, loaded
+  at 0x456d24), each cel by its bottom-left (`FUN_004f6480`, mode 5); with
+  right = last x + 1, bottom = last y + 1 and one counter n running on
+  through the four edges: the top, frame n % 6 + 2 at x = left + 12, + 24
+  … while under right − 13, bottom y top + 12; the bottom, n % 6 + 0x10
+  from left + 13, bottom y bottom + 10; the left side, n % 3 + 10 at x
+  left − 4, bottom y top + 0x16, + 12 … while under bottom − 1; the right,
+  n % 3 + 0xd at right − 7 from top + 24; then the corners 0 (left, top +
+  12), 1 (right − 12, top + 12), 8 (left, bottom + 1), 9 (right − 12,
+  bottom + 1). Configure Controls draws the same frame.
 - Line i's baseline = `y + (heights of lines before it) + its own height`.
-- The hovered entry (menu mode 2) gets `UI\CURSOR\focus16` frame
-  `(draw counter % 7)`, bottom-anchored at `(textX - 24, baseline + 4)`
-  and `(textX + textW + 2, baseline + 4)`.
+- The selected line (+0x44) by the window's menu mode (+0x5c,
+  `FUN_004b8370`): mode 1 draws its text in colour 3; mode 2, the
+  default `FUN_004b7eb0` sets, puts `UI\CURSOR\focus16` frame
+  `(draw counter % 7)` bottom-anchored at `(textX - 24, baseline + 4)`
+  and `(textX + textW + 2, baseline + 4)`. These set mode 1 as the
+  window opens (`MOV EDX, 1` before the call): the menu (`0x4b4927`),
+  talk (`0x4b58fa`), the respec box (`0x4b5b44`), a refused trade
+  (`0x4b55c1`), hire (`0x4b5d26`), and `0x4b4e72`, `0x4b5721`. Not
+  read: the other ten callers' argument.
+
+d2d: `rules::box_piece_cels` (rules/box_pieces.hpp), `draw_box_frame`,
+`draw_npc_menu`. Oracle: `tools/emu/box_pieces.py` runs `FUN_00452e50`
+over 2000 rectangles; `test_box_pieces` gives d2d the same (fixture
+`box_pieces_cases.inc`).
 
 ## Hover names
 
 The hover name comes from MonStats `NameStr` (1.14d; `namco` on the CD),
 shown only when MonStats2 `isSel` is 1. The camp's guard rogues and the
 chicken aren't selectable; their key "Dummy" reads "an evil force".
+
+## Shop clicks (FUN_004b3870, UI/npcmenu.cpp)
+
+`FUN_004b3870` (733 bytes; ECX the player, EDX the item, six stack args; ret
+0x18) is what a click on an item does while an NPC session is up. Eight
+callers: `0x487ba0`, the shop panel's click `0x488b00` (its call at
+`0x488c80`), `0x48ffe0`, `0x490780`, `0x490ba0`, `0x490fc0`, `0x491ad0`,
+`0x491d20` (inventory and equipment clicks, right clicks, `0x4912a0`'s
+default). The stack arguments, in order: `sell` (exactly 1: the click is on
+the player's own item; else a vendor's stock item), the click's x and y
+(`0x7c0d4b` / `0x7c0d4f`), a fourth the ask passes on (`FUN_004b2650`'s
+second argument, Shift's multibuy flag byte), `direct` (ask the server at
+once), `repair_all`. The callers push these as: stock right click
+`0x491cca` sell 0, direct 1; inventory left click `0x491ece` sell 1, direct 1;
+the item clicks `0x49032e`, `0x4909ca`, `0x490def`, `0x491200` direct 0;
+`0x487ba0` repair_all 0 and its own direct flag (ESI); Repair All is the shop panel's button of frame 0x12 (`0x488c80`): `0x7bcc48`, sell and repair_all are all its press state (nonzero), set before the call and cleared after (`0x488c85`).
+
+Steps, in order (the oracle runs them all):
+1. Nothing happens (returns 0) unless the session flag `0x7c0d29` is on and
+   the NPC (`FUN_00463990`: unit id `0x7c0d25`, unit type 1) exists. Its class
+   is unit +4.
+2. **Repair All** (`repair_all`): only for the five repairers, classes 0x9a
+   Charsi, 0xb2 Fara, 0xfd Hratli, 0x101 Halbu, 0x1ff Larzuk; any other
+   class returns 0. With the flag `0x7bcc48` (`FUN_00489870`) clear it returns
+   1 and does nothing. Otherwise the price is `FUN_0062fe60` over the player
+   (ECX), difficulty (`FUN_0044dcd0`, `0x7a060c`) and the quest record
+   `0x7c0d43` (store.md "Repair"), stored at `0x7c0d7f`; mode `0x7c0d31` = 3,
+   pending `0x7c0de0` = 1, pending item `0x7c0de5` = 0, the click kept,
+   `FUN_00467a70(0)`, and the request goes at once (`FUN_004b2650(1, arg)`).
+3. A gold item (item type 4, `FUN_0062b400`) returns 0.
+4. With `direct`, a click less than 500 ms after the last ask (`GetTickCount`
+   against `0x7c0df1`, which `FUN_004b2650` sets) returns 0. From here the
+   click's x and y are kept at `0x7c0d4b` / `4f` even if the click is then
+   refused.
+5. **Stock item (sell != 1): a buy.** With an item on the cursor (`FUN_0063c1e0`
+   on the player's inventory, +0x60) it returns 0, no message, nothing sent.
+   Mode 1; the price mode is 2 in gamble mode (`0x7c0db0`, `FUN_004b3500`),
+   else 0.
+6. **Own item (sell == 1)**, by the NPC's class (two byte tables, 0x4b3b60 /
+   0x4b3be8, over jump tables 0x4b3b50 / 0x4b3bd8):
+   - vendors 0x93 0x94 0xb1 0xc7 0xca 0xfc 0xfe 0xff 0x195 0x200 0x201 0x202
+     (and a repairer when the repair button is off, `0x7bcbf0` != 4,
+     `FUN_00489860`): price mode 1 is asked first and stored at `0x7c0d7f`
+     (even for a refusal), then `FUN_0062a130` (flag 0x1000 or the
+     Items.txt quest/ques rules, store.md "Refusals") must take the item,
+     else returns 0; mode 2;
+   - repairers with the repair button on (`0x7bcbf0` == 4): `FUN_004b1f80`
+     (the gate below) must say the item wants a repair, else returns 0; mode
+     3, price mode 3;
+   - Cain, classes 0xf4 0xf5 0xf6 0x109 0x208: mode 4, no price. The code
+     tests `FUN_006280a0(item, 0x10, ...)` (identified) and returns 0 on `== 1`,
+     but that function returns the masked flags, 0 or 0x10, so it never
+     refuses (bugs.md 120);
+   - every other class returns 0.
+7. Common tail: pending `0x7c0de0` = 1, `0x7c0de5` the item's id (+0xc),
+   `0x7c0de1` its class (+4), `FUN_00467a70(0)`. With mode 1 or 2 and `direct`
+   the request goes at once (`FUN_004b2650(1, arg)`, which sends C->S 0x32 buy
+   / 0x33 sell, store.md); otherwise the click sound (`FUN_004b9a00(1, ...)`),
+   the dialog state `0x7c0c6b` = 4 and the confirm box `FUN_004b2f50` (mode 3
+   and 4 always take this way; its state 5 is the waiting box).
+   Returns 1.
+
+`FUN_004b1f80` (137 bytes, `ESI` the item): a gold item, or one `FUN_0062e660`
+refuses (identified, not ethereal, then a charge missing or a type with
+Repair that restocks or has durability), wants none; else yes if it has
+durability (`FUN_00629930`), a max (`FUN_00625e00`) and stat 0x48 is
+**below** it (signed), or it is stackable (`FUN_006289f0`, Items.txt +0x132)
+with stat 0x46 below `FUN_006295b0`, or `FUN_0062a840` finds a missing charge
+and its second answer is 0. `FUN_0062a840` reads up to 0x40 of the item's stat
+0xcc entries (`FUN_006261d0`) and answers whether there are any; its second
+answer starts 1 and goes 0 at the first whose charges left (the low byte) are
+below its most (the value >> 8). Repair All's `FUN_0062fe60` is not the same test:
+it counts durability `!=` max and restocks only a throwable stack
+(`FUN_0062e5d0`).
+
+d2d: `rules::shop_click`, `rules::shop_kind`, `rules::repair_gate` /
+`repair_click_gate` (components/rules/items/shop_action.hpp). The town update asks
+`shop_click` before sending a buy: a held item stops it, as at 0x4b3a77 (d2d's
+server would have bought with it), and the gate before it sends a repair of one
+item (an unidentified throwing stack short of its max was mended before: Repair
+All's `needs_repair` counts it, `FUN_0062e660` refuses it first). Oracle:
+`tools/emu/shop_action.py [--mutation-check]` runs `FUN_004b3870` for real
+(callees hooked: unit lookup, difficulty, item class, sell test, the repair
+gate, both price calls, the ask, the box, the sound, the click clear) over
+12,814 cases, `FUN_004b1f80` for real over 2,240 leaf-answer combinations;
+`test_shop_action` gives d2d the same cases (fixtures `shop_action_cases.inc`,
+`shop_gate_cases.inc`).
+
+The shop oracle also runs `FUN_0062a840` directly with synthetic packed
+entries, including empty, full and mixed lists, with and without its
+optional output pointer.
+
+Not traced, not claimed: what the confirm box (`FUN_004b2f50`, 714 bytes:
+text 0xbf cut at a newline, a number from `FUN_004b2ad0`, handlers
+`0x4b2e70` / `0x4b2f00`) and `FUN_004b2650`'s packet fields do beyond what
+store.md has; `FUN_0062fdc0` / `FUN_0062fe60` prices are hooked (their
+formulas are store.md's, oracle `price_oracle.py`); d2d has no confirm
+box (a left click on a stock item with Buy toggled on, or on an item with Sell
+or Repair on, sends at once where `0x49032e` etc. pass direct 0 and open the
+box), no 500 ms gate, and no Cain item mode 4.
+
+## The selected line (FUN_004b82f0)
+
+`FUN_004b82f0` (114 bytes, ECX the NPC window, EDX a line): the window's
+selected line, +0x44 (drawn lit by `FUN_004b8100`: colour 3 in menu mode 1,
+the focus16 flames in mode 2, the default). A null window halts (line 0x4e7);
+an index at or past the line count (+0x50) halts (0x4ed, signed: -1 passes); -1
+stores -1; a lower index finds no line and halts (0x513); a line whose
+selectable word (+0x174 + 0x110 * line) is 0 halts (0x50f); else it stores the
+index. A halt is `FUN_00408a60` ("Unrecoverable internal error") and
+`FUN_00681e09(-1)`. Callers: `FUN_004b85f0` (adding a line: when +0x44 is
+-1 and the line is selectable the new line is selected, so the first choosable
+line of a menu is lit as it opens; `FUN_004b7eb0` makes it -1), selects of -1
+at the end of the hire window (`0x4b6356`), the Agree-to-trade windows
+(`0x4b8b8c`, `0x4b8ca2`) and the message log (`0x4a018b`), and
+`FUN_004b4db0`'s talk window (`0x4b4fba`: its line index + 1). A mouse move
+(`FUN_004b7200`) sets +0x44 and +0x48 to the line under the mouse
+(`FUN_004b7180`), -1 off every line, and plays sound 0 when it changes to a
+line. Enter (`FUN_004b79d0`) runs the selected line's handler (+0x170); when
+none is selected it selects the first choosable one. d2d:
+`NpcMenuState::selected`, `select_first`, `select_line`, `track_mouse`
+(ui.hpp), `rules::select_line`; the NPC menu, talk submenu, respec box and
+trade-refused box open with their first choosable line lit and a mouse move
+sets it, as game.exe's (d2d lit a line only under the mouse). Oracle:
+`tools/emu/shop_action.py` runs `FUN_004b82f0` for real over 826 windows (line
+counts 0..10, selectable patterns, indices -3..11, the null window);
+`test_shop_action` gives d2d the cases, `test_npc_menu_select` the state. Not ported (ponytail): the keys (`FUN_004b7870` / `4b78f0` up and down,
+`FUN_004b79d0` Enter: the table at 0x7273e4) and the move's sound 0.

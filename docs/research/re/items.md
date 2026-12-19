@@ -48,15 +48,15 @@ by the record accessors below. The oracle substitutes a synthetic record.
 | `FUN_00628500` | Read the 32-bit value at item record `+0xc0`; return 0 for a null unit, a wrong unit type, or a failed class lookup. |
 | `FUN_00628590` | Return the 32-bit item code at item record `+0x80` for a valid item unit with a successful class lookup. `FUN_00483c50` compares this field with the Horadric Cube code `box `. |
 | `FUN_006286c0` | Copy item record bytes `+0x10f` and `+0x110` to the two output pointers; leave them unchanged for a null unit, a wrong unit type, or a failed class lookup. The function returns with `RET 0x14`, so the oracle supplies the two additional assert arguments used by its call sites. |
-| `FUN_00628700` | Return the signed 16-bit item-type index at item record `+0x11e` for the class `FUN_006335f0` resolves. An unknown class (record 0) reports string id `0x68d` through `FUN_00408090` / `FUN_00408a60` and exits with `FUN_00681e09(-1)`; there is no unit-type check. Callers: `FUN_0062b400`, `FUN_00629a90`, `FUN_00629bb0`, `FUN_0055a6d0`, `FUN_00558640`. d2d: reads the same, cited from the decompile, no oracle run (the `type` column of the item table is the ItemTypes index; `rules.hpp:749` reads it for Repair). |
+| `FUN_00628700` | Return the signed 16-bit item-type index at item record `+0x11e` for the class `FUN_006335f0` resolves. An unknown class (record 0) reports string id `0x68d` through `FUN_00408090` / `FUN_00408a60` and exits with `FUN_00681e09(-1)`; there is no unit-type check. Callers: `FUN_0062b400`, `FUN_00629a90`, `FUN_00629bb0`, `FUN_0055a6d0`, `FUN_00558640`. d2d: reads the same, cited from the decompile, no oracle run (the `type` column of the item table is the ItemTypes index; `rules.cpp:367` reads it for Repair). |
 | `FUN_00628740` | Read the base item level at item record `+0xfd`, writing only `AL` and retaining the record pointer's upper 24 bits. `FUN_005c1560` uses it as a floor when selecting an affix level. |
 | `FUN_006287a0` | Return the bitwise AND of its two 32-bit arguments. |
 | `FUN_006287b0` | Update the 32-bit value at the first argument: a nonzero third argument sets the bits in the second argument with `\|=`, while zero clears them with `&= ~mask`. |
 | `FUN_006287d0` | For a valid item unit and class lookup, return item record `normcode` at `+0x84` when nonzero, otherwise `code` at `+0x80`. Invalid inputs take assertion paths. `FUN_0062efb0` uses this fallback when pricing gambled items. |
 | `FUN_00628830` | Clamp an affix required level using a custom fastcall convention: `ECX` is the affix record, `EDX` the optional player unit, and `EAX` the initial value. A null affix preserves `EAX`. Select byte `+0x65`, or byte `+0x68` when byte `+0x67` is not `0xff`, the player is nonnull, and that byte equals the player class at `+0x04`; raise a signed initial value to the selected byte, but preserve higher values. `FUN_0062b5b0` calls this helper. |
 | `FUN_00628860` | Resolve the data-table state through global pointer `0x744304`; index the item-type table at state `+0xbf8`, with count at `+0xbfc` and record stride `0xe4`. Return the zero-extended byte at item-type record `+0x10`, or 0 for a negative index, an index greater than or equal to the count, or a computed null record. `FUN_0055a6d0` uses the result when rerolling classic drops. |
-| `FUN_0062b400` | Return the item-type index of an item unit: `FUN_00628700(unit +0x04)` when the unit type (`+0x00`) is 4, else 0. A null unit reports string id `0x67d` and exits with `FUN_00681e09(-1)`. Note the 0 for a non-item is also ItemTypes row 0. d2d: reads the same, cited from the decompile, no oracle run (`rules.hpp:749` comment, `type_mends`). |
-| `FUN_0062e830` | Return the byte at ItemTypes record `+0x12` (table at state `+0xbf8`, count `+0xbfc`, stride `0xe4`, as `FUN_00555c90`) for an item unit's type index (`FUN_0062b400`); 0 for a null or non-item unit, an out-of-range index or a null record. Its only caller `FUN_00580030` (ammo run out, `.\PLAYER\PlrModes.cpp`) saves the answer and, when nonzero, ends by calling `FUN_0057ff70`, which resolves a unit with `FUN_00623410`/`FUN_00552f60` and, if `FUN_0055d710` finds a slot, moves it there (`FUN_00562a30`). The sibling `FUN_0062e7e0` reads `+0x11` the same way and gates the same-code search loop (`FUN_0063cd80`) earlier in the function. Whether the columns are Reload (`+0x11`) and ReEquip (`+0x12`) is an unverified guess from ItemTypes.txt's column order, not read from game.exe. d2d: `out_of_ammo` (`components/game/fight.hpp:862`) models the `+0x11` search branch; the `+0x12` branch (`FUN_0057ff70`) is not ported. Reads the same, cited from the decompile, no oracle run. |
+| `FUN_0062b400` | Return the item-type index of an item unit: `FUN_00628700(unit +0x04)` when the unit type (`+0x00`) is 4, else 0. A null unit reports string id `0x67d` and exits with `FUN_00681e09(-1)`. Note the 0 for a non-item is also ItemTypes row 0. d2d: reads the same, cited from the decompile, no oracle run (`rules.cpp:367` comment, `type_mends`). |
+| `FUN_0062e830` | Return the byte at ItemTypes record `+0x12` (table at state `+0xbf8`, count `+0xbfc`, stride `0xe4`, as `FUN_00555c90`) for an item unit's type index (`FUN_0062b400`); 0 for a null or non-item unit, an out-of-range index or a null record. Its only caller `FUN_00580030` (ammo run out, `.\PLAYER\PlrModes.cpp`) saves the answer and, when nonzero, ends by calling `FUN_0057ff70`, which resolves a unit with `FUN_00623410`/`FUN_00552f60` and, if `FUN_0055d710` finds a slot, moves it there (`FUN_00562a30`). The sibling `FUN_0062e7e0` reads `+0x11` the same way and gates the same-code search loop (`FUN_0063cd80`) earlier in the function. Whether the columns are Reload (`+0x11`) and ReEquip (`+0x12`) is an unverified guess from ItemTypes.txt's column order, not read from game.exe. d2d: `out_of_ammo` (`components/game/fight/missiles.cpp`) models the `+0x11` search branch and the `+0x12` one (`FUN_0057ff70`, `Fight::reequip`; skills.md "Shots and ammo"). Reads the same, cited from the decompile, no oracle run. |
 
 Re-check these claims against game.exe 1.14d:
 
@@ -103,7 +103,7 @@ The server runs it in two cases:
   calls it with no belt, so Belts.txt row 2 (one row) is used.
 
 It reads the belt's row (`FUN_00621ed0`, its Belts.txt index;
-`FUN_00660cb0`) for `numboxes`. Then, for box 0 up to 15, each item in a
+`FUN_00660cb0`, `belt_record_copy`) for `numboxes`. Then, for box 0 up to 15, each item in a
 box at or past `numboxes`:
 
 1. Comes out of the belt (`FUN_0063ad90`), and the client is told
@@ -123,7 +123,7 @@ slot) and `cmd::ToCursor` (the worn belt).
 
 | Address | Traced claim | Status |
 |---|---|---|
-| `FUN_00451f50` | `__fastcall`: return `*(int*)(p + 0xc)`, or `0xffffffff` for a null pointer. A null-safe read of a field at `+0xc` (used by `FUN_0048a990`, `FUN_0055a2a0`, `FUN_0045f190`, `FUN_0049a690`, `FUN_004d6d40`, `FUN_0052c410`; the struct was not identified). `tools/emu/_hire_probe.py:25-26` replaces it with a zero-returning hook. | not verified by this probe; not ported |
+| `FUN_00451f50` | `__fastcall`: return `*(int*)(p + 0xc)`, or `0xffffffff` for a null pointer. A null-safe read of a field at `+0xc` (used by `FUN_0048a990`, `FUN_0055a2a0`, `FUN_0045f190`, `FUN_0049a690`, `FUN_004d6d40`, `FUN_0052c410`; the struct was not identified). `tools/emu/_hire_probe.py:25-26` replaces it with a zero-returning hook. | verified: `components/rules/combat/hit_records.hpp` (gaps.py, 2026-12-18) |
 | `FUN_00557fd0` | `__fastcall` wrapper: `FUN_005538d0(arg2)` then `FUN_00555600()`; no logic of its own. Called by `FUN_00597b00` when `FUN_00628140(item, 1)` is nonzero, and by `FUN_00535f30`, `FUN_00536580`, `FUN_005466b0`, `FUN_0055c850`, `FUN_0055d0d0`. What the two callees do was not read. | not ported |
 | `FUN_00597b00` | Source file `.\INVENTORY\InvMode.cpp` (`game-srcfiles.tsv`). `__fastcall`, the unit is the second argument. Takes `unit[+0x60]` (its inventory); if null, does nothing. Otherwise `FUN_00621000(unit, 0)`, then walks the inventory list (`FUN_0063cbb0` head, `FUN_0063cd20` next, `FUN_0063cd40` payload, `FUN_00552f60` payload to unit; skips null units). Per item: if `FUN_00628140(item, 0x10)` or `(item, 0x4000)` is set, `FUN_00627d70(item, 0)`; if `(item, 0x20)` is set and `FUN_006280a0(item, 0x80, 0x180, ".\\INVENTORY\\InvMode.cpp")` is nonzero, `FUN_00627d70(item, 0)`; then `FUN_005979b0(item)`. If `item[+0xc8] & 1` (it holds a socket inventory): `FUN_00621000(item, 0)`, take `item[+0x60]` (null: log via `FUN_00408090(0x1a4)`/`FUN_00408a60` and exit `FUN_00681e09(-1)`), call `FUN_005979b0` on each child whose payload converts to a non-null unit (null ones are skipped), then free that inner list with `FUN_0063cbd0`. Finally if `FUN_00628140(item, 1)` is set, `FUN_00557fd0()`. After the loop it frees the outer list with `FUN_0063cbd0`. Sibling `FUN_00597890` (`stubs.md:54`) does the same walk with `FUN_005973f0`. The decompiler drops the fastcall arguments of the `FUN_005979b0`/`FUN_00557fd0` calls, so what is passed is inferred, not read from asm. Callers: `FUN_00539760`, `FUN_00553220`. | not ported |
 | `FUN_0063cbb0` | Inventory list head: return `inv[+0x2c]` if `inv` is non-null and `inv[0] == 0x01020304` (the inventory magic), else 0. | not ported |
@@ -261,15 +261,20 @@ decompile's.
 - `bitreader_bytes_used(reader)` is word +8, plus one when word +0xc is
   nonzero: the bytes consumed, a partly read byte counted whole.
 - `FUN_00411020(reader, n)` reads n bits; `FUN_0062e430` reads the `JM` mark
-  (16 bits) through `FUN_00411030(reader, 0x10)`, a second reader entry whose
-  difference from `FUN_00411020` is not traced here.
-- d2d: not ported by name; `d2s::Bits` (components/d2s/d2s_items.hpp) is the
-  same idea. Agrees: its `read(n)` is bit by bit and the loader's `JM` check
-  is a 16-bit read (cited from the decompile, no oracle run).
+  (16 bits) through `FUN_00411030(reader, 0x10)`, the signed read (bit n - 1
+  extended above n < 32: bit-buffer.md).
+- d2d: the reader is ported as `d2d::net::d2gs::BitReader` and verified
+  (bit-buffer.md, `tools/emu/bit_buffer.py`). `d2s::Bits`
+  (components/d2s/d2s_items.hpp) stays its own reader: the same bits in
+  range, but it throws past the end where game.exe returns the bits left
+  and sets a flag. The loader's `JM` check is a 16-bit read (cited).
 
 ### Arming the replenish events (`FUN_00558530`, `FUN_00558580`)
 
-Two twins, the same body but for the stat. Cited.
+Two twins, the same body but for the stat (ECX the game, EDX the item).
+V (`tools/emu/replenish.py`: game.exe's two functions on 16,383 of its
+50,000 cases, the whole 32-bit range of the rate; `rules::replenish_first`
+matches all).
 
 | Function | Stat read (`FUN_00625480(item, stat, 0)`) | Meaning |
 |---|---|---|
@@ -281,18 +286,105 @@ returns 0), each queues one event of type 3 at `game +0xa8` (the frame)
 `+ 2500 / N + 1` (`FUN_005417d0`). 2500 is 100 seconds at 25 frames a
 second: a rate of N means one point every 100 / N seconds. The stat ids
 are named after d2d's `kReplenishDurability` / `kReplenishQuantity`
-(components/rules/rules.hpp:526); that reads the same, cited from the decompile, no oracle run.
+(components/rules/rules.hpp). The division is a 32-bit `idiv` (toward
+zero), so a negative rate gives a frame at or before the game's;
+`FUN_005417d0` -> `FUN_005416b0` then takes the game's frame + 1 (`cmp esi,
+eax / jg` at 0x5416e9; read, not run by the oracle).
 
 Callers (each re-arms after an item is created or moved): `FUN_00558cb0`
 (a new item), `FUN_00558d90`, `FUN_00562660` (after a socketed runeword is
 made, `FUN_006600a0`), `FUN_00562f30` (an item put on a corpse-take pass,
 twice) and `FUN_0056c310`; `FUN_00559e30` calls the durability twin only.
 
-d2d: not ported. d2d reads the two stats for prices (`rules.hpp:557`,
-`:818`) but nothing ticks them: no event 3 for an item, so a replenishing
-belt potion / javelin / durability is not regrown (no d2d code does it). Not a
-disagreement, a gap: it needs the event-3 handler for items (not traced:
-the handler is whatever event 3 calls on an item unit).
+In `FUN_00559e30` (a hit's wear) the durability twin is called twice: at
+0x559ef4 when the item keeps 1 durability or more, and at 0x55a040 after a
+stack lost one of its quantity or ran out, when its max stack
+(`FUN_006295b0`) is above 0. `FUN_0056c310` (a shot's ammunition) calls the
+quantity twin (0x56c35d) after the new quantity is written.
+
+d2d: `rules::replenish_arm` (components/rules/items/replenish.hpp), on the item's
+`replenish_in` (frames to its timer, 0 none), called where game.exe calls
+the twins: a character's items on entering (`World::take_character`), a
+socket filled, an item back off the corpse, `Fight::wear`,
+`Fight::spend_ammo`, `Fight::impale_wear`, and a made item (`FUN_00558d90`
+ends with both, 0x559117 / 0x559120): a monster's drop (`Loot::put`), a
+vendor's stock (`rules::make_store_item`) and what the cube makes.
+
+### The replenish timer (`FUN_00562d30`, `FUN_00562c40`)
+
+Event 3 on an item unit is timer 3: `FUN_00541320` runs an event without
+its own function through `FUN_00562da0`, whose table at 0x6e117c holds
+`FUN_00562d30` at index 3 (items-oracle.md).
+
+`FUN_00562d30` (ECX the game, EDX the item):
+
+1. When the item isn't broken (flag 0x100, `FUN_006280a0`) and has
+   durability (`FUN_00629930`): `FUN_00562c40` with EAX 0xfc (the rate's
+   stat), EBX 0x48 (durability) and the max durability (`FUN_00625e00`).
+   A nonzero answer ends the timer.
+2. Else, or on a 0 answer, when the item is stackable (`FUN_006289f0`):
+   `FUN_00562c40` with EAX 0xfd, EBX 0x46 (quantity) and the max stack
+   (`FUN_006295b0`).
+
+`FUN_00562c40` (EAX the rate's stat, EBX the value's, EDI the item; the
+game and the most on the stack, `ret 8`):
+
+1. The rate is the item's stat EAX; 0 returns 0.
+2. The value + 1 (`add esi, 1`: it wraps) above the most (`jg`, signed)
+   returns 1 and queues nothing: a full item's timer ends, and so does that
+   of an item whose durability rate is set, whatever its quantity (step 1
+   above has answered).
+3. Else the value is written (`FUN_00627260`). When the item's owner id
+   (item data +0xc, `FUN_00629f20`) isn't -1, is a player unit of the game
+   (`FUN_00552f60`, type 0) and has a client (`FUN_005531c0`, line 0x1580),
+   the client is sent the stat (`FUN_0053d130`), and a value of 1 or more
+   on a broken item (flag 0x100, line 0x1586) mends it: `FUN_0055f900(game,
+   owner, item)`. A broken item only gets here by its quantity (step 1
+   skips it), so a thrown-out magic stack comes back usable with its first
+   one, and its durability at the max (`FUN_0055f900`).
+4. Timer 3 is queued again at the game's frame + max(2500 / rate + 1, 125)
+   (0x562ce7 .. 0x562d11): never under 5 seconds a point, though the first
+   one (the twins above) has no such floor.
+
+V (`tools/emu/replenish.py`: `FUN_00562d30` with `FUN_00562c40` run inside
+it on 33,617 of the 50,000 cases; every callee hooked, their arguments
+checked; `coverage` reaches every instruction of the four bodies).
+`rules::replenish_step` matches all: both stats after, the queueing, its
+wait and the mend (`tests/test_replenish.cpp`, 1,500 of game.exe's cases
+as a fixture).
+
+d2d: `World::replenish_frame` counts each of the player's items' timers
+down a 40 ms frame and runs `rules::replenish_fire` on one that is due; a
+mend puts the item's stats back on (`wield_enters`,
+`settle_requirements`). `World::replenish_ground_frame` does the same for
+the items on the floors, and for the merc's (armed as the save's items
+are), both without the mend: an item's owner id is set only as it goes
+into an inventory, to that inventory's owner when it's a player (type 0;
+`FUN_0063afd0` -> `FUN_00629ed0`), else -1, and back to -1 as it leaves
+one (`FUN_0063aaf0`). So the merc's items and one dropped from an
+inventory have no player owner. The only other writer, `FUN_0057f390`
+(gold-piles-owner.md), gives an owner id to the gold piles `FUN_0055a090` makes (from
+`FUN_0057f700`); gold has no replenish stat. A vendor's stock (the open
+window, the kept stock and gamble lists) runs too, unowned as the merc's.
+`FUN_0055f900(game, owner, item)` (ECX, EDX, stack; `tools/emu/mend_flags.py`
+runs it): item flag 0x200 on and 0x100 off (`FUN_006280d0`, item data +0x18);
+for an owner with an inventory (unit +0x60) the item's stats go back on
+(`FUN_0055d970`, `FUN_0055dbc0`), its id is appended to the inventory's
+list at +0x2c (`FUN_0063cc70`) and the owner flagged for an update
+(`FUN_00621000`); a max durability above 0 (`FUN_00625e00`) is written as
+stat 0x48 and sent to the owner's client; `FUN_00663cc0(owner, item, 0, 0)`;
+and, for an owner, the hand-skill pass `FUN_0055c5c0`. Flag 0x200 is only
+read by a client notice (`.\INVENTORY\InvMode.cpp`, line 0xc5 / 0xcf) and
+kept by the item's save writer (`FUN_006312b0` clears only 0x80000), so it
+reaches the save. Ported: the flag (`kItemRepaired`, in `rules::mend` for a
+broken item and `rules::replenish_fire`; `tests/test_item_repaired.cpp`,
+oracle `tools/emu/mend_flags.py`), the stats and the durability as before.
+Not ported (`ponytail:` in components/rules/items/replenish.hpp): the hand-skill
+pass (`FUN_0055c5c0`: it drops a player's hand skill whose weapon is gone or
+refused, `weapon-switch.md` "Dropping hand skills"), as for a smith's repair:
+it needs the character's skills, not `rules/`. `FUN_00663cc0` and the
+inventory list / owner flag are client and unit bookkeeping d2d has no
+counterpart for.
 
 ### The item maker (`FUN_00558cb0`)
 
@@ -319,7 +411,7 @@ address is passed as `&err`); the ref struct is read before that.
 
 d2d: not ported by name. The nearest is `d2s::item` / `parse_net_item`,
 which parse the stream into an `Item` value, not a unit. Agrees on the
-stream; the replenish arming in step 6 has no d2d counterpart (see above).
+stream; the replenish arming in step 6 is `World::take_character`'s (see above).
 
 ### The stream entry (`FUN_0062e430`)
 
@@ -370,21 +462,23 @@ comes in a register. Read in this order:
 It ends with unit +0x28 = 0, `FUN_00650e40`, item data +0x2c = 1 and data
 +0 = 2, and returns 1 (-1 when the base row isn't found).
 
-d2d: `d2s::item`'s simple branch (components/d2s/d2s_items.hpp:284) reads the same, cited from the decompile, no oracle run,
-on the version gates (> 92 quest difficulty, > 86 realm, > 93 third word) and
-the 32/12 gold read for a non-ear item, and the ear's own fields (class,
-level, name). It differs for an ear: the game's quest-difficulty and realm
-reads sit after the ear / code branch, so a saved ear (version > 86) is
-followed by the realm bit, but `detail::item`'s ear branch reaches neither.
-A saved ear with a 5-character name (76 bits from the JM through the grid position, then 52 for the ear)
-ends on a byte boundary before that bit, so d2d starts the next item one
-byte early (read from the code, no save run). Two more differences, neither
-one a save
-bug: d2d reads gold only on the wire (`net`) and only for code `gld`, where
-the game tests the item type (a save is not expected to hold gold; unchecked), and d2d applies no
-`<< (row +0x18)` shift to the quest difficulty, which is right only while
-that column of row 0x164 is 0 (not checked here; needs Itemstatcost.txt).
-The `tsc ` / `isc ` fix-ups are not ported.
+d2d: `d2s::item`'s simple branch (`components/d2s/d2s_items.hpp`) and
+`d2s::detail::write_item` (`components/d2s/d2s_write.hpp`) match on the
+version gates (> 92 quest difficulty, > 86 realm, > 93 third word), the
+32/12 gold read for a non-ear item, the ear's own fields (class, level,
+name), and the shared compact tail after both ears and non-ear items
+(`tools/emu/d2s_ear_bitstream.py`, `tests/test_d2s_ear_bitstream.cpp`:
+native `FUN_006312b0`/`FUN_0062af80` encoder bytes and
+`FUN_0062e430`/`FUN_0062a970` decoding verified byte-for-byte for save
+version 96 (`0x60`) and net wire format; save versions 86 (`0x56`) and 93
+(`0x5d`) verify native `FUN_0062e430`/`FUN_0062a970` decoding against
+`model_encode_ear` bytes, since `FUN_0062af80` writes v96 only). Two minor
+differences remain, neither one a save bug: d2d reads gold only on the wire
+(`net`) and only for code `gld`, where the game tests the item type (a save
+is not expected to hold gold; unchecked), and d2d applies no `<< (row +0x18)`
+shift to the quest difficulty, which is right only while that column of row
+0x164 is 0 (not checked here; needs Itemstatcost.txt). The `tsc ` / `isc `
+fix-ups are not ported.
 
 ### Recharging charged skills (`FUN_0055fe80`)
 
@@ -393,6 +487,9 @@ Cited. `(owner in ecx, edx unused, item)`; 0 unless the item is an item unit.
 1. `FUN_006261d0(item, 0xcc, buf, 0x40)` lists the item's stat 0xcc
    (item_charged_skill) entries: each a param (skill id and level, split by
    the shift / mask at tables +0xc6c / +0xc70) and a value.
+   `FUN_006261d0` returns the count listed, and 0 with `buf` untouched when
+   the item's list lacks the expanded flag 0x80000000 (`stats.md`, run by
+   `tools/emu/stats_unit_list.py`).
 2. Per entry: current = value & 0xff, max = value >> 8. If current < max,
    `FUN_0065c940(item, param >> shift, param & mask, max)` writes
    `max << 8 | min(max, request)`, i.e. max / max, to the entry (it returns
@@ -407,9 +504,9 @@ Callers: `FUN_00562660` (when its flag argument is set, after a socket),
 `FUN_00565ab0` (the cube's recharge flag 0x400), `FUN_005761c0` (repair),
 `FUN_005e0070` (the Torch / Standard drop).
 
-d2d: reads the same, cited from the decompile, no oracle run. `rules::recharge` (components/rules/rules.hpp:731) checks the
+d2d: reads the same, cited from the decompile, no oracle run. `rules::recharge` (components/rules/rules.cpp:353) checks the
 stat 204 entries whose current charge is below max, sets each to `max << 8 | max`, and returns whether any was; the
-cube (cube.hpp:362) and the repair use it. d2d omits the client stat packet
+cube (cube.cpp:297) and the repair use it. d2d omits the client stat packet
 (step 4) and the 1..255 guard, neither visible in play.
 
 ### Does the item take sockets (`FUN_00629900`)
@@ -655,6 +752,7 @@ or client-state parity. Recheck with
 | `FUN_004c0ff0` | Parallel item-unit constructor using packet data at `+0xd`, with the same saved-header / bitstream flow and post-read identified / optional requirement handling as `004c0f20`. |
 | `FUN_004c1160` | Fills an output record with unit stats `6`, `8`, and `10`, plus left/right skill class and node IDs; absent skills use `-1` class and zero node ID. |
 | `FUN_004c1a70` | Frees graphics state and, when the unit has an inventory, its inventory object. If the global teardown flag is set, also detaches the unit from its room and releases associated room-side data. |
+| `FUN_004c1c90` | Frees a located item from a unit: the worn spot (`FUN_00627d40`) picks a hand refresh for spots 4 and 5, the inventory head and the record go to `FUN_0063ad90` (out of its grid), and the tail removes the record's id and type from table A through `FUN_00465ee0`. Verified in the emulator below. |
 | `FUN_004c1f30` | Handles a client stat update for a located unit. A special stat id `0xcc` updates a local item value; otherwise it applies the stat when flagged and refreshes the local player's derived state. Positive stat `0x46` clears two item flags when present. |
 | `FUN_004c20b0` | Parses a saved-item packet, requires the local player and inventory, creates an item with `004c0f20`, assigns it as the cursor item, updates inventory links, and refreshes the client. Missing required player/inventory state asserts at lines `0xb0c` / `0xb13`. |
 | `FUN_004c2340` | Parses the alternate saved-item packet form, removes a matching prior unit, creates the new item with `004c0ff0`, sets its mode to `0x46`, assigns it to the cursor, and updates the inventory/client. |
@@ -675,3 +773,99 @@ or client-state parity. Recheck with
 | `FUN_004c45c0` | Dispatches a ground-item packet by unit mode: mode 2 uses `004c44d0`; mode 4 uses `004c43e0`. |
 | `FUN_004c4620` | For packet field `+6 == -1`, either clears flag 4 on the located unit or scans the global byte list for a matching action byte and calls `FUN_00455f20`; other packet forms scan the same list and call `FUN_00468010` when a unit is found. The action/UI meaning is not established here. |
 | `FUN_004c4990` | Parses a saved-item record and inserts or creates it in the located unit's inventory. On successful insertion, clears the cursor when the item flag allows, updates inventory links, and invokes the `004c0d20` item/equipment refresh path. |
+
+### Verified in the emulator: `FUN_004c1a70` (`item_unit_free`)
+
+The table row above sketches it; this is what `tools/emu/item_unit_free.py`
+pins down against game.exe 1.14d. Fastcall ECX the unit, plain `ret`, no
+return value claimed; the callee that pops nothing runs first
+(`gfx_record_free`). The eight callees are hooked as recorders or scripted
+deciders, so no game code below this function executes in the run.
+
+In order: `item_has_inventory(unit)` decides the inventory path — on a
+nonzero answer `FUN_00466cb0(unit, 0)` unlinks the inventory items from the
+`0x7a6670` buckets (word 0 here; the monster-path sibling `FUN_004aed30`
+passes 1), then `inv_free([unit + 0x60])` frees the block and `+0x60` is
+zeroed. When `[0x7a0634]`, the global act pointer, is set: `FUN_00623830`
+detaches the unit's map presence, `unit_room(unit)` answers the room in EAX,
+and `room_has_unit(room, unit)` gates a final `FUN_0064c370(unit)`. The stack
+words each callee pops are its own (`RET 4`, and `RET 8` for
+`room_has_unit`), matching the caller's plain pushes with no `ADD ESP`.
+
+The only caller is FreeAny's type-4 arm, `FUN_00465870` at `0x465918`
+(XrefsTo): `case 4` calls this and then `item_data_free(0, unit)` before the
+shared tail. The oracle scripts the act pointer and `+0x60` per case; 50
+cases pass, and `--mutation-check` plants five defects (act gate inverted,
+inventory gate inverted, unlink word 1, map detach dropped, room-release gate
+ignored) and catches each (run 2026-12-14: `cd tools/emu && .venv/bin/python
+item_unit_free.py --exe /path/to/game.exe --mutation-check`).
+
+### Verified in the emulator: `FUN_004c0d20` (`item_update_apply`)
+
+The table row above sketches it; this is what
+`tools/emu/item_update_apply.py` pins down against game.exe 1.14d. One
+stack word (`RET 4`, read back at `[EBP+8]`), EDI the update block and
+ESI the item block go in as registers. The ten callees and the three
+assert helpers are hooked as recorders or scripted deciders, so no game
+code below this function executes.
+
+In order: `FUN_00629bb0(item, 0x14)` then, on a zero answer,
+`FUN_00629bb0(item, 0x4a)`; a hit takes the gem or rune path, both
+missing take `FUN_00663cc0(EDI, ESI, 0, 0)` (update block, item block, 0, 0). The gem and rune paths
+share a shape: `[EDI]` must be 4 (assert lines 0x30 / 0x3a), the id is
+`[ESI+4]` or -1 for a null ESI, `FUN_006335f0(id)` the record line
+(0x32 / 0x3c), line `+0xf0` the gem index, `FUN_006372c0` the row
+(0x34 / 0x3e), `FUN_00629a40(EDI, 0)` the gem-apply type, then
+`FUN_0065fec0` with kind 2 / 5 and the second word 0 / EDI. The tail
+runs `FUN_006280a0(item, 0x4000, 0x48, Item.cpp)` (a nonzero answer
+returns); `[EDI]` zero takes the recalc path — `FUN_0063bef0([EDI+0x60])`,
+`FUN_006235a0(EDI)` (a zero answer joins the last path), then, only
+when `FUN_0063bef0`'s answer is nonzero and differs from ESI, the
+`FUN_00629bb0(item, 0x2d)` lookup that drops the local (which starts at
+1) to 0 on a hit; otherwise the local stays 1. Then
+`FUN_006280a0(item, 0x100, 0x64, str)` and `FUN_00627910(EDI, item,
+local)` unless the check answers nonzero with the stack word zero. The
+last path uses tag 0x70 and the flag 1, with the same return gate: a
+nonzero `FUN_006280a0(item, 0x100, 0x70, str)` answer and a zero stack
+word return without calling `FUN_00627910`.
+
+The oracle scripts the mode word, both blocks, the line and the ten
+answers per case; 18 fixed cases and `--mutation-check` plants 18
+defects (mode asserts skipped or reline'd, the exit dropped, the null-ESI
+id, the id and gem-index offsets, the kinds swapped (the second word is 0
+on the gem path and EDI on the rune path), the
+gem-apply type and the fallback dropped, the tail gates inverted, the
+recalc local, the tags and the last flag) and catches each (run
+2026-12-16: `cd tools/emu && .venv/bin/python item_update_apply.py
+--exe /path/to/game.exe --mutation-check`).
+### Verified in the emulator: `FUN_004c1c90` (`client_item_free`)
+
+This is what `tools/emu/client_item_free.py` pins down against game.exe 1.14d.
+**ESI** the unit, one stack argument the item record, **ECX** whatever the caller
+left (`RET 4`; the answer is whatever `FUN_00465ee0` returns). The eleven callees
+are hooked as recorders or scripted deciders, so no game code below this function
+runs in the run.
+
+In order: `FUN_00627d40(record)` reads the worn spot (items-common-trace.md, the
+byte at item data `+0x44`; the record's own type at `+0` has to be 4 and its item
+data at `+0x14` non-null, else 0). A 4 or 5 is a hand, and then
+`FUN_0063d2b0([unit + 0x60], record)`, `FUN_00623d60(unit, record)`,
+`gfx_layer_flags_clear(unit, that byte)` and `inv_slot_item_by_mode(unit,
+[unit + 0x60], &record, spot)` run; the third argument is the address of the
+argument slot (`LEA EAX,[EBP + 8]` at `0x4c1cce`). The head and the record then go
+to `FUN_0063ad90`, which takes the item out of a grid
+(detach-item-from-container.md); a null result ends the body. With `[unit]` 0 the
+head goes to `FUN_0063bef0` and its result is dropped, then
+`FUN_006280a0(found, 0x100, 0x96, 0x6dab78)` runs; a null result there releases the
+item's stats through `FUN_006277f0(unit, found)` (inventory.md: the stats detach
+`FUN_0063aaf0` uses), and `FUN_0063be30(head, spot)` closes the body. The tail
+hands `unit_remove_table_a` the record's id (`+0xc`) and type (`+0`), or -1 and 6
+for a null record.
+
+Callers: `FUN_004c2e90` (`0x4c2efd`) and `FUN_004c3980` (`0x4c3a08`, `0x4c3a25`),
+the second the other player's weapon switch (weapon-switch.md), which passes the
+item `client_unit_find` located by id and the item of the parsed body slot. Neither
+call site sets ECX, so the value the getter runs with comes from the preceding
+call; that getter reads its stack argument only. 38 defects are planted and caught
+(run 2026-12-15: `cd tools/emu && .venv/bin/python client_item_free.py --exe
+/path/to/game.exe --mutation-check`, and the same at `--count 1`).

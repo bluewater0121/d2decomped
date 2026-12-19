@@ -99,6 +99,7 @@ size, `+0xc` 512 hash buckets. The bucket hash is
 | `FUN_0046e300` | Draws a unit's overlays (filtered by `+0x34` and kinds 6 and 8) at its screen spot (or its automap spot in the perspective modes for a unit that is null, not an item or an item in mode 3, shifted a quarter screen for a side panel as [bugs.md](bugs.md) #38 says), plus the motion offsets; an item's own x / y arguments replace the spot when neither is -1. A node is drawn when its `+0x34` flag agrees with the match argument; Overlay.txt `+0x81` may trigger `FUN_00477680`. A unit without a graphics record is fatal 0x271 and a bad Overlay.txt row 0x2d1 (`tools/emu/engine_overlay_place.py`) |
 | `FUN_0046f0c0` | Removes (`FUN_0046e040`) the first overlay of row n; for either kind 4 or 9, a match at either `+8` or `+0xc` also qualifies. A bad row is fatal (0xca9) after a unit and graphics record are found (`tools/emu/engine_overlay_remove.py`; removal hooked) |
 | `FUN_0046f170` | Removes all of a unit's overlays, saving the next pointer before each removal; a missing graphics record is fatal (0xccf; `tools/emu/engine_overlay_clear.py`, removal hooked) |
+| `FUN_004c6140` | The client's skill start (Skills.cpp): after its start sounds, the cast overlay: Skills.txt castoverlay (`+0x106`), or ItemCastOverlay (`+0x124`) when cast from an item (EDX ≠ −1) and that is positive. Played as kind 2 (`FUN_00470390(2, …)`, once) when 0 < row < the Overlay.txt count (`0x744304 + 0xbc0`) and the unit has no overlay of that row (`FUN_0046e100`). d2d: `rules::cast_overlay_starts`, on the caster's one-shot (`Fight` setup.cpp; `test_cast_overlay`) |
 | `FUN_004dad50` | Overlay.txt `+0x80` of row EAX (1 when out of range) |
 
 ## Drawing helpers
@@ -178,6 +179,8 @@ which returns 1:
 
 | Address | What |
 |---|---|
+| `FUN_00471620` | Places a unit's draw: without perspective (`0x47172a`..`0x471767`) the path's screen x and y (`FUN_00620650` / `FUN_006206b0`) plus half the drawn z (truncated) on both, then the drawn x and y; a height draws up and to the left. d2d: `rules::motion_screen` |
+| `FUN_00480810` | The client's unit tick: runs `FUN_004da350` on the unit before its type's do (a missile's `FUN_004d2c70`), unless the unit, not the local player, has `+0xc4` bit 23; so a client missile's launch (`FUN_004ce420`'s Blizzard shard) moves each frame it's ticked. d2d: `rules::motion_draw`, `tools/emu/motion_draw.py` |
 | `FUN_004da0b0` / `FUN_004da0d0` / `FUN_004da0f0` | Draw offset x, y, z (0 without a record) |
 | `FUN_004da110` / `FUN_004da130` / `FUN_004da150` | Position x, y, z in whole units (>> 11) |
 | `FUN_004da170` / `FUN_004da190` / `FUN_004da1b0` | Position x, y, z raw. x and y have no caller |
@@ -256,6 +259,21 @@ Changelog of what the checks changed in the rows above (each is also applied to 
 - `FUN_0046e300` writes the converted position back through its own x / y argument slots in the perspective path (`FUN_00620410` takes their addresses), then adds the three offset getters; the shift flag takes 8 off y.
 - `FUN_0046ee80` is `FUN_0046e300`'s caller for items: the overlays are drawn at the cel centre (half its width and height) with match 0 and mode 0xff; a failed request or load, or an off-screen cel, returns 0 before anything is drawn.
 - `FUN_004db7b0` returns 0 for a type above 6 and for type 5 (warp), and for the player / monster / object layer scan stops at the first layer value of 16 or more; the item class out pointer is written -1 first and set only when `FUN_00633640` finds the armour code.
+
+Overlay kinds at their wrap in `FUN_00470c30` (the counter `+0x18` past the frames `+0x1c`, the jump table at
+0x470e9c by kind - 1): 1, 3 and 8 loop (0x470e2a); 2 ends a tick on; 4 is removed for kind 3 overlays of its `+8`
+then its `+0xc` (0x470d7a); 5 holds its last frame; 6 loops after its wait; 7 is removed for a kind 4 of row 0x8c
+with 0x8d / 0x8e (Bone Armor's cast, front and back, 0x470e4e); 9 is removed for kind 8 overlays of its `+8` /
+`+0xc` while its state `+0x10` is on. Each node is ticked once a tick, the pass starting from the head after each,
+so one made in the pass (stamp `+0x2c` 0) is ticked in it too. `tools/emu/armor_overlays.py` runs kinds 3, 4 and 7
+(`rules::ArmorOverlays::tick`).
+
+A removal (`FUN_004d8660`, EBX the row; the unit on the stack) calls `FUN_0046f0c0` for each row of the row's
+1ofN (`FUN_00664740`): the first node from the head of that row, or a kind 4 / 9 naming it at `+8` / `+0xc`, is
+unlinked (`FUN_0046e040`). So Bone Armor losing a tier while a cast's kind 4 is up loses that cast to the front's
+removal and an older layer's back to the back's: from 300 / 300, a hit to 150 / 300 16 ticks in settles on two
+fronts and one back. `armor_overlays.py` runs it for real (1,500 lists, `inc-remove`); d2d's
+`rules::remove_overlay` (`test_armor_overlays`).
 
 Not checked: the transform-state branch of `FUN_0046da60` / `FUN_0046d9f0` (unit
 `+0xc8` bit 3 set) and the three Gfx.cpp functions that d2d already ports,

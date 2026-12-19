@@ -28,6 +28,7 @@ Or use [the launcher](../launcher/README.md), which finds them for you.
 | Upscale filter (default `pixelart`; also in the launcher) | `--toggle scalemode=nearest` (or `linear`) |
 | Straight into a new character | `--start-screen charcreate --start-class 1 --start-name Test` (class 0..6: Amazon, Sorceress, Necromancer, Paladin, Barbarian, Druid, Assassin) |
 | Don't touch your saves | `--no-save` |
+| A txt mod unpacked into the game folder (`data\global\excel\*.txt`), read before the MPQs as game.exe's `-direct -txt` | `--direct --txt` (or `-direct -txt`); without `--txt` each table is read from its `.bin`, as game.exe does |
 | Turn a d2d extra off | `--toggle autoloot=off,trans_roof=off,autoparty=off` |
 | Draw the hand into the frame, as game.exe (not the OS cursor) | `--toggle hwcursor=off` |
 | Attack or cast from a mouse's extra buttons | Configure Controls' first two rows, Attack / Use and Right-hand Skill (`--toggle click_keys=off` hides them) |
@@ -41,19 +42,19 @@ In game, Alt+Enter switches window / borderless fullscreen.
 ## Gamepad
 
 Any pad SDL knows (Xbox, PlayStation, Switch, Steam Deck) plays with one
-default layout, by button position. The first pad connected plays. Its
-buttons are shown by the names printed on that pad.
+layout, by button position. The first pad connected plays. Its buttons are
+shown by the names printed on that pad. In the field the face buttons and
+shoulders cast the skills put on them; in a panel they click and step.
 
 | Pad | In game | In the menus |
 |---|---|---|
 | Left stick | Walk (run follows the run toggle) | Move the cursor |
-| Right stick | Aim: turn to the thing to hit or use, without walking; with a panel open, move the cursor. Click: the skill picker (with a panel open: recentre). In the picker the d-pad hops, A on a skill button switches hands, A on a skill chooses it | Move the cursor |
-| A (south) / right trigger | Hit or use what's highlighted: a monster, an item, an NPC, an object or waypoint, a town portal, your corpse ("A  Talk" over the panel says what) | Left click |
-| B (east) | Right-hand skill; in a store or dialog: back | Back (Esc) |
-| Left trigger | Swap weapons (W) | |
-| Y (north) / X (west) | Inventory / character; in a store X buys or sells what the cursor is on | |
-| Left / right shoulder | Skill tree / automap; in a store the tab before / after | The screen's button before / after |
-| View (back) / Menu (start) | Quest log / game menu (Esc) | — / Enter |
+| Right stick | Aim: turn to the thing to hit or use, without walking; with a panel open, move the cursor; in the wheel, pick. Click: Interact, to talk, pick up or use what's highlighted (in a panel or a store: use the item under the cursor) | Move the cursor |
+| A / B / X / Y, LB / RB | The skill on that button (LT held: the second bank). In a panel A clicks and B backs out; X drops the inventory item or, in a store, buys; the shoulders step the panels or the store's tabs | A clicks, B backs out; the shoulders step the screen's buttons |
+| Right trigger | The main skill (Attack until you assign one): a fresh press also picks up, talks or uses | Left click |
+| Left trigger | Held: the second bank. A short tap swaps weapons | |
+| View (back) | The skill wheel: assign skills and actions | — |
+| Menu (start) | The panel list (Character, Inventory, Skill Tree, Automap, Quests, ...); in a panel, the game menu | Enter |
 | D-pad | Belt slots 1–4; with a panel open the cursor hops item to item | Up, down, left, right |
 | Left stick click | Walk / run toggle | |
 
@@ -62,14 +63,16 @@ keeps every button, left-handed sticks (the right stick walks),
 swapped confirm and back (a Nintendo pad's A and B), the dead zone and
 the cursor speed, as `pad_*` lines in `d2d.cfg`. The same screen sets
 the keyboard's keys, as game.exe does (kept beside the saves as
-`<name>.key` and `default.key`).
+`<name>.key` and `default.key`). A `d2d.cfg` from before this layout
+(no `pad_skill_buttons = 1`) has its button lines ignored: they were
+for the old layout, whose A was Attack / Use.
 
-Skill buttons is a third preset on that page (`pad_skill_buttons`). Fresh
-layouts are initialized once per character: the current left-click ability goes
-to RT and the right-click ability to RB (or their remapped destinations). Saved
+A character's buttons are set up the first time a pad plays it: the
+current left-click ability goes to RT and the right-click ability to RB (or
+their remapped destinations). Saved
 skill hotkeys fill available A/B/X/Y/LB positions, then alternate-bank positions,
 in saved order, skipping duplicates and unavailable skills. Existing files and
-explicit clears are preserved; switching presets never reseeds them. LT holds the
+explicit clears are preserved; a restart never reseeds them. LT holds the
 alternate bank; a short tap swaps weapons, but a skill chord never swaps.
 
 In the skill panel, highlight a learned skill and press the north button
@@ -80,7 +83,7 @@ bank II. Press a destination to assign; the resulting binding is shown and
 the editor stays open. View or Start finishes; held buttons cannot cast on exit.
 Inventory is available in Actions and through Start's panel menu.
 
-In this preset B closes panels; RS uses the hovered item. Tome prompts reflect
+B closes panels; RS uses the hovered item. Tome prompts reflect
 charges and availability. Identify waits for an unidentified target; B cancels.
 Shop stock shows Buy (X by default), and sellable bag items show Hold to sell
 (A by default). Labels follow remapped bindings. Attack / Use shows its action
@@ -90,10 +93,11 @@ chase enemies; the active aura stays labelled across banks.
 
 Assignments remain `<name>.padskills` beside the save. Older files with only
 one RT skill use it on LT+RT until assigned separately. Item-granted charged
-skills stay on the mouse fan. The original controller preset, mouse fan,
+skills stay on the mouse fan. The mouse fan,
 keyboard bindings and `.d2s` hotkeys retain their existing behavior.
 
 For the touch prototype, pass `--touch-controls` (or set `touch_controls = 1`).
+Android and iOS builds start with it on; `touch_controls = 0` turns it off.
 It has a movement area, fixed Attack / Use, four assigned skills, a latching
 I/II page switch and belt access on both pages. In Skills, tap a learned skill,
 then Assign, then a destination; Done returns. Touch assignments use separate
@@ -124,7 +128,7 @@ Settings live in `d2d.cfg`: `~/Library/Preferences/d2d` (macOS),
 Where d2d differs from game.exe on purpose: `docs/research/re/deviations.md`.
 
 Controller follow-up: D-pad character selection hides the pointer until mouse or
-analog movement; A confirms the highlighted character. In Inventory, the remapped Use input (RS by default in Skill Buttons mode)
+analog movement; A confirms the highlighted character. In Inventory, the remapped Use input (RS by default)
 activates an Identify tome/scroll. A or Use confirms an unidentified target;
 A otherwise picks up or moves inventory items, including usable tomes. B cancels. Identify items are not controller spell
 bindings. A bound Town Portal uses a charged tome carried in inventory directly from the field; opening the Inventory panel is unnecessary. An empty/missing tome or town restriction disables it.
@@ -142,13 +146,12 @@ remapped. Releasing movement stops without planning a new walk to a subtile
 centre, preserving facing. Physical touch tests are unavailable; Sidecar is
 not a native multitouch validation device.
 
-Controller Skill Buttons navigation: the run/walk control shows its actual
+Controller navigation: the run/walk control shows its actual
 remapped stick-click binding and current Run/Walk state. With Party, Quests,
 Character, Inventory, Skills or Options open, the configured previous/next
 shoulder inputs cycle that order with wraparound. A tab strip shows the current
 panel. Held items, Identify, Imbue and gold confirmation block switching with
-a visible explanation. Store tabs and classic controller shortcuts retain
-their existing behavior. Offline Party is informational.
+a visible explanation. In a store the shoulders step its tabs. Offline Party is informational.
 
 The radial uses D-pad Up/Down for pages, Left/Right for Skills/Actions and the
 aiming stick for selection. A separate 30% centre deadzone (or the user's

@@ -28,6 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      builds: ${{ steps.builds.outputs.builds }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -62,6 +63,29 @@ jobs:
             echo "code=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # The build matrix. Intel Macs only build a release (a tag): pull requests and pushes to main skip them.
+      # GitHub's exclude can't drop an include-only entry, so the list is made here.
+      - name: Which builds?
+        id: builds
+        env:
+          RELEASE: ${{ startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          # libsdl3-dev is only in 25.04+; ubuntu-latest (24.04) lacks it.
+          # Intel Macs: macOS 15's Homebrew bottles, so the .dmg needs 15 or later.
+          # Windows ARM64 is native (docs/design/platform-support.md), not x64 emulated:
+          # "Check the package's architecture" fails a binary of any other kind.
+          builds=$(jq -c --argjson release "$RELEASE" '[.[] | select($release or .os != "macos-15-intel")]' <<'EOF'
+          [
+            { "os": "ubuntu-26.04", "name": "Linux (GCC)" },
+            { "os": "macos-latest", "name": "macOS (Clang)" },
+            { "os": "macos-15-intel", "name": "macOS Intel (Clang)", "artifact_suffix": "-Intel" },
+            { "os": "windows-latest", "name": "Windows (MSVC)", "arch": "x64" },
+            { "os": "windows-11-arm", "name": "Windows ARM64 (MSVC)", "arch": "arm64", "artifact_suffix": "-ARM64" }
+          ]
+          EOF
+          )
+          echo "builds=$builds" >> "$GITHUB_OUTPUT"
+
   build:
     name: ${{ matrix.name }}
     needs: changes
@@ -84,25 +108,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # libsdl3-dev is only in 25.04+; ubuntu-latest (24.04) lacks it.
-          - os: ubuntu-26.04
-            name: Linux (GCC)
-          - os: macos-latest
-            name: macOS (Clang)
-          # Intel Macs. macOS 15's Homebrew bottles: the .dmg needs 15 or later.
-          - os: macos-15-intel
-            name: macOS Intel (Clang)
-            artifact_suffix: -Intel
-          - os: windows-latest
-            name: Windows (MSVC)
-            arch: x64
-          # Native ARM64 (docs/design/platform-support.md), not x64 emulated:
-          # "Check the package's architecture" fails a binary of any other kind.
-          - os: windows-11-arm
-            name: Windows ARM64 (MSVC)
-            arch: arm64
-            artifact_suffix: -ARM64
+        include: ${{ fromJSON(needs.changes.outputs.builds) }}
 
     steps:
       - uses: actions/checkout@v5
@@ -140,9 +146,17 @@ jobs:
           sudo apt-get "${apt_opts[@]}" autoclean -qq   # drop superseded versions from the cache
           sudo chown -R "$USER" ~/apt-archives          # so the cache step can read them
 
+      # Homebrew does not propagate --overwrite to qtbase's dependencies.
+      # Install Python directly on Intel, where the image already owns its links.
+      - name: Prepare Homebrew Python (macOS Intel)
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        run: |
+          brew install --overwrite python@3.15
+          "$(brew --prefix python@3.15)/bin/python3.15" -m pip --version
+
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install cmake ninja sdl3 openal-soft qtbase stormlib
+        run: brew install --overwrite cmake ninja sdl3 openal-soft qtbase stormlib
 
       # FFmpeg: Linux and macOS build a Bink-only one (apps/d2d/CMakeLists.txt).
       # Windows: prebuilt release binaries rather than compiling anything.
@@ -225,14 +239,32 @@ jobs:
         with:
           arch: ${{ matrix.arch }}
 
+      # ponytail: ccache-action unpacks its Windows zip with `unzip`, which
+      # Git for Windows dropped (runner image windows-11-vs2026-arm64
+      # 20261207.238.1 failed there). Windows' own tar.exe (bsdtar) reads
+      # zips; drop this step once the action stops calling unzip.
+      - name: unzip through Windows' tar (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          shim="$(cygpath -u "$RUNNER_TEMP")/unzip-shim"
+          mkdir -p "$shim"
+          printf '%s\n' '#!/bin/sh' '# unzip ARCHIVE -d DIR, as ccache-action calls it' 'exec /c/Windows/System32/tar.exe -xf "$1" -C "$3"' > "$shim/unzip"
+          chmod +x "$shim/unzip"
+          cygpath -w "$shim" >> "$GITHUB_PATH"
+
       # ccache 4.x handles MSVC too; CMake picks it up via
       # CMAKE_*_COMPILER_LAUNCHER. StormLib and CLI11 (FetchContent) share it.
-      # MSVC's /Z7 objects carry their debug info: Windows gets 2 GB.
+      # Sized to hold one whole build, so main's copy is all of it: GCC's
+      # RelWithDebInfo objects came to ~1.65 GB (1 GB held 456 of ~750
+      # compiles, 2026-11-23), MSVC's /Z7 ones ~0.9 GB (a cold ARM64 run).
+      # 3 x 1750M + 2 x 1250M stays inside the repo's 10 GB with room for
+      # the FFmpeg, Windows deps and Qt caches.
       - name: Set up ccache
         uses: hendrikmuhs/ccache-action@v1.2.24
         with:
           key: ${{ matrix.os }}
-          max-size: ${{ runner.os == 'Windows' && '2G' || '1G' }}
+          max-size: ${{ runner.os == 'Windows' && '1250M' || '1750M' }}
           # Only main saves: each branch run's ~1 GB copy pushed the repo past
           # GitHub's 10 GB and evicted main's, so builds started cold. PRs
           # restore main's.
@@ -269,7 +301,9 @@ jobs:
       # over days, so two runs get two images and miss each other's cache.
       # ponytail: an image whose system headers are newer than the cache
       # rebuilds Sentry every run; delete the sentry-* cache if that shows.
+      # Only a tag builds crash reports (-DD2D_SENTRY=ON), so only a tag needs it.
       - name: Sentry cache key
+        if: startsWith(github.ref, 'refs/tags/')
         id: sentry-key
         shell: bash
         run: |
@@ -286,6 +320,7 @@ jobs:
           echo "key=${key:0:16}" >> "$GITHUB_OUTPUT"
 
       - name: Cache Sentry (all platforms)
+        if: startsWith(github.ref, 'refs/tags/')
         uses: actions/cache@v4
         with:
           path: |
@@ -304,8 +339,10 @@ jobs:
           fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DD2D_TESTS_DEBUG_INFO=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DD2D_SENTRY=${{ startsWith(github.ref, 'refs/tags/') && 'ON' || 'OFF' }} \
             "${EXTRA_ARGS[@]}"
 
       - name: Configure (Windows)
@@ -333,6 +370,8 @@ jobs:
             -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded `
             -DCMAKE_POLICY_DEFAULT_CMP0141=NEW `
             -DD2D_CHECK_HEADERS=OFF `
+            -DD2D_TESTS_DEBUG_INFO=OFF `
+            -DD2D_SENTRY=${{ startsWith(github.ref, 'refs/tags/') && 'ON' || 'OFF' }} `
             "-DCMAKE_PREFIX_PATH=$sdl\cmake;$z" `
             "-DSDL3_DIR=$sdl\cmake" `
             "-DOPENAL_INCLUDE_DIR=$al_include" `
@@ -481,12 +520,20 @@ jobs:
   # clang-tidy reads compile_commands.json, not objects: it runs beside the
   # build instead of after it (4-7 min off a full sweep). Only FFmpeg's
   # headers (cached) and the launcher's main.moc need building first.
+  # Three runners, each a third of the list (every third line): a full sweep
+  # takes ~10 min a runner instead of ~30 on one. CI ok needs all three.
   tidy:
-    name: Names and includes
+    name: Names and includes (${{ matrix.shard }}/3)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    # Pull requests only: a tag or a push to main has no changed list, so it would tidy
+    # every file, and a release shouldn't wait on (or go red for) the style checks.
+    if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -540,22 +587,26 @@ jobs:
       # A cache miss leaves an ffmpeg_build target: build it for its headers.
       - name: Configure and generate
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          # With crash reports, as a release builds: their code is checked too (configured, not compiled).
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DD2D_SENTRY=ON
           targets=(d2d-launcher_autogen)
           if ninja -C build -t targets all | grep -q '^ffmpeg_build:'; then targets+=(ffmpeg_build); fi
           cmake --build build --target "${targets[@]}"
 
       # Names say what they hold and files include what they use (docs/PLAN.md
       # "Code style"): .clang-tidy's identifier-length and include-cleaner
-      # checks. A push to main sweeps everything (rot never lands); a PR
-      # narrows to the changed .cpp / .hpp so review is a couple of minutes,
-      # not ten. A header edit re-tidies every TU that includes it. The
-      # changed files come from the PR API so no extra git fetch is needed
-      # (`persist-credentials: false` above blocks git fetch anyway).
+      # checks. A push to main sweeps its own changes too, and a tag (or a
+      # compare that fails) everything; a PR narrows to its changed files
+      # (tools/tidy-pr-select.py): a header edit re-tidies the TUs that
+      # include it themselves and one for each header above it, a
+      # comment-only one a single TU. The changed files come from the PR API
+      # and the base from the event (the checkout has the history), so no
+      # git fetch is needed (`persist-credentials: false` blocks it anyway).
       - name: Names and includes
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           python3 -c "import json; print('\n'.join(sorted({e['file'] for e in json.load(open('build/compile_commands.json')) if '/_deps/' not in e['file'] and '/build/' not in e['file']})))" > tidy_files.txt
           # A PR: its files; a push to main: the push's (a failed compare,
@@ -571,13 +622,18 @@ jobs:
           # may be cut short, so tidy everything.
           if [ "$(grep -c . <<< "$changed")" -ge 100 ]; then changed=""; fi
           if [ -n "$changed" ]; then
-            grep -E '\.(cpp|hpp)$' <<< "$changed" > changed.txt || true
-            python3 tools/tidy-pr-select.py > tidy_files.txt
+            grep -E '\.(cpp|hpp|h|inc)$' <<< "$changed" > changed.txt || true
+            base=()
+            if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then base=(--base "$BASE"); fi
+            python3 tools/tidy-pr-select.py "${base[@]}" > tidy_files.txt
             if [ ! -s tidy_files.txt ]; then echo "Nothing to tidy" && exit 0; fi
             echo "Changed-files mode: $(wc -l < tidy_files.txt) files to tidy"
-            cat tidy_files.txt
           fi
-          xargs -P "$(nproc)" -n 1 clang-tidy -p build --quiet --extra-arg=-Wno-unknown-warning-option < tidy_files.txt
+          awk -v shard=${{ matrix.shard }} '(NR - 1) % 3 == shard - 1' tidy_files.txt > shard_files.txt
+          echo "This runner: $(wc -l < shard_files.txt) of $(wc -l < tidy_files.txt)"
+          cat shard_files.txt
+          if [ ! -s shard_files.txt ]; then exit 0; fi
+          xargs -P "$(nproc)" -n 1 clang-tidy -p build --quiet --extra-arg=-Wno-unknown-warning-option < shard_files.txt
 
   flatpak:
     name: Flatpak (${{ matrix.arch }})
@@ -589,7 +645,10 @@ jobs:
     timeout-minutes: 120
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:kde-6.11
-      options: --privileged
+      # The anonymous volume takes a copy of the image's runtimes: updating
+      # them in place on overlayfs fails with "Invalid cross-device link" on
+      # some runner images (20261111.127.1).
+      options: --privileged -v /var/lib/flatpak
     strategy:
       fail-fast: false
       matrix:
@@ -619,13 +678,10 @@ jobs:
           arch: ${{ matrix.arch }}
           build-dir: flatpak_app-${{ matrix.arch }}
           keep-build-dirs: true
-          # The action's default key is the manifest's hash: saved once, then
-          # restored as-is, its ccache ever staler. A key per run (the action
-          # appends the arch; restore takes the newest flatpak-builder-<arch>*)
-          # keeps it current. Only main saves, as for ccache above: a PR's
-          # copy (2.3 GB once) evicts main's.
-          cache-key: flatpak-builder-${{ matrix.arch }}-${{ github.run_id }}
-          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          # No cache: its 2.3 GB copy pushed the repo past GitHub's 10 GB
+          # and evicted the build jobs' ccaches, which every pull request
+          # waits on. Only pushes build the Flatpak, so it can run cold.
+          cache: false
 
       - name: Upload Flatpak Sentry debug information
         if: startsWith(github.ref, 'refs/tags/')
@@ -771,11 +827,169 @@ jobs:
           path: build/d2d-*-${{ matrix.artifact }}.*
           if-no-files-found: error
 
+  # The AppImage: the same install as the Linux package, built on Ubuntu
+  # 22.04 (glibc 2.35), the oldest base the AppImage catalog tests on.
+  # tools/appimage-deps-ubuntu2204.sh sets it up: GCC 14 from the toolchain
+  # PPA (22.04's GCC 12 has no <format>), with libstdc++ and libgcc linked
+  # statically (the PPA's libstdc++ needs GLIBCXX_3.4.33), Qt 6.8 from Qt's
+  # mirrors and SDL3 from source. tools/appimage.sh fails it when any ELF
+  # needs a newer GLIBC_ or GLIBCXX_ than 22.04 has.
+  # appimagetool and its runtime are tagged releases checked by sha256, so
+  # appimagetool fetches nothing itself. Unpacked in the container (no FUSE).
+  # Tags only: it builds with the compilers the build job already checks, so
+  # a pull request or a push to main has nothing new for it to catch.
+  # The DWARF ships beside the image, not in it (tools/appimage.sh's debug
+  # dir), as d2d-<version>-x86_64.AppImage-debug.zip; appimage-symbols
+  # sends both to Sentry.
+  appimage:
+    name: AppImage (x86_64)
+    needs: changes
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    timeout-minutes: 120
+    # A container's steps run in sh, dash: the cache key's ${key:0:16} needs bash.
+    defaults:
+      run:
+        shell: bash
+    env:
+      APPIMAGETOOL_VERSION: "1.9.1"
+      APPIMAGETOOL_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+      APPIMAGE_RUNTIME_VERSION: "20251108"
+      APPIMAGE_RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+    steps:
+      # git first, so checkout makes a repository (git describe's version).
+      - name: Install dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates curl git zip
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # every tag, for git describe's version stamp
+
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      # As the build job's: keyed on FFmpeg's version and configure options.
+      - name: FFmpeg cache key
+        id: ffmpeg-key
+        run: |
+          key=$(sed -n -e '/^set(D2D_FFMPEG_VERSION /p' -e '/set(ffmpeg_options/,/enable-decoder=/p' \
+            apps/d2d/CMakeLists.txt | git hash-object --stdin)
+          echo "key=${key:0:16}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: build/ffmpeg-*
+          key: ffmpeg-ubuntu2204-${{ runner.arch }}-${{ steps.ffmpeg-key.outputs.key }}
+          restore-keys: ffmpeg-ubuntu2204-${{ runner.arch }}-
+
+      # Prints D2D_APPIMAGE_PREFIX=<Qt>;<SDL3> as its last line.
+      - name: Install the toolchain, Qt and SDL3
+        run: |
+          tools/appimage-deps-ubuntu2204.sh "$RUNNER_TEMP/deps" | tee "$RUNNER_TEMP/deps.out"
+          echo "D2D_APPIMAGE_PREFIX=$(sed -n 's/^D2D_APPIMAGE_PREFIX=//p' "$RUNNER_TEMP/deps.out")" >> "$GITHUB_ENV"
+
+      - name: Build and install
+        env:
+          CC: gcc-14
+          CXX: g++-14
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DD2D_BUILD_TESTS=OFF \
+            -DD2D_CCACHE=OFF \
+            -DD2D_SENTRY=ON \
+            -DCMAKE_PREFIX_PATH="$D2D_APPIMAGE_PREFIX" \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+          cmake --build build
+          cmake --install build --prefix "$PWD/build/pkg"   # absolute: Qt 6.8's deploy refuses a relative one
+
+      - name: Download appimagetool and its runtime
+        run: |
+          mkdir -p "$RUNNER_TEMP/appimage"
+          cd "$RUNNER_TEMP/appimage"
+          curl -fsSLo appimagetool "https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL_VERSION/appimagetool-x86_64.AppImage"
+          curl -fsSLo runtime "https://github.com/AppImage/type2-runtime/releases/download/$APPIMAGE_RUNTIME_VERSION/runtime-x86_64"
+          printf '%s  appimagetool\n%s  runtime\n' "$APPIMAGETOOL_SHA256" "$APPIMAGE_RUNTIME_SHA256" | sha256sum -c -
+          chmod +x appimagetool
+
+      - name: Make the AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          version=$(git describe --tags --always | sed -E 's/-[0-9]+-g/-g/')   # as CMake's D2D_VERSION
+          MAX_GLIBC=2.35 MAX_GLIBCXX=3.4.30 \
+          APPIMAGETOOL="$RUNNER_TEMP/appimage/appimagetool" APPIMAGE_RUNTIME="$RUNNER_TEMP/appimage/runtime" \
+            tools/appimage.sh build/pkg "build/d2d-$version-x86_64.AppImage" build/appimage-debug
+          (cd build/appimage-debug && zip -qr "../d2d-$version-x86_64.AppImage-debug.zip" .)
+
+      # d2d from inside the image, without a window: its libraries resolve.
+      - name: Smoke test
+        run: |
+          cd "$RUNNER_TEMP"
+          "$GITHUB_WORKSPACE"/build/d2d-*.AppImage --appimage-extract >/dev/null
+          squashfs-root/d2d --help >/dev/null
+          test -x squashfs-root/d2d-launcher
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: d2d-AppImage-x86_64
+          retention-days: 90
+          path: build/d2d-*.AppImage
+          if-no-files-found: error
+
+      - name: Upload AppImage debug info
+        uses: actions/upload-artifact@v4
+        with:
+          name: d2d-AppImage-x86_64-debug
+          retention-days: 90
+          path: build/d2d-*.AppImage-debug.zip
+          if-no-files-found: error
+
+  # The AppImage's binaries (their .eh_frame unwinds) and its split DWARF
+  # (the symbols and lines) to Sentry. Its own job: the appimage job's
+  # 22.04 container has no npx.
+  appimage-symbols:
+    name: AppImage symbols to Sentry
+    needs: appimage
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: d2d-AppImage-x86_64*
+          path: appimage
+          merge-multiple: true
+
+      - name: Upload Sentry debug information
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: mindwerks
+          SENTRY_PROJECT: d2d
+        run: |
+          if [ -z "$SENTRY_AUTH_TOKEN" ]; then
+            echo "::notice::SENTRY_AUTH_TOKEN is not configured; AppImage crash reports will lack symbolicated stack traces."
+            exit 0
+          fi
+          cd appimage
+          chmod +x d2d-*.AppImage
+          ./d2d-*.AppImage --appimage-extract >/dev/null
+          mkdir debug
+          unzip -q d2d-*.AppImage-debug.zip -d debug
+          npx --yes @sentry/cli@3.8.0 debug-files upload --wait-for 60 \
+            --org "$SENTRY_ORG" --project "$SENTRY_PROJECT" \
+            squashfs-root/d2d squashfs-root/d2d-launcher squashfs-root/crashpad_handler debug
+
   # The one check the main ruleset requires: green when every job above
   # passed or was skipped for a docs-only change.
   ci-ok:
     name: CI ok
-    needs: [changes, build, tidy, flatpak, ports]
+    needs: [changes, build, tidy, flatpak, ports, appimage]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -784,14 +998,16 @@ jobs:
         run: exit 1
       - run: echo ok
 
+  # Publishes whatever built: one broken platform doesn't hold back the rest
+  # (CI ok still goes red, and re-running that job uploads its assets later).
   release:
     name: Publish release assets
-    if: startsWith(github.ref, 'refs/tags/')
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') }}
     needs:
       - build
       - ports
       - flatpak
-      - tidy
+      - appimage
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -812,6 +1028,38 @@ jobs:
           if ! gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "$REPOSITORY" \
               --title "D2: Decomped - $TAG" --generate-notes
+            NEW_RELEASE=1
           fi
           gh release upload "$TAG" --repo "$REPOSITORY" \
             release-assets/* --clobber
+          echo "NEW_RELEASE=${NEW_RELEASE:-0}" >> "$GITHUB_ENV"
+
+      # Posts the new release to Discord once: only the run that created it, after
+      # its assets are up (a re-run of the job finds the release and stays quiet).
+      # Skipped with no DISCORD_WEBHOOK secret set, as the gap map's announcement.
+      - name: Announce the release on Discord
+        if: env.NEW_RELEASE == '1'
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          TAG: ${{ github.ref_name }}
+          URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+        run: |
+          [ -n "$DISCORD_WEBHOOK" ] || exit 0
+          python3 - <<'PY'
+          import json, os, urllib.request, zlib
+          tag, url = os.environ["TAG"], os.environ["URL"]
+          messages = [
+              f"🔥⛧🔥 **A new release rises from the Burning Hells** 🔥⛧🔥\n"
+              f"😈 D2: Decomped **{tag}** is out\n💀 Claim it: {url}",
+              f"🕯️ **Stay awhile and listen...** 🕯️\n"
+              f"📜 Deckard Cain has word of **{tag}**: a new D2: Decomped release\n🔥 {url}",
+              f"✨ **A Horadric Cube transmutes a new build** ✨\n"
+              f"⛧ D2: Decomped **{tag}** is ready\n🩸 {url}",
+              f"💎 **A unique item drops!** 💎\n"
+              f"🟨 D2: Decomped **{tag}** lies on the ground. Pick it up before it vanishes\n🗡️ {url}",
+          ]
+          body = {"content": messages[zlib.crc32(tag.encode()) % len(messages)]}
+          request = urllib.request.Request(os.environ["DISCORD_WEBHOOK"], json.dumps(body).encode(),
+                                           {"Content-Type": "application/json", "User-Agent": "d2decomped-release"})
+          urllib.request.urlopen(request, timeout=30)
+          PY

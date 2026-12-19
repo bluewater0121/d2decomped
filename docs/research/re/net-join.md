@@ -28,7 +28,7 @@ it **over TCP**, to its own IP on port 4000, exactly like a remote joiner.
 Every other remote type, 9 included, only starts the client (`FUN_0052a750(0, 0x70ef20)`).
 
 `FUN_0044db30` (6 bytes, `mov eax, [0x7a0610]`) is the getter of that game type. Callers
-read it two ways: as "not 0" (the handler at 0x468960 (the Party key, apps/d2d/town/update.cpp:259) opens
+read it two ways: as "not 0" (the handler at 0x468960 (the Party key, apps/d2d/session/update.cpp:259) opens
 UI 0x16 only for a nonzero type; `FUN_004b4380` at 0x4b44f2) and, in the action throttle
 `FUN_00486d10` (0x486d10, 0x486d19), as 0 or 1 (both pass without the time check). Where a
 type of 1 is set was not traced: the store at 0x44d630 (in `FUN_0044d5f0`, the copy from
@@ -51,6 +51,24 @@ config +0x19) is the only write to the word in the code.
   - a blocking `connect`. On failure the socket (`DAT_00730ae0`) is set to -1.
 
   **The port is fixed at 4000.** No option changes it.
+
+  `FUN_0040e0d0` (the `host_address_string` row of `names.tsv`) takes the host in **ECX**. The sscanf-like
+  `FUN_00684bd5` runs it against `"%d.%d.%d.%d"` at 0x6cdea4; a return of 4 means the host was already a
+  dotted quad and that same pointer comes back (0x40e0ff). Otherwise the name goes to the resolver thunk
+  0x6b0192, whose result carries an address list at +0xc: when the list and its first entry are both
+  present, the entry's word goes to 0x6b013e and the text it returns is copied, NUL included, into the
+  static buffer at 0x75d040, which is the answer. A result with no address falls back (0x40e11f): the
+  error thunk 0x6b0168 must report 0x276d (10093), `FUN_0040d890` — the `WSAStartup(0x101)` wrapper (winsock-startup.md),
+  `NEG EAX; SBB EAX,EAX; ADD EAX,1` — must return non-zero, and the resolver runs a second time; that
+  second result sets a flag which makes the teardown thunk 0x6b0138 follow the copy, and the thunk is
+  also taken when the second result has no address. The other ways out return 0. The two thunks 0x6b013e and 0x6b0138 are
+  unnamed here: the delay-import slots at 0x6cc5xx hold 0x800000xx markers, so `game-functions.tsv` lists
+  them as `Ordinal_1260` and `Ordinal_11660`. Callers: `FUN_00434790` (0x434828) and `FUN_0052a680`
+  (0x52a6e8). `tools/emu/host_address_string.py` hooks the scan, the resolver, the error, the startup
+  wrapper, the text call and the teardown, seeds a host with two resolver results and compares the call
+  log, the answer, the registers, the teardown order and the buffer against a model written from the
+  disassembly; each planted defect diverges on one fixed case (29 of them on 2026-12-15).
+  Run: `cd tools/emu && .venv/bin/python host_address_string.py --exe ../../../deps/bin/game.exe --mutation-check`
 - **Connect wait** (`FUN_0052b050`) waits 100 ms for the connect thread. On success it sets `DAT_00882d04` = 1 and starts the receive thread
   (`FUN_0052ab00`, priority 1). It returns 2 for success, 0 for failure and 1 while still pending.
   `FUN_0044bad0` gives up after 10000 ms (0x2711) and calls `FUN_0044e380`, the disconnect.
@@ -92,7 +110,25 @@ config +0x19) is the only write to the word in the code.
 - **Send** (`FUN_0052ae50(len, flag, buf)`). The local modes deliver through `FUN_0052b690`. TCP goes to `FUN_0052ae00`,
   a single `send`. **C->S traffic has no length header and is not compressed.** The server
   frames it by id and size.
-- **Close** (`FUN_0052a7e0`) sets `DAT_00882d00`, waits 6 s for the thread, frees the queues and closes the socket.
+- **Close** (`FUN_0052a7e0`, no arguments, plain `RET`) sets `DAT_00882d00`, waits 6 s for the thread, frees the
+  queues and closes the socket. Under the lock at `0x882ce8` it frees `DAT_00882b34` (`.\SRC\Client.cpp` line
+  0xda) when that word is not null, zeroes it and sets `DAT_00882d00` to 1 before leaving the lock. Then
+  `WaitForSingleObject(DAT_00882cd8, 6000)`, the two queue frees with the lock in ECX and the list heads in EDX
+  (system first), `DeleteCriticalSection`, and the local-mode test `FUN_0052b7e0`: when it answers 0 the socket
+  word `DAT_00730ae0` goes to `FUN_0040d880` (`closesocket`, safesock.md) and is set to -1, after which the tail
+  jump at `0x52a882` calls `WSAGetLastError` (import `0x6cc598` through the thunk at `0x6b0168`).
+  `tools/emu/net_close_sequence.py` replaces the five import stubs by name and hooks the four local helpers, and
+  compares the event log, the three global words, EAX, ESP and EIP against a model written from the
+  disassembly; each planted defect diverges on one fixed case (30 of them on 2026-12-15).
+  Run: `cd tools/emu && .venv/bin/python net_close_sequence.py --exe ../../../deps/bin/game.exe --mutation-check`
+- **Queue free** (`FUN_0052b8b0`, ECX a lock, EDX the list head; called twice by `FUN_0052a7e0`, `0x52a840` and
+  `0x52a84f`): under the lock, frees each node (next at +0x20c; `.\SRC\D2Net.cpp` line 0x5d); returns 1.
+- **A checked local send** (`FUN_0052adc0`, DX the length, one stack argument): the length above 0x204 is the internal
+  error (line 0x1c6); else `FUN_0052b690` with the stack argument in ECX. No call, jump or pointer reaches it.
+- **Its own address** (`FUN_0052afe0`, the output; `ret 4`): `getsockname` (ws2_32 ordinal 6) on the socket
+  `DAT_00730ae0`, `inet_ntoa` (ordinal 12) of it, copied to the output (`FUN_004135d0`, no limit). No caller.
+- `FUN_0052a610` (ECX a value): outside the local modes (`FUN_0052b7e0` 0), sets `DAT_00882d04` (the connected flag
+  the connect wait sets) to it under the lock `0x882ce8`. No caller.
 
 ### Server side
 
@@ -139,6 +175,41 @@ config +0x19) is the only write to the word in the code.
   node**, so one frame usually holds several S->C packets. In an open game (game +0x6a
   = 1 or 2) the flush sends at most 3 nodes per client per pass. It runs every 40 ms or more (`FUN_0052fd90`).
   Three send failures in a row drop the client (`FUN_0052caf0`).
+- **QServer forwarders.** Each passes the server `DAT_00882d08` and its own arguments on (qserver.md):
+
+  | Function | Calls | Reached from |
+  |---|---|---|
+  | `FUN_0052b1f0` (x) | `qs_wait_event` | none |
+  | `FUN_0052b210` (a, b) | `FUN_006be390`: returns the dword at server +0xba8 + a × 4 and stores b there when b ≠ 0 | none |
+  | `FUN_0052b230` (a, b) | `qs_exempt_add` (ECX the server, EDX b, a on the stack) | none |
+  | `FUN_0052b2a0` | `qs_shutdown(server, [B0], 1)`, then `DAT_00882d08` = 0 | `0x44bdc2` |
+  | `FUN_0052b2d0`, `FUN_0052b2f0`, `FUN_0052b310` (a, b) | `qs_queue_pop` for class 1, 0 and 2 | the pump `FUN_0052cfe0` (`0x52d02c`, `0x52cfff`, `0x52d05c`) |
+  | `FUN_0052b490` (a, b, c) | `qs_client_ip_text` | `FUN_0052cc20` (three calls) |
+  | `FUN_0052b4b0`, `FUN_0052b4d0` (a) | `qs_client_ip`, `qs_client_socket` | none |
+  | `FUN_0052b510`, `FUN_0052b530`, `FUN_0052b550` (a, b, c) | `qs_hack_list_ip`, `qs_hack_unlist_ip`, `qs_disconnect_ip` | none |
+  | `FUN_0052b5a0` (x) | `qs_set_hack_callback`, only with a server | none |
+  | `FUN_0052b5e0` (client, v) | `qs_client_set_value`; for client 0 it keeps v at `DAT_00882d0c` instead | `0x52fad1`, `0x530dac` |
+  | `FUN_0052b610` (client) | `qs_client_value`; for client 0, `DAT_00882d0c` | six handlers (`0x52fee5` .. `0x5303e8`) |
+  | `FUN_0052b640` (ECX data, DX length, client) | `qs_inject`; a length above 0x204 is the internal error (line 0x209) | none |
+  | `FUN_0052b6d0`, `FUN_0052b700` (x) | `qs_wait`, `qs_stub_6bf600` | none |
+
+  "None" is no call, jump or pointer (byte scan).
+
+### The GS interface is never set
+
+The game-server interface `DAT_00883d50` (with its flag `DAT_00883d54`) that combat.md, party.md and this page
+test is stored only by `FUN_0052c0e0` (x; `ret 4`: the pointer = x and the flag 1, or both 0 for a null x;
+`0x52c0ec`, `0x52c0ff`, `0x52c0f1`, `0x52c105`), and nothing calls, jumps to or points at `FUN_0052c0e0`. A scan of
+every store encoding (`A3`, `89 /r`, `C7 05`, `87 /r`) to the four bytes finds only those, nothing takes its
+address, and it is zero in the image (`.data` past its raw end). So in game.exe it stays 0: every "with a GS
+interface" branch is dead. The TCP host itself runs, always on the path without one: stage 1 of the
+join, the `[02]` send and no idle timeout (below). `FUN_0052c3e0` (x; `ret 4`) is the same for
+`DAT_00883d3c` (= x) and `DAT_00883d40` (= 0), also with no caller; nothing reads those two (the immediate
+0x883d3c at `0x52c025` and `0x52db75` is the end of a 16-byte-record array in two loops).
+
+The client module's start `FUN_0044b400` (ECX kept at `DAT_007a0318`; returns `0x70ee0c`) calls `FUN_0052bda0`
+after the call at `0x44b403`, and its stop at `0x44b420` (no entry in `game-functions.tsv`) calls `FUN_0052bdb0`
+before its tail jump: both are a bare `ret`.
 
 ## Client record accessors
 
@@ -332,28 +403,207 @@ the buffer (`FUN_00413750`) is not 0x21. What the consumer of the summary does i
 ### More Game.cpp functions
 
 Read from each function's disassembly, with the callers from
-`game-calls.tsv`. Not run in `tools/emu`. Rows run in address order.
+`game-calls.tsv`. The first row is run in `tools/emu` (`threshold_count.py`,
+measured 2026-12-16); the rest are not. Rows run in address order.
 
 | Function | Operation | Callers |
 |---|---|---|
-| `FUN_0044cca0` | ECX n, stack m (`ret 4`): returns the count of the tests (m < 7), (n > 1), (n > 9), (n > 0x13), (n > 0x1d), signed compares, as a byte | `FUN_0044efa0` |
-| `FUN_0044cd70` | no args: `now` = `GetTickCount` (import at `0x6cc260`). When `DAT_007a049c` is below `now`: calls `FUN_00477dd0` (a C->S sender, its packet not traced here), `DAT_007a04a0` := now, `DAT_007a049c` := now + 5000. The bit test of `[[0x7a0438] + 0x1ef]` sets flags and nothing branches on it | `FUN_004565e0` |
+| `FUN_0044cca0` | `threshold_count`: ECX n, stack m (`ret 4`): returns the count of the tests (m < 7), (n > 1), (n > 9), (n > 0x13), (n > 0x1d), signed compares, as a byte. Verified by `tools/emu/threshold_count.py` (measured 2026-12-16) | `FUN_0044efa0` (the main loop, `0x44f1c5`, with a scaled counter as n and `DAT_007a04a8` as m) |
+| `FUN_0044cd70` | `ping_throttle`: no args: `now` = `GetTickCount` (import at `0x6cc260`). When `DAT_007a049c` is below `now`: calls `FUN_00477dd0` (a C->S sender, its packet not traced here), `DAT_007a04a0` := now, `DAT_007a049c` := now + 5000. The bit test of `[[0x7a0438] + 0x1ef]` sets flags and nothing branches on it. Verified by `tools/emu/ping_throttle.py` (measured 2026-12-16) | `FUN_004565e0` (`0x456600`) |
 | `FUN_0044ce90` | no args: `DAT_007a0664` := 1 when, first pass, `FUN_00469d90` (ECX 0x24, EDX 1) is nonzero and the key from `FUN_00469aa0` (ECX 0x24, EDX 1; 0xffff means none) is down in `GetAsyncKeyState` (the import at `0x6cc460`; the high bit of the 16-bit result). Otherwise the same pass with EDX 0; otherwise `DAT_007a0664` := 0. The two callees are not read beyond these arguments | `FUN_0044efa0` |
 | `FUN_0044d080` | no args: when `DAT_0070ef18` is 5, `FUN_0044b440` with ECX 2. Returns `DAT_0070ef18` | `FUN_0044b8a0` (call); `0070ee60` is a data reference |
-| `FUN_0044d390` | ECX: a text pointer, EDX: a centre x. Zeroes a 0xc8-byte buffer; `FUN_00524a30(ECX)` gives the value that `FUN_005267e0(buffer, EDX)` takes; `FUN_00501820(buffer)` gives a width W. Returns EDX minus W/2 with the sign added before the shift, so W/2 rounds toward zero. The three callees are not read beyond these arguments | `FUN_0044d3e0`, `FUN_0044e770` |
+| `FUN_0044d390` | ECX: a text pointer, EDX: a centre x. Named `text_center_x`. Zeroes a 0xc8-byte buffer; `FUN_00524a30(ECX)` gives the value that `FUN_005267e0(buffer, EDX)` takes; `FUN_00501820(buffer)` gives a width W. Returns EDX minus W/2 with the sign added before the shift, so W/2 rounds toward zero. The three callees are not read beyond these arguments. **Verified**: `tools/emu/text_center_x.py --mutation-check` | `FUN_0044d3e0`, `FUN_0044e770` |
 | `FUN_0044d510` | `DAT_007a062c` := 1 | `FUN_00482ef0` |
 | `FUN_0044d530` | ECX: `DAT_007a0628` := ECX | `FUN_00482ef0`, `FUN_004a2cb0` |
 | `FUN_0044d540` | returns `DAT_007a05f4` | `FUN_00477f70` |
 | `FUN_0044db60` | stack a0 with its low byte + 1 (`ret 4`). For i = 0 to 0x23: when `FUN_0061eae0(i, a0)` is nonzero, for j = 0 to 0x1f: `FUN_0061eb40(i, j, buf)` fills a 60-byte string, and when its first byte is neither '0' nor NUL, `FUN_00600790(&a0, buf)`. Then `FUN_00600790(&a0, 0x6d5d94)` and `FUN_00600790(&a0, 0x6d5d68)`, two fixed strings at those addresses. `FUN_00600790` and the three callees are not read beyond these arguments | `FUN_0044e100` |
 | `FUN_0044dce0` | no args: for the three pairs (index 1, table `0x70f2c4`), (2, `0x70f348`), (2, `0x70f360`): `FUN_004f59a0(index)` gives ECX, then `FUN_00451e10(ECX, EDX = table)`. The callees are not traced | `FUN_0044f360`, `FUN_004a5200` |
 | `FUN_0044dd20` | as `FUN_0044dce0` with `FUN_00451db0` for the call | `FUN_004a5200`, `FUN_004a5de0` |
-| `FUN_0044dff0` | ECX: a pair of dwords `{+0 base, +4 length}`. Returns 1 when the length is 0 or the time has run out (`base + length` at or below `GetTickCount`, unsigned); then both dwords are cleared. Otherwise returns 0 | `FUN_00455510` |
+| `FUN_0044c930` | ECX n: `DAT_007a0480` := n, `DAT_007a0484` := the n-th entry of the table at `0x70ef0c` (0 `0x44c990`, 1 `0x45fde0`, 2 `0x460190`): the step the client's frame calls to draw (menu.md "The pause") | the calls at `0x460550` and `0x460587` (ECX 1), `0x4605f0`, `0x460627`, `0x4606de` (ECX esi + 1) and `0x460720`, in code after `FUN_00460480` that Ghidra has no function for |
+| `FUN_0044d0a0` | (message; `ret 4`): `DAT_007a060d` + 1, the index of the beta screen `FUN_0044d100` shows (frontier-ring.md); message +0x18 := 1, +0x1c := 0; `FUN_00420290(message)`. So a click moves on to the next screen | none: the input table at `0x70f3c0` ({kind, message, handler}, 12 bytes each) gives it kind 0 messages 0x201 and 0x204 (left and right button down); `FUN_0044f360` registers the table (`0x44f612`) with the step `0x44d100` |
+| `FUN_0044d0d0` | (message; `ret 4`): as `FUN_0044d0a0`, but adds 1 only when bit 30 of message +0xc (the key's repeat bit) is clear | none: the same table, message 0x100 (key down) |
+| `FUN_0044d320` | EAX left, EBX bottom, stack width, height (`ret 8`): 1 when the mouse (`FUN_00468730`, `FUN_00468740`) is in left..left + width, bottom − height..bottom, inclusive. The same code as store.md's coin box test `FUN_00486820` | orphan (stubs.md) |
+| `FUN_0044d360` | (message; `ret 4`): when bit 30 of message +0xc is clear, `DAT_007a0608` := 1, the flag the OK button's release (`FUN_0044e4f0`, `0x44e543`) sets and `FUN_0044e770` tests at `0x44ebf5` to end the classic endgame screen (quests-act4.md); then message +0x18 := 1, +0x1c := 0 and `FUN_00420290`. So any key down that isn't a repeat ends the screen. d2d's `Screen::Endgame` (apps/d2d/main.cpp) ends only on OK | none: the endgame screen's input table at `0x70f418` gives it message 0x100; `FUN_0044f360` registers that table (`0x44f662`) with the step `0x44e770` when `DAT_007a0604` is set |
+| `FUN_0044daf0` | returns `DAT_007a04b0`, which `0x44cd24` (in `FUN_0044cce0`) sets to `DAT_007a04b4` / 3 and `FUN_0044efa0` clears (`0x44f10a`) | `FUN_00477980` (`0x4779f5`), after its frames-per-second count, when `DAT_007bb3a4` is set |
+| `FUN_0044dd90`, `FUN_0044de60` | the same code as storm-file.md's `FUN_00416770` (a link from a link offset) | orphan (stubs.md) |
+| `FUN_0044de10` | the same code as celcmp.md's `FUN_00601cc0`: ECX array, stack index, data (`+8`) + index × 12 | orphan (stubs.md) |
+| `FUN_0044df30` | the same code as celcmp.md's `FUN_00601e20`: the array's growth step | `FUN_00450040` (`0x450061`), `FUN_00450110` (`0x450131`) |
+| `FUN_0044df70` | the same code as celcmp.md's `FUN_00601e60`: n rounded up to a multiple of m | orphan (stubs.md) |
+| `FUN_0044df90` | the same code as celcmp.md's `FUN_00601e80`: a list set up with a link offset and an empty head | orphan (stubs.md) |
+| `FUN_0044dfb0` | ECX: the pair `FUN_0044dff0` takes. The milliseconds left (`base + length − GetTickCount`); 0 when the time has run out, and then both dwords are cleared | orphan (stubs.md) |
+| `FUN_0044dff0` | ECX: a pair of dwords `{+0 base, +4 length}`. Returns 1 when the length is 0 (without clearing the pair) or when a nonzero-length deadline has expired (`base + length` at or below `GetTickCount`, unsigned; then both dwords are cleared). Otherwise returns 0 | `FUN_00455510` |
 | `FUN_0044e040` | ECX: the same pair. Returns 0 when the length is 0 or the time has run out (then cleared); otherwise 1 | `FUN_0044e380`, `FUN_0044f360` |
+| `FUN_004512c0` | (code, buffer, size): the language DLL's error text. Fatal (line 0x81) while `DAT_007a070c` is 0; then the Storm `FormatMessage` wrapper `FUN_0041c430`; when that gives no text, copies "Stupid Lng.cpp error." into the buffer and returns 0, else 1 | none: `lng_dll_load` (`FUN_00451330`, game-frontier.md) hands it to `FUN_005177b2` in ECX (`0x4513e9`); that registration is not traced |
+| `FUN_00451920` | no args: saves the recording (`FUN_00451620`, game-frontier.md), then jumps to `DAT_007a2764` when it is set | none: `record_start` (`FUN_00451940`, `0x451940`) installs it through `FUN_005173d3`, which swaps the hook at `DAT_00881834` (read at `0x517436`, not traced) and returns the old one into `DAT_007a2764`, so the old hook still runs after it |
+| `FUN_00451e70` | ECX window: fatal (line 0x178) when null; registers the four message handler rows at `0x70f7e4` on it (`FUN_00451db0`, count 4), pushes a handler level (`FUN_00420360`), returns 1 | orphan (stubs.md) |
 | `FUN_0052da90` | ECX: a record. Null: fatal line 0x1063. When `+0x18` (a `CRITICAL_SECTION` pointer) is null: fatal line 0x1064. Else `LeaveCriticalSection(+0x18)` | `FUN_0052fa50`, `FUN_0052fd90`, `FUN_0052fee0`, `FUN_005300f0`, `FUN_00530190`, `FUN_00530270`, `FUN_00530300`, `FUN_005303d0`, `FUN_005306e0`, `FUN_005389a0`, `FUN_0053eff0`, `FUN_0053f3d0`, `FUN_005645e0` |
 | `FUN_0052e050` | ECX: a record, EDX: a value. Calls `FUN_0052ded0` (table `0x52dfb0`, the record on the stack) and then tail-jumps to `FUN_00555600` with ECX = the value, EDX = the record. Both callees are not traced, so only the call shape is written | `FUN_0059ef70`, `FUN_0059f0c0` |
 | `FUN_0052e6d0` | ECX: a record. `+0x48` is a counter that is incremented each pass; when it wraps to 0, `+0x4c` := 1. While `+0x4c` is nonzero, `FUN_0052e650(counter, +0x44)` runs; a 0 result returns the counter. Returns the counter when `+0x4c` is 0 | `FUN_005308c0`, `FUN_005308f0`, `FUN_00530930`, `FUN_00530bf0` |
 | `FUN_0052f940` | ECX: a record, EDX: a name. When the probe `FUN_0052f8b0(EDX)` is nonzero, the name is copied as it is to `+0x2a` (`FUN_004135d0`, bound 0x7fffffff). Otherwise the name is copied into a 16-byte buffer, cut to 11 bytes when its length is 13 to 15 (a longer name is copied whole), and the candidates are tried in order: name + `~%d` with EDX itself (the pointer, not a count; the format at `0x6e0754` is `~%d`), then `name~1` to `name~98` (format `%s~%d` at `0x6e074c`). The first candidate the probe accepts (nonzero) is copied to `+0x2a`. `name~99` is not copied: the fatal report (line 0x263) follows it either way. A name of 16 or more bytes is copied past the 16-byte buffer, and the first candidate can run past it too (bugs.md #112) | `FUN_00530930`, `FUN_00530bf0` |
 | `FUN_00530820` | ECX: a table object (mask at `+0x24`, bucket base at `+0x1c`, a list head at `+8`, a node base at `+4`); stack a0 (the key), a2, a3 (`ret 0x10`; a1 is not read). The bucket is `a0 & mask` (`FUN_00530600` is called on it, but both branches use the same index). Its address (`[+0x1c] + bucket * 12`) goes to vtable slot 1 (`[*ECX + 4]`) with a2 and a3, which returns a record's address. The record's link is at the record plus the dword at `+4` (the link's offset in a record); a result of 0 takes the head at `+8` as the link. A link already in a list is taken out first, then it is put in the list at `+8` (the pointers at +0 and +4 of the link), and a0 is stored at the record's first dword (`mov [eax], ecx` at `0x5308ad`). The result is not tested before that store | `FUN_005308c0`, `FUN_005308f0`, `FUN_00530930`, `FUN_00530bf0` |
+
+### `FUN_0052fee0` (`client_current_game`) borrows a client's game, locked
+
+ECX a client id — its three call sites pass one: `FUN_0053f3d0`, the class-1 pump handler described above,
+passes the dword at its argument's start and logs "[ProcessClientMessage] Client %d is not in any game" when
+the answer is 0; `FUN_005389a0`, which keeps a latency average on the pong path, compares the id with the
+records on its game's client list; `FUN_005306e0` logs it as the clientid of a `[JOIN 3]` character received
+from CS. The id goes to `FUN_0052b610` (`qs_client_value`, one pushed word) and its answer is looked up by
+`FUN_0052e860`, which answers with the game record whose lock `+0x18` it entered, or 0 ("The server's game
+list" below). The record comes back in EAX only when its client list carries this id (`FUN_005381c0`,
+`game_has_client_id`: ECX the record, EDX the id) — locked, for its caller to release with `FUN_0052da90`,
+whose caller list includes these three handlers. A membership miss unlocks that record first; a zero lookup
+answer runs no test and no unlock; either failure leaves 0 in EAX.
+
+`tools/emu/client_current_game.py` hooks the four callees with scripted replies and compares the run — call
+order, the key of the lookup, which record and id reach the membership test and the unlock, and EAX — with a
+model written from the disassembly; each planted defect diverges on one fixed case.
+
+Run: `cd tools/emu && .venv/bin/python client_current_game.py --exe ../../../deps/bin/game.exe --mutation-check`
+
+### `FUN_0052da90` (`server_record_unlock`) releases a record's lock
+
+ECX a record; `+0x18` holds its `CRITICAL_SECTION` pointer (the table above).
+A null record reports line 0x1063, and a record whose `+0x18` is null reports
+0x1064 — both through the shared fatal tail (formatter, report, exit(-1), no
+return). A held lock goes to `LeaveCriticalSection` through the import at
+`0x6cc214` and the function returns. Its thirteen callers are listed in that table's row; `client_current_game`
+above names three of them — the pump handlers that release a borrowed game
+with this unlock.
+
+Its twin is `server_game_unlock` (`FUN_0052df40`, frontier-ring.md): the same
+body shape with the record taken from `DAT_00882d34` instead of ECX, and the
+same two fatal lines. This entry is the generic one: it releases whatever
+record its callers hold.
+
+`tools/emu/server_record_unlock.py` watches an event log — the formatter's
+line constant, the report's text and site, exit's code, and the pointer
+`LeaveCriticalSection` receives (its import slot replaced by name) — against a
+model written from the disassembly; each planted defect diverges on one fixed
+case.
+
+Run: `cd tools/emu && .venv/bin/python server_record_unlock.py --exe ../../../deps/bin/game.exe --mutation-check`
+
+### The server's game list
+
+A host keeps its games in two places. The slot array at `0x882d38`
+holds 0x400 dwords, cleared by `FUN_00530690`; a game id (a u16, game
+`+0x28`) picks slot `[0x882d34 + id × 4]`, so ids run from 1, and a slot of 0
+or −1 is empty. The value in a slot is the key for the table object at
+`DAT_00883d38`: a hash table whose lock is at `+0x50` and whose lookup
+`FUN_0052e650` runs on `+0x44`. Its records are tagged
+`.?AUSGAMEDATA@@` (`0x70f56c`). `FUN_0052e860` (`server_game_find_locked`) looks a key up and returns the
+game with its own lock (`+0x18`) held, or 0 on a miss; checked directly by
+`cd tools/emu && .venv/bin/python server_game_find_locked.py --exe <game.exe> --mutation-check`. Most of the table's helpers are
+the same code as the `CELLIST` table's in celcmp.md, call targets aside
+(`tools/emu`, an instruction-by-instruction compare). The lookup itself is
+named `hash_table_lookup` (names.tsv): ECX the table, the stack key and a
+second word the body skips (`RET 8`); the bucket `key & +0x24` in
+`[ECX+0x1c]` is 12 bytes with the link offset at +0, a skipped word at +4
+and the record head at +8; a head that is 0 or negative (signed) answers 0,
+records compare `+0` against the key and chain through
+`[offset + record + 4]` while positive, and the answer is the record or 0
+(EDX carries the last offset sum, -1 on a first-record hit). XrefsTo
+measured 5 call sites (2026-12-17): `FUN_0052e6b0`, `FUN_0052e710`,
+`FUN_0052e770`, `FUN_0052e860` (`server_game_find_locked`) and
+`FUN_0052e6d0`. **Verified**: `tools/emu/hash_table_lookup.py --mutation-check`.
+
+The template's
+own copies for this table, `0x44ed20..0x451220`, come first below: the
+four vtables are `TSHashTable` `0x6d5e5c`, `TSHashTableReuse` `0x6d5e70`,
+`TSExportTableSimple` `0x6d5e84` and `TSExportTableSync` `0x6d5e98`, four
+slots each, and a record is 0x1df4 bytes. Their "same code" rows were
+checked with an instruction compare that masks call targets and addresses. The routines that
+lock `0x882d18` and read a slot by game id are unused in 1.14d, except
+`FUN_0052eff0`.
+
+Read from each function's disassembly and decompile, with callers from
+`game-calls.tsv` and a byte scan of game.exe for rel32 calls and raw
+pointers. Not run in `tools/emu`. Rows run in address order.
+
+| Function | Operation | Callers |
+|---|---|---|
+| `FUN_0044ed20`, `FUN_0044eda0` | the same code as celcmp.md's `FUN_00602110` (an item's link, or list + 4 when null) | orphan (stubs.md) |
+| `FUN_0044edc0`, `FUN_0044f890` | the same code as celcmp.md's `FUN_006022a0` (that link, unlinked) | orphan (stubs.md) |
+| `FUN_0044ee10`, `FUN_0044ee30` | the same code as celcmp.md's `FUN_006022f0` (a list set up with an offset and an empty head) | orphan (stubs.md) |
+| `FUN_0044ee90`, `FUN_0044fb80` | the same code as celcmp.md's `FUN_006023b0` (the same, the head zeroed first) | orphan (stubs.md) |
+| `FUN_0044f8e0`, `FUN_0044f930` | the same code as celcmp.md's `FUN_00602640`: ECX list, unlinks the first item until the head's `+8` is not positive | `FUN_0044f8e0`: the table's helpers below and `FUN_0052ff20`; `FUN_0044f930`: `FUN_0044fad0`, `FUN_0044fc20`, `FUN_00450760` |
+| `FUN_0044f980` | the same code as celcmp.md's `FUN_006026e0` (a new offset empties the list and sets it up again) | orphan (stubs.md) |
+| `FUN_0044fa00` | the same code as celcmp.md's `FUN_00602800`: ECX table, stack flag; `+0x10` = 0, empties the record list, then each bucket: flag 0 deletes each record (vtable slot 0), else only unlinks it | `FUN_00450210`, `FUN_00450520`, `FUN_004510b0` |
+| `FUN_0044fa90`, `FUN_0044fad0`, `FUN_0044fbe0`, `FUN_0044fc20`, `FUN_0044fdd0` | the same code as storm-file.md's `FUN_00418c60` (empty the list, unlink its head) | `FUN_0044fbe0`: the unwind handler `0x6ca010`; the others orphans (stubs.md) |
+| `FUN_0044fbb0` | ECX object, stack flags: `FUN_0044f820`, then freed (tag `delete`) with bit 0 | orphan (stubs.md) |
+| `FUN_0044fc60` | ECX record list: while its first record (`+8`) is positive, unlinks that record's `+0xc` and `+4` links and frees it (tag `.?AUSGAMEDATA@@`) | `FUN_00450690`, `FUN_00450760`, `FUN_004510b0` |
+| `FUN_0044fcf0` | the same code as celcmp.md's `FUN_00602b70` (empty, unlink the head, free with bit 0) | orphan (stubs.md) |
+| `FUN_0044fd80` | ECX array `{+4 count, +8 records}`: `FUN_0044f820` on each 0x1df4-byte record, then frees the records (tag `.?AUSGAMEDATA@@`) | `FUN_004500a0` |
+| `FUN_0044fe10` | the same code as celcmp.md's `FUN_00602f10` (the bucket array's reallocation), tag `.?AV?$TSExplicitList@USGAMEDATA@@@@` (`0x70f584`) | `FUN_00450040`, `FUN_00450110` |
+| `FUN_0044ff60` | the same code as celcmp.md's `FUN_00603060` (each bucket list emptied and its head unlinked, the data freed) | `FUN_00450090`, `FUN_00450210`, `FUN_004504d0`, `FUN_00450500`, `FUN_00450520` |
+| `FUN_00450090` | `jmp FUN_0044ff60` | the unwind handler `0x6ca01b` |
+| `FUN_004500a0` | the same code as celcmp.md's `FUN_006037e0`: unlinks the object's `+0x10` link, frees its records (`FUN_0044fd80`), frees it (tag `delete`) with bit 0 | orphan (stubs.md) |
+| `FUN_00450210` | `TSHashTable<SGAMEDATA,HASHKEY_NONE>`'s destructor, the same code as celcmp.md's `FUN_00603460`: its vtable (`0x6d5e5c`) back, `FUN_0044fa00(1)`, the buckets freed (`FUN_0044ff60`), the record list emptied and its head unlinked | `FUN_00450550`, `FUN_00450760` |
+| `FUN_004502a0`, `FUN_004508a0` | the same code as celcmp.md's `FUN_006024e0` (the insert, item and `where` given as items) | `FUN_00450390`; `FUN_00450fa0` |
+| `FUN_00450390` | (mode, extra, flags): a record of 0x1df4 + extra bytes (tag `.?AUSGAMEDATA@@`, flags \| 8), its links `+4..+0x10` zeroed, inserted by a non-zero mode (`FUN_004502a0`); celcmp.md's `FUN_006035a0` with this record | orphan (stubs.md) |
+| `FUN_004503f0`, `FUN_00450d60` | vtable slot 0: `FUN_0044f820` on the record, then freed (tag `.?AUSGAMEDATA@@`) | `0x6d5e5c`; `0x6d5e70`, `0x6d5e84`, `0x6d5e98` |
+| `FUN_00450420`, `FUN_00451000` | slot 1: a record as `FUN_00450390` makes one, linked at the list's tail (celcmp.md's `FUN_00603610` with this record) | `0x6d5e60`; `0x6d5e74`, `0x6d5e88`, `0x6d5e9c` |
+| `FUN_004504d0`, `FUN_00450550`, `FUN_004510d0`, `FUN_004511a0` | deleting destructors, the same code as storm-file.md's `FUN_00418b20` family: `FUN_0044ff60`, `FUN_00450210`, `FUN_00450760` and `FUN_00450760` respectively, then freed (tag `delete`) with bit 0 | `FUN_004504d0` orphan (stubs.md); slot 2 of `0x6d5e5c`, `0x6d5e70`, `0x6d5e84` |
+| `FUN_00450500` | the same code as celcmp.md's `FUN_00603760`: `FUN_0044ff60`, then `+0`, `+4`, `+8` = 0 | orphan (stubs.md) |
+| `FUN_00450520` | slot 3, the same code as celcmp.md's `FUN_00603780`: `FUN_0044fa00(1)`; `+0x10` and `+0x24` = 0; the buckets freed and `+0x14`, `+0x18`, `+0x1c` = 0 | `0x6d5e68` |
+| `FUN_00450580` | ECX chunk list: for each first chunk (`+8` positive), unlinks its `+0x10` link, unlinks the `+0xc` and `+4` links of each of its `+4` records (0x1df4 bytes each, at `+8`), frees the records (tag `.?AUSGAMEDATA@@`) and the chunk (tag `.?AV?$TSHashObjectChunk@USGAMEDATA@@VHASHKEY_NONE@@@@` (`0x70f5f4`)) | `FUN_00450690`, `FUN_00450760`, `FUN_004510b0` |
+| `FUN_00450680` | `push ebp; mov ebp, esp; pop ebp; jmp FUN_00450110` | orphan (stubs.md) |
+| `FUN_00450690` | `FUN_00450580`, then `FUN_0044fc60` | orphan (stubs.md) |
+| `FUN_004506b0` | `TSHashTable<SGAMEDATA,HASHKEY_NONE>`'s constructor: vtable `0x6d5e5c`, the record list (link offset 0xc), `+0x10..+0x20` zeroed, the mask `+0x24` = 3, four buckets (`FUN_00450110(4)`), each bucket list set to link offset 4 | `FUN_00451100` |
+| `FUN_00450760` | `TSHashTableReuse<SGAMEDATA,HASHKEY_NONE,0>`'s destructor: vtable `0x6d5e70` back, the chunks freed (`FUN_00450580`), the reuse list (`FUN_0044fc60`), the lists at `+0x3c` and `+0x2c` emptied and their heads unlinked, then `FUN_00450210` | `FUN_004510d0`, `FUN_004511a0`, `FUN_004511d0`, `FUN_00451220`, the static destructor `0x6cb3f0` |
+| `FUN_00450810` | the same code as bnclient.md's `FUN_0051d2f0`: the growth step, 8 (stored at `+0xc`) from 8 up, else the highest power of two in n (1 for 0) | `FUN_00450e70`, `FUN_00450ed0` |
+| `FUN_00450850` | n rounded up to a multiple of m (as source-sbig.md's `FUN_004210e0`) | orphan (stubs.md) |
+| `FUN_00450950` | a 0x1df4-byte `SGAMEDATA` record copied from another: the links `+4..+0x10` zeroed, every field from `+0x18` to `+0x1df0` copied (a 0x1000-byte block at `+0xf0`) | `FUN_00450d90` |
+| `FUN_00450d90` | ECX record array, stack n: `FUN_0044f820` on the records from n on, then reallocates to n records (`FUN_004133d0`, tag `.?AUSGAMEDATA@@`, flag 0x10); when that fails, allocates anew, copies each kept record (`FUN_00450950`), unlinks the old one and frees the old block | `FUN_00450e70`, `FUN_00450ed0`, `FUN_00450f50` |
+| `FUN_00450e70` | the same code as source-sbig-arrays.md's `FUN_00421630` (reserve n more, rounded up to the step when the flag is set) | orphan (stubs.md) |
+| `FUN_00450ed0` | appends one record: reserves one more (rounded up to the step), zeroes the new record's links, counts it, returns it | the `jmp` at `0x450f70` |
+| `FUN_00450f50` | the same code as bnclient.md's `FUN_0051d7f0` (reserve exactly n more) | orphan (stubs.md) |
+| `FUN_00450fa0` | (mode, extra, flags): a zeroed chunk of 0x18 + extra bytes (tag `0x70f5f4`, flags \| 8), inserted by a non-zero mode (`FUN_004508a0`) | orphan (stubs.md) |
+| `FUN_004510b0` | slot 3 of the other three vtables: `FUN_0044fa00(0)`, `FUN_00450580`, `FUN_0044fc60` | `0x6d5e7c`, `0x6d5e90`, `0x6d5ea4` |
+| `FUN_00451100` | `TSHashTableReuse<SGAMEDATA,HASHKEY_NONE,0>`'s constructor: `FUN_004506b0`, vtable `0x6d5e70`, the list at `+0x28` (link offset 4), the list at `+0x3c`, `+0x34` and `+0x38` = 0x10 | `FUN_00451170`, `FUN_004511f0`, `0x6ca9c5` |
+| `FUN_00451170` | `TSExportTableSimple<SGAMEDATA,HSGAMEDATA__*,0>`'s constructor: `FUN_00451100`, `+0x48` = `~this & 0xfffffff`, vtable `0x6d5e84`, `+0x4c` = 0 | orphan (stubs.md) |
+| `FUN_004511d0` | `DeleteCriticalSection(+0x50)`, then `FUN_00450760` | orphan (stubs.md) |
+| `FUN_004511f0` | `TSExportTableSync<SGAMEDATA,HSGAMEDATA__*,HSGAMEDATALOCK__*,CCritSect,0>`'s constructor: as `FUN_00451170` with vtable `0x6d5e98`, then `InitializeCriticalSection(+0x50)` (the lock at `+0x50` that the server's game table has) | orphan (stubs.md) |
+| `FUN_00451220` | slot 2 of `0x6d5e98`: `DeleteCriticalSection(+0x50)`, `FUN_00450760`, freed (tag `delete`) with bit 0 | `0x6d5ea0` |
+| `FUN_0052cbe0` | ECX client id: 1 when `FUN_00538b70` doesn't find the id (or the id table is off), else 0 | `FUN_0053f100`, C->S 0x6e (`0x53f343`): a 1 runs `FUN_00530270(id, 0)`, which reaches `FUN_0052caf0` (the drop) for a client on its game's list |
+| `FUN_0052cc10` | ECX x: `FUN_0053b220()`, then `FUN_0052b570(x)`. The callees are not traced | orphan (stubs.md) |
+| `FUN_0052daf0`, `FUN_0052db00` | return 1. The same code as `FUN_00564ca0` (frontier-ring.md) | `FUN_0053f100`: C->S 0x6a tests `FUN_0052daf0` (`0x53f2af`) before the game list, C->S 0x6c tests `FUN_0052db00` (`0x53f31b`) before `FUN_0052db10` (the upload) |
+| `FUN_0052dba0` | (a, b; `ret 8`): `*a` := `FUN_0040a040(0)`, `*b` := `DAT_00883d48` | orphan (stubs.md) |
+| `FUN_0052dbc0` | EBX: 128 unit chains. The count of units in all of them (the next unit: `FUN_00552db0`) | `FUN_0052ed10` (each of the five chain tables, `0x52edaa`..`0x52ede2`), `FUN_0052eff0` (players) |
+| `FUN_0052dc00` | returns its argument (`ret 4`) | orphan (stubs.md) |
+| `FUN_0052dc20` | EAX list head, EDI class id, stack flag (`ret 4`): a null head is fatal (line 0x139e). Walks the 0x90-byte nodes (next `+0x8c`) for the class id; found, `+4` (flag set) or `+8` (flag 0) + 1. Otherwise a new zeroed node (line 0x13af) with the id and that count at 1 goes in right after the head | orphan's callee (stubs.md): `FUN_0052f160` only |
+| `FUN_0052dfa0` | (n; `ret 4`): `DAT_00883d44` := n | the call at `0x44d5dd`, code Ghidra has no function for |
+| `FUN_0052e0a0` | the same code as celcmp.md's `FUN_00601b80` (enter `+0x50`, `*out` := 1 or −1) | orphan (stubs.md) |
+| `FUN_0052e0d0` | the same code as celcmp.md's `FUN_00601cb0` (1 when the argument is 1) | orphan (stubs.md) |
+| `FUN_0052e0e0` | the same code as celcmp.md's `FUN_00601d00` (key & `+0x24`) | orphan (stubs.md) |
+| `FUN_0052e440` | ECX game: for each client on the game's list (`+0x88`, next `+0x4a8`), `FUN_0052e320(game, 1)`, the flush. The client isn't passed, so the flush runs once per client | `FUN_005645e0` (`0x56460c`), right after the frame `FUN_0052d870` |
+| `FUN_0052e470`, `FUN_0052e570` | the same code as celcmp.md's `FUN_00602090` (leave `+0x50` when the flag is set) | orphan (stubs.md) |
+| `FUN_0052e490` | the same code as celcmp.md's `FUN_006021e0` (unlink a record's two links) | `FUN_0052e590`, `FUN_0052e5b0`, `FUN_0052e5d0` |
+| `FUN_0052e510` | the same code as celcmp.md's `FUN_00602260` (an item's next) | orphan (stubs.md) |
+| `FUN_0052e530` | the same code as celcmp.md's `FUN_00602310` | orphan (stubs.md) |
+| `FUN_0052e590`, `FUN_0052e5b0` | the same code as celcmp.md's `FUN_00602620` (unlink and delete a record) | orphan (stubs.md) |
+| `FUN_0052e5d0` | the same code as celcmp.md's `FUN_00602a10` (as `FUN_00602620`, then leave `+0x50` when the flag is set) | `FUN_0052e770` (`0x52e84a`, flag −1) |
+| `FUN_0052e600` | ECX list, stack item (`ret 4`): the item's next (0 when not positive), then unlinks the item (`FUN_0044f820`) and frees it (`FUN_00412650`, tag `0x70f56c`, line −2). Returns the next | orphan (stubs.md) |
+| `FUN_0052e6b0` | the same code as celcmp.md's `FUN_00603250` (the lookup: `FUN_0052e650(key, +0x44)`) | orphan (stubs.md) |
+| `FUN_0052e710` | the same code as celcmp.md's `FUN_00603400` (enter `+0x50`, look up, leave on a miss) | orphan (stubs.md) |
+| `FUN_0052e770` | ECX game key: closes the game. With the table set, enters its lock and looks the key up; a miss leaves the lock. With a GS interface (`DAT_00883d50`, its slot 0 set) calls slot 0 (game `+0x90`, frames `+0xa8` / 25); a bad code pointer is fatal (line 0x107c). A game without a lock is fatal (0x108d); else enters it, tears the game down (`FUN_0052c7f0`, act1-end.md) and deletes the record, leaving the table lock (`FUN_0052e5d0`, −1) | `FUN_0052e9c0` (`0x52ea90`), `FUN_0052fd90` (`0x52fe7c`, the empty-game close), `FUN_005645e0` (`0x564671`) |
+| `FUN_0052e8e0` | (client; `ret 4`): the game list. For each live slot whose game is found, one S->C 0xB2 (`FUN_0053b1b0`: ECX client, EDX game id `+0x28`, then the u16 `+0x8c` and a copy of the name `+0x2a`); then one with id 0xffff, 0 and an empty string | `FUN_0052e9b0` |
+| `FUN_0052e9b0` | ECX client: `FUN_0052e8e0(client)` | `FUN_0053f100`, C->S 0x6a (`0x53f2ba`) |
+| `FUN_0052e9c0` | the server's close-everything pass: a task-system teardown (`FUN_00564890`, Task.cpp, its only caller), then each live key of the 1024-slot table at `0x882d38`..`0x883d38` (values 0 and −1 are empty slots): a null `server_game_find_locked` result asserts line 0x1206; per client on the record's list (`+0x88`, next `+0x4a8`) packet B0 and 06 queues, the unit send, and while `client_save_ready` holds at record byte `+0x6a` in {1, 2} a spin over `FUN_0052e110`, then `FUN_00539da0`'s remove-and-save; last a null `+0x18` lock word asserts line 0x1064 instead of the usual leave and `FUN_0052e770`. Returns `0x883d38` | `FUN_0044cf20` (`0x44d04d`), `FUN_0044efa0` (`0x44f2f9`, under a `DAT_007a0610` test) |
+| `FUN_0052eb50` | (out, n; `ret 8`): zeroes n + 1 u16; for each live game, `out[min(+0x8c, n)]` + 1 | orphan (stubs.md) |
+| `FUN_0052ebe0` | (out, n; `ret 8`): zeroes n u16; for each live game, `out[min(+0xa8 / 7500, n − 1)]` + 1: the games by age in 7500-frame (5-minute) steps | orphan (stubs.md) |
+| `FUN_0052ec90` | (game id; `ret 4`): game `+0x8c`. No game: fatal line 0x12c6 | orphan (stubs.md) |
+| `FUN_0052ed10` | (game id, out; `ret 8`): 0 without a game; else fills a 0xb0-byte record and returns 1: `+0` id, `+4` game `+0x7c`, `+8` `+0x8c`, `+0xc..+0x1c` the unit counts (players, monsters, objects, items, missiles: `FUN_0052dbc0` on `+0x1120`..`+0x1920`), `+0x28..+0x3c` `+0x90..+0xa4`, `+0x40..+0x50` the five counters `+0x1d78`, `+0x1d84`, `+0x1d88`, `+0x1d74`, `+0x1dac` × 100 / `+0x1db4`, `+0x54` `+0x1db4` (above 200 the 0x48 bytes at `+0x1d70` are cleared), `+0x58` frames / 100, `+0x5c` (GetTickCount − `+0x1dbc`) / 60000, `+0x60` `+0xac`, `+0x64` name (16), `+0x74` `+0x3a` (16), `+0x84` `+0x4a` (32), bytes `+0x6b`, `+0x6c`, `+0x6e` at `+0xa4..+0xa6`, `+0xa8` the game flags (`FUN_0053fd40`), `+0xac` `+0x1c`. `FUN_0052fc20` writes the speed factor to `+0x1dbc` (network.md), so the minutes field reads it as if it were a start tick (bugs.md #133) | orphan (stubs.md) |
+| `FUN_0052ef70` | (out, n; `ret 8`): writes the ids (`+0x28`) of up to n live games as u16; returns how many | orphan (stubs.md) |
+| `FUN_0052eff0` | (game id; `ret 4`): the number of players in the game (`FUN_0052dbc0` on `+0x1120`); 0 without a game | `FUN_0044cf20` (`0x44cfa2`, id 1) |
+| `FUN_0052f160` | (game id, list, type; `ret 0xc`): for unit type 0..4 (chains `+0x1120 + type × 0x200`), counts each unit's class id (unit `+4`) into the list (`FUN_0052dc20`, flag 1); then for each node calls the type's entry in `0x73107c` (`0x52dcf0`, `0x52ddf0`, `0x52de40`, `0x52de80`, `0x52dec0`) with ECX = node + 0xc, EDX = the class id; a bad code pointer is fatal (line 0x1450). A type above 4 leaves the chain base 0 | orphan (stubs.md) |
+| `FUN_0052f3e0` | (out; `ret 4`): out[0..3] := 0; for each live game, out[0] + 1, out[1] + its monsters (`+0x1320`), out[3] + its players (`+0x1120`); out[2] stays 0 | orphan (stubs.md) |
+| `FUN_0052f720` | (record; `ret 4`): `FUN_0052f4c0(record[0], record[1], record + 8)`; returns 1 | orphan's callee (stubs.md): the thread start `FUN_0052f740` passes it to `CreateThread` (`0x52f78b`) |
+| `FUN_0052f740` | ECX a, EDX b, stack text (`ret 4`): a 0x108-byte record (line 0x1621) with a, b and the text (at most 0xff bytes, ended at `+0x107`), then `CreateThread(FUN_0052f720, record)` | orphan (stubs.md) |
+| `FUN_0052f7b0` | ECX name: the slot value of the game whose name (`+0x2a`) matches (`FUN_00413590`, no case), else 0 | orphan (stubs.md) |
+| `FUN_005302d0` | (name, a1; `ret 8`): the client id by name (`FUN_00538bf0`); 0 when absent, else `FUN_00530270` and 1 | orphan (stubs.md) |
+| `FUN_00530690` | the server's start: reads the registry value `Diablo II` / `PlayerPos` into `DAT_00883d4c` (`FUN_00414f10`), clears the 0x400 slots, initializes the lock `0x882d18`, then `FUN_005376c0`, `FUN_0052b5c0(FUN_005300f0)` and `FUN_00536f80`; returns 1 | the call at `0x44bcef`, right after `FUN_0052c0a0` and `DAT_007a0458` := 1; `0x44bb70` (the same store, then a jump here) has no reference |
 
 ### Verified in the emulator (`tools/emu/clients_small.py`)
 
@@ -407,6 +657,31 @@ case names), so a callee's fatal with the same line is not taken for the functio
   15 bytes and a NUL, no padding.
 - Not covered here: `FUN_00537b50` (the area-change fan-out, 442 bytes), `FUN_005389a0` (the ping average) and `FUN_00539da0` (1211 bytes).
 
+### The class byte at record `+8`: `FUN_006657c0`
+
+The lookup the record-creation paragraph above names: `tools/emu/class_row_lookup.py`
+verifies it against game.exe, scripting its globals. Fastcall (type in ECX, slot
+index in EDX), plain `ret`, EAX zero-extended. It reads the dword at
+`[0x96d500 + 4*EDX]` as a row base, adds type − 1, compares that index signed
+against the count at `[0x96d604]` and returns the byte at `[0x96d600] + idx ×
+0xf0 + 0x1e`. A type below 1 aborts on assert id `0xf5`; an index at or past the
+count on id `0xf8`, through `assert_caller_address` (argument pushed, function
+ignores it), the report to `0x408a60` with the string at `0x6cc837` and exit −1.
+
+The three globals are zero until `d2d_chartemplate_txt_load` runs: it loads
+chartemplate.txt into records of 0xf0 (`[0x96d600]`, count `[0x96d604]`) and then
+`FUN_00664b10` walks the rows, storing each new key byte's running row count as
+the row base for that key. The caller is `d2d_client_create` alone (XrefsTo): at
+`0x539abe` it passes the class argument byte (record `+0xc`) as type and the game
+info byte `[game + 0x1d28] + 0xc`, via `FUN_0053fea0`, as the slot, and stores AL
+at record `+8`.
+
+The oracle scripts the globals with a fake row-base table, count and data block,
+so both abort paths run under hooks on `assert_caller_address`, the report and the
+exit call, each observed as an event. 50 cases pass; `--mutation-check` plants
+four defects (bound check ignored, type minus one forgotten, stride 8 instead of
+0xf0, class byte at the row start) and catches each.
+
 ## Compression (S->C only)
 
 The compression is canonical Huffman over bytes. Only the 256 code lengths are stored.
@@ -424,6 +699,13 @@ The compression is canonical Huffman over bytes. Only the 256 code lengths are s
 - **Decompress** (`FUN_0040b260(dst=ECX, cap=EDX, src, n)`) works through a 32-bit window. It stops when the next code
   would need more bits than were loaded. The padding can never decode as a symbol, because the
   all-zero prefixes belong to the longest (11-bit) codes.
+- **Stats** (`FUN_0040b130(buf=ECX, n=EDX)`, statistics only, called from `FUN_0052b330`):
+  bumps the per-symbol 64-bit histogram at 0x75b7a0 (stride 8) and sums the code lengths into a
+  bit total; the encoded size is `((bits + 7) >> 3) + 1`, plus one more byte when that reaches
+  0xf0 (where the header word count becomes 2), and the three 64-bit totals at 0x75bfa0,
+  0x75bfa8 and 0x75bfb0 take the raw length, the encoded size and the header count — a zero
+  length still adds the encoded byte and the header word. Verified by
+  tools/emu/huffman_stats_note.py.
 - **Custom table**: the server may send `AF 81 <128 bytes>` at any time (client `FUN_0052a8d0`).
   Unmodified game.exe hosts never send it; no sender was found in the server code.
 
@@ -606,6 +888,8 @@ From state 4 on, the flush also runs `FUN_0052d980` and `FUN_0052da00`, which se
 the normal S->C game traffic: assign player 0x59, units, items and so on (network.md, and the S->C
 packet research).
 
+`FUN_0052c410` (`joined_act_corpse_sync`, names.tsv) runs on this path and walks the joined clients: for each client other than the one passed in EDX it builds two 0x5b packets with `FUN_0053c940` and, when the client's unit holds a corpse list at `+0x60`, sends scmd 0x8e per corpse entry whose id is not -1. Verified directly by `tools/emu/joined_act_corpse_sync.py` (--mutation-check, 2026-12-14).
+
 ### Summary
 
 ```
@@ -689,7 +973,12 @@ returned B3 chunks.
 
 - **Client**: sends C->S `[69]` (1 byte, `FUN_00477ee0`), from several callers (the menu, death, etc.).
 - **Host** (`FUN_005303d0`):
-  1. `FUN_0052ca10`: in an open game, every player is saved.
+  1. `FUN_0052ca10` (`host_save_each_player`, thiscall ECX the host): in an open game,
+     saves each player. It walks the client list at `[param_1 + 0x88]` through the `+0x4a8`
+     link and, for each client whose `client_player_unit` yields a live unit, calls
+     `serialize`; with no GS interface (`DAT_00883d50` = 0) it stops at that save per client.
+     The oracle `tools/emu/host_save_each_player.py` checks the walk and this dispatch; the
+     broadcast branch behind `+0x28` awaits its own pass with that interface traced.
   2. Queue `[05]` (DL = 5).
   3. Send all remaining B3 save chunks (below).
   4. Queue `[06]` (DL = 6).
@@ -717,6 +1006,16 @@ four steps inline, in another order (quit flag, we-left flag, 0x69, leave flag).
 | `DAT_0070ee8c` (`FUN_0044b880`, `mov [0x70ee8c], ecx`) | The quit-program flag. `FUN_0044b8a0` (the game's run function) sets it to 1 at 0x44b946 before its state loop. After state 1 (shutdown: `FUN_004fa550` .. `FUN_0044bb80`) it tests it at 0x44b98a: nonzero returns 0 (and `DAT_007a0440` = 0); zero returns 3 for config +0x19 of 2, 3, 6 or 7, else 4, so the front end comes back up. Every caller read here passes 0 (0x4b91c3, 0x4b4527, 0x4b9250, 0x44dd60, 0x44e3f3): leaving a game goes back to the menus, it doesn't quit. | `python3 tools/ghidra/fn.py 0044b880`, `fn.py 0044b8a0`, `uv run --project tools/emu python tools/emu/disasm.py 4b9180` |
 | `DAT_007a0674` (`FUN_0044c860`, `mov [0x7a0674], ecx`) | The "we left" flag: the client's own leave (C->S 0x69) has gone out. Set to 1 by the leave sequence (ECX 1 at 0x4b91cf, 0x4b4533, 0x4b9257), by `FUN_0044dd60` (0x44dd67) and by the message handler at 0x44e0b0 right after its `FUN_00477ee0` (0x44e0eb); set to 0 with `DAT_007a061c` at 0x44e366. Its getter (0x44c870, not a Ghidra function) has one caller, the code at 0x45ca60 (follows the S->C handler at 0x45ca30): in game types 7 and 9 with the flag clear it calls the disconnect `FUN_0044e380` with reason 8, i.e. a host-side end of the game that we didn't ask for is a disconnect with reason 8, and one we asked for isn't. | `python3 tools/ghidra/fn.py 0044c860`, `fn.py 0044e380`, `uv run --project tools/emu python tools/emu/disasm.py 45ca60 25` |
 
+`FUN_0044dd60` (33 bytes, GAME/Game.cpp) runs that sequence inline: `xor
+ecx, ecx`, then `FUN_0044b880` (ECX 0), `mov [0x7a0674], 1`, `FUN_00477ee0`,
+`mov [0x7a0620], 1`, plain RET. Its one caller is `FUN_00482ef0` at 0x4832ca,
+in the `[EBP-8] == 7` branch. Verified directly by
+`tools/emu/leave_game_inline.py` (--mutation-check, 2026-12-16): the oracle
+runs `set_quit_program` stock, hooks the send with a per-case answer, seeds the
+three flag neighborhoods with decoy dwords and compares the call log (ECX, ESP
+and the quit flag at the send), the echoed EAX and the final memory images
+against a model. Seven mutants, each caught by the fixed cases.
+
 ### D2Win shutdown (`FUN_004fa550`)
 
 The tail of both front-end runs and of the game's run function (callers
@@ -729,7 +1028,7 @@ It takes no arguments and always returns 1. Its calls, in order (0x4fa550..0x4fa
 | `FUN_00507140` | Closes the front end's pentspin sprite: `FUN_004faae0` (CloseFile, mpq-archives.md) on the dword `DAT_0087e96c` (menu.md says `FUN_005070d0` loads it), then stores 0 there. No arguments, no return value. | `python3 tools/ghidra/fn.py 00507140`, `uv run --project tools/emu python tools/emu/disasm.py 507140` |
 | `FUN_005015f0` | Releases the font table (`Src/D2WinFont.cpp` in `game-srcfiles.tsv`). Entries are 0x14 bytes, 14 of them: dword +0 at 0x841da8 + 0x14 * n, dword +4 at 0x841dac + 0x14 * n, until the pointer reaches 0x841ec4. Per entry: a non-zero +0 is closed with `FUN_004faae0` (CloseFile, mpq-archives.md) and zeroed; a non-zero +4 is freed with the debug free `FUN_0040b3c0(ptr, ".\Src\D2WinFont.cpp", 0x135, 0)` and zeroed. Then one more `FUN_004faae0` on the dword `DAT_00841da4`, set to 0. The other three dwords of an entry are not touched. Also called by `FUN_00456d80`. What loads the entries is not traced. | `python3 tools/ghidra/fn.py 005015f0`, `uv run --project tools/emu python tools/emu/disasm.py 5015f0` |
 | `FUN_004f59a0` | A getter: `mov eax, [0x7c8cbc]`, no arguments. `FUN_004fa550` pushes 0x21 before the call and never pops it: the 0x21 is the count argument of `FUN_00506e00` (`ret 4`), and the getter's result goes to that function's ECX. It is the window handle: `FUN_004f90a0` passes the getter's result to `GetWindowRect` as the HWND. | `python3 tools/ghidra/fn.py 004f59a0`, `uv run --project tools/emu python tools/emu/disasm.py 4fa550` |
-| `FUN_00506e00` | Removes a table of message handlers. ECX = the owner (a null ECX raises internal-error line 0x5a), EDX = the table, one stack dword = the count (`ret 4`); `FUN_004fa550` passes `DAT_007c8cbc`, 0x72dc48 and 0x21. The table is 33 entries of 12 bytes (kind, code, handler address). Per entry it calls `FUN_00506cf0(owner, kind, code, handler)`, which for a null owner raises line 0x30 and by kind calls `FUN_00420ab0` with a tag: kind 0 tag 0x534d5347, kind 1 0x534d5348, kind 3 0x534d5349, kind 2 0x534d534a (any other kind does nothing). `FUN_00420ab0` ends in `FUN_00426720(tag, object, code, handler)`, which looks the (tag, object) pair up in a hash (`DAT_00779300`) and unlinks the entry with that code, and that handler when non-zero, from its list (a critical section around it). Kind 0 with code 0x111, 0x101 or 0x100 raises lines 0x34, 0x35, 0x36 instead; the table has none. Entries of 0x72dc48 in order: kind 0 codes 0x200, 0xa0, 0x2a3, 0x201, 0x202, 0x204, 0x205, 0x102; kind 3 codes 0x8, 0x25, 0x27, 0x24, 0x23, 0x2e, 0x26, 0x28, 0x21, 0x22, 0xd, 0x52, 0x4e, 0x48, 0x1b, 0x9, 0x20, 0x11, 0x70, 0x4d; kind 0 codes 0x1c, 0x112; kind 2 codes 0x2c, 0x11; kind 0 code 0x20a. The mirror is `FUN_00506da0` (same arguments; null owner line 0x4d) calling `FUN_00506c40` (null owner line 0x13, lines 0x17..0x19 for the three window messages) per entry, which goes to `FUN_00420bf0`/`00420c10`/`00420c30`/`00420c50`; `FUN_004f8fe0` calls it with `FUN_004f59a0`, 0x72dc48 and 0x21 (0x4f8ff9..0x4f9011). That the 420bf0 family adds to the hash `FUN_00426720` removes from is not read. | `python3 tools/ghidra/fn.py 00506e00 00506cf0 00426720`, `uv run --project tools/emu python tools/emu/disasm.py 506e00`, table: `uv run --project tools/emu python -c "import sys; sys.path.insert(0,'tools/emu'); import emu; e=emu.Emu(); print([hex(e.r32(0x72dc48+4*i)) for i in range(99)])"` |
+| `FUN_00506e00` | Removes a table of message handlers. ECX = the owner (a null ECX raises internal-error line 0x5a), EDX = the table, one stack dword = the count (`ret 4`); `FUN_004fa550` passes `DAT_007c8cbc`, 0x72dc48 and 0x21. The table is 33 entries of 12 bytes (kind, code, handler address). Per entry it calls `FUN_00506cf0(owner, kind, code, handler)`, which for a null owner raises line 0x30 and by kind calls `FUN_00420ab0` with a tag: kind 0 tag 0x534d5347, kind 1 0x534d5348, kind 3 0x534d5349, kind 2 0x534d534a (any other kind does nothing). `FUN_00420ab0` ends in `FUN_00426720(tag, object, code, handler)`, which looks the (tag, object) pair up in a hash (`DAT_00779300`) and unlinks the entry with that code, and that handler when non-zero, from its list (a critical section around it). Kind 0 with code 0x111, 0x101 or 0x100 raises lines 0x34, 0x35, 0x36 instead; the table has none. Entries of 0x72dc48 in order: kind 0 codes 0x200, 0xa0, 0x2a3, 0x201, 0x202, 0x204, 0x205, 0x102; kind 3 codes 0x8, 0x25, 0x27, 0x24, 0x23, 0x2e, 0x26, 0x28, 0x21, 0x22, 0xd, 0x52, 0x4e, 0x48, 0x1b, 0x9, 0x20, 0x11, 0x70, 0x4d; kind 0 codes 0x1c, 0x112; kind 2 codes 0x2c, 0x11; kind 0 code 0x20a. The mirror is `FUN_00506da0` (same arguments; null owner line 0x4d) calling `FUN_00506c40` (null owner line 0x13, lines 0x17..0x19 for the three window messages) per entry, which goes to `FUN_00420bf0`/`00420c10`/`00420c30`/`00420c50`; `FUN_004f8fe0` calls it with `FUN_004f59a0`, 0x72dc48 and 0x21 (0x4f8ff9..0x4f9011). That the 420bf0 family adds to the hash `FUN_00426720` removes from is not read. Verified directly by `tools/emu/handler_table_unlink.py` (--mutation-check, 2026-12-14). | `python3 tools/ghidra/fn.py 00506e00 00506cf0 00426720`, `uv run --project tools/emu python tools/emu/disasm.py 506e00`, table: `uv run --project tools/emu python -c "import sys; sys.path.insert(0,'tools/emu'); import emu; e=emu.Emu(); print([hex(e.r32(0x72dc48+4*i)) for i in range(99)])"` |
 
 `FUN_004fa550` itself (0x4fa550..0x4fa581): store 0 in `DAT_007d55c4`; `FUN_004f9290`; `FUN_00507140`; `FUN_005015f0`; push 0x21; `FUN_004f59a0` (result to ECX); `mov edx, 0x72dc48`; `FUN_00506e00`; return 1. So it frees the D2Win list's leading nodes, closes the pentspin and the font table, then removes the 33 handlers. It reads no argument, and `FUN_00442150` and `FUN_004359d0` return other globals after it (`DAT_0077bda0`, `DAT_007795e8`). d2d: not ported (`git grep -n 004fa550 components apps tests` finds nothing); d2d has no handler registry to unwind.
 
@@ -737,9 +1036,10 @@ It takes no arguments and always returns 1. Its calls, in order (0x4fa550..0x4fa
 
 | Address | What | Evidence |
 |---|---|---|
-| `FUN_004359d0` | The front-end screen run (d2d: `apps/d2d/frontend.hpp:23` calls it the character-select init; only its tail is read here, and that reads the same, cited from the decompile, no oracle run). ECX = the record, kept in `DAT_007795d4`. Same frame as `FUN_00442150`: `FUN_004f8fe0` first, `FUN_004f90a0(1)` on each path, then the screen. The tail (0x4359d0 C lines after `LAB_00435c4a`): `FUN_004f9180(&LAB_004309b0)`, `FUN_004fa590(&LAB_00430bb0)`, `FUN_00515020`, a `Sleep(0)` loop while `FUN_00514fb0` is non-zero, `FUN_00515070`, `FUN_0042f480`, `FUN_0042ef50`, `FUN_00524e40`; it zeroes the six dwords at record +0xa5, +0xa9, +0xad, +0xb1, +0xb5, +0xb9; `FUN_004fa550`; returns `DAT_007795e8`. Its only reference is a data word at 0x70896c. d2d: it ports the screen's layout, not this shutdown (`frontend.hpp:23`, `scene.hpp:60` cite it for the init and the background draw). | `python3 tools/ghidra/fn.py 004359d0`, `python3 tools/ghidra/calls.py 004359d0` |
+| `FUN_004359d0` | The front-end screen run (d2d: `apps/d2d/frontend/frontend.hpp:23` calls it the character-select init; only its tail is read here, and that reads the same, cited from the decompile, no oracle run). ECX = the record, kept in `DAT_007795d4`. Same frame as `FUN_00442150`: `FUN_004f8fe0` first, `FUN_004f90a0(1)` on each path, then the screen. The tail (0x4359d0 C lines after `LAB_00435c4a`): `FUN_004f9180(&LAB_004309b0)`, `FUN_004fa590(&LAB_00430bb0)`, `FUN_00515020`, a `Sleep(0)` loop while `FUN_00514fb0` is non-zero, `FUN_00515070`, `FUN_0042f480`, `FUN_0042ef50`, `FUN_00524e40`; it zeroes the six dwords at record +0xa5, +0xa9, +0xad, +0xb1, +0xb5, +0xb9; `FUN_004fa550`; returns `DAT_007795e8`. Its only reference is a data word at 0x70896c. d2d: it ports the screen's layout, not this shutdown (`frontend.hpp:23`, `scene.hpp:60` cite it for the init and the background draw). | `python3 tools/ghidra/fn.py 004359d0`, `python3 tools/ghidra/calls.py 004359d0` |
 | `FUN_00442150` | ECX = a record pointer, kept in `DAT_0077bbd8`. Calls `FUN_004f8fe0` (the D2Win setup: font 1, pentspin load `FUN_005070d0`, the handler table `FUN_00506da0` on 0x72dc48 x 0x21), `FUN_004f90a0(1)` (resizes the window; failure prints "Failed to resize window... this is fatal!" and exits -1), `FUN_00441b70` (the screen itself: it clears `DAT_0077bda0`, reads the screen object at record +0x225 into `DAT_0077b09c`, null raises line 0xce7, and sets `DAT_0077bda0` to 4 when that object's method +0x68 returns 0), then `FUN_004fa550`. Returns `DAT_0077bda0`. Its only reference is a data word at 0x70cd14. The same shape as `FUN_004359d0`, which keeps ECX in `DAT_007795d4`, ends in `FUN_004fa550` and returns `DAT_007795e8`. | `python3 tools/ghidra/fn.py 00442150 004f8fe0 004f90a0`, `python3 tools/ghidra/calls.py 00442150` |
 | `FUN_00451880` | ECX = a 0x10-byte window-message record: +0 a frame stamp, +4 the message, +8 wParam, +0xc lParam. Raises internal-error line 0x12a unless +0 equals the frame clock `FUN_0044da90` (`DAT_007a0498`). Then `FUN_00420b00(hwnd, message, wParam, lParam, &0, &0)` with the window handle from `FUN_004f59a0`: that dispatches through the handler hash. It looks up tag 0x534d5347 with (hwnd, message), and then, by message, tag 0x534d5348 with the low word of wParam for 0x111 (WM_COMMAND), 0x534d5349 with wParam for 0x100 (key down), 0x534d534a with wParam for 0x101 (key up); if the window is not `DAT_007792f4` it repeats once with window 0; message 0x82 also calls `FUN_00420a10`. So the kinds of the 0x72dc48 table (above) are: 0 any message, 1 a command id, 3 a key down, 2 a key up. The only caller, `FUN_004519c0`, walks a queue (`PTR_DAT_0070f7a0`: chunks of 500 records of 0x10 bytes, index at chunk +0x1f44, end index at +8000, next chunk at +0x1f48; line 0x189 if the index passes 499) and plays the records in order while their stamp is due, stopping at the first one that is not (none at all once the clock `FUN_0044da90` reaches `DAT_007a2774`, which also clears `DAT_007a2788`); who fills the queue is not traced. | `python3 tools/ghidra/fn.py 00451880 00420b00 004519c0`, `uv run --project tools/emu python tools/emu/disasm.py 451880` |
+| `FUN_004519c0` | Void, no arguments: with `DAT_007a2788` set and `PTR_DAT_0070f7a0` pointing at a chunk, it reads the frame clock `FUN_0044da90`; once that reaches `DAT_007a2774` (signed) it clears `DAT_007a2788` and returns. Otherwise it walks the chunk's records in order, calling `FUN_00451880` on each whose stamp is due (`<=` clock), advancing the index at +0x1f44 per record and stopping at the first that is not; a chunk holds 500 records of 0x10 bytes (stamp at +0, end index at +0x1f40, next chunk at +0x1f48), and once the index reaches 500 with a next chunk present it points `PTR_DAT_0070f7a0` there. Only caller `FUN_0044efa0`. tools/emu/message_record_play.py walks it (names message_record_play) | `python3 tools/ghidra/fn.py 004519c0`, tools/emu/message_record_play.py |
 | `FUN_00451f10` | No arguments, 12 bytes: `FUN_004f59a0`, then `FUN_00420360(hwnd)`, which calls `FUN_00426370(tag, hwnd)` for tags 0x534d5348, 0x534d5349, 0x534d534a, 0x534d5347 and returns 1. `FUN_00426370` finds the (tag, window) node in the handler hash and, under the critical section, pushes a new level on it: a 0x10-byte record allocated at `.\SOURCE\SEVT.CPP` line 0x11c, whose +0xc holds the node's previous list (`node[3]`), becomes `node[3]`; it sets `DAT_007792f8`. So handlers added from now on sit above the existing ones. Its only caller is `FUN_0044f360` (the game's run function), at line 46 of the C: after `GetVersionEx`, `FUN_00475df0` and `FUN_00483310`, before `FUN_004680b0`. | `python3 tools/ghidra/fn.py 00451f10 00420360 00426370`, `python3 tools/ghidra/calls.py 00451f10` |
 | `FUN_00451f20` | The pair of `FUN_00451f10`: `FUN_004f59a0`, then `FUN_00420320(hwnd)`, which calls `FUN_004269c0(tag, hwnd)` for the same four tags. `FUN_004269c0` finds the node and reads the top level's +0xc (the level below): when it is 0 it calls `FUN_00426810(tag, window)`; otherwise it calls `FUN_00426210` and makes that lower level `node[3]` again. It sets `DAT_007792f8`. Its caller is the call at 0x44d569, in the unlisted function at 0x44d550 (`FUN_00475ef0`, `FUN_00468170`, `FUN_00451850`, `FUN_004794b0`, `FUN_00478a50`, `FUN_00451f20`, return 1), which is not in `game-functions.tsv`. What `FUN_00426210` and `FUN_00426810` do is not read. | `python3 tools/ghidra/fn.py 00451f20 00420320 004269c0`, `uv run --project tools/emu python tools/emu/disasm.py 44d550` |
 | call at 0x460557 (`FUN_004f59a0`; inside a function whose start is not in `game-functions.tsv`, between `FUN_00460480` and `FUN_00460730`) | The getter's result goes to ECX of `FUN_00451db0` with EDX 0x711d40 and a pushed count of 4 (0x460555..0x460563). `FUN_00451db0` is the register side of the same shape as `FUN_00506da0` (null ECX line 0x153; per 12-byte entry `FUN_00451c70(code, handler)`); `FUN_00451e10` (null line 0x166) takes the same arguments to undo it, and the code runs `FUN_00451bb0(0x460490)` between the two (0x460568..0x460580). The table at 0x711d40: kind 0 code 0x201 handler 0x45fe30; kind 0 code 0x202 handler 0x45fed0; kind 3 code 0x1b handler 0x45ffb0; kind 3 code 0xd handler 0x45ff70, i.e. with the tags above a mouse-down, a mouse-up, and key-down 0x1b and 0xd for the span of that call. That `FUN_00451e10` undoes `FUN_00451db0` is by its shape; its body past the first entry is not read. | `uv run --project tools/emu python tools/emu/disasm.py 460540`, `python3 tools/ghidra/fn.py 00451db0 00451e10` |
@@ -794,6 +1094,16 @@ on its own disk.
 
 A d2d host needs this later. `FUN_00477ca0` builds it, called from `FUN_0044f360` when the type is not 3, 7 or 9, with ECX = 0x7a05dc
 (the game name is the host character's name) and EDX = `FUN_0047a990()`.
+
+`tools/emu/logon_tcpip_packet.py` runs its own code under an emulator against a
+model of the disassembly (2026-12-14): the type byte maps from `DAT_007a0610`,
+the class/flag byte comes from `FUN_0047aa20` under `game_flags_bit8` or from
+`DAT_007a0522`, the language from `FUN_00525150`, the config fields read from the
+object at `DAT_007a0438` (+0x209 defaults to 4 then OR 0x100000) and the send is
+`FUN_0052ae50(0x2e, 0, buf)` with the two counters at `DAT_007a6af8`/`0x7a6b00`
+gaining 0x2e and 1. The builder copies `DAT_007a05c4`'s character name into offset
+0x15 last, so a long name overwrites the config fields it spans; the host-side
+check in `FUN_0052c330` (terminated strings, +0x29 < 0xf) catches that on arrival.
 
 | Off | Size | Field |
 |---|---|---|

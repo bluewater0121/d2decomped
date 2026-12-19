@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # d2d — the game binary. SDL3 windowing + streaming framebuffer texture;
 # devctl + screenshot still wired to the same in-memory buffer.
-find_package(SDL3 CONFIG REQUIRED)
+find_package(SDL3 CONFIG REQUIRED GLOBAL)   # GLOBAL: tests/ link SDL3::SDL3 too (test_press_position)
 # Sound: OpenAL (openal-soft), like ../thirdeye. cmake/FindOpenAL.cmake.
 find_package(OpenAL REQUIRED)
 
 # Crash reports: Sentry Native with its Crashpad handler, built here from
-# source, or (the Flatpak) prebuilt as its own module, which flatpak-builder
-# then caches between builds; that module installs the licenses itself.
+# source (-DD2D_SENTRY=ON: a release), or (the Flatpak) prebuilt as its own
+# module, which flatpak-builder then caches between builds; that module
+# installs the licenses itself.
 set(D2D_SENTRY_PREFIX "" CACHE PATH
     "Use the static crashpad Sentry Native installed here instead of building it (Flatpak)")
-if(D2D_GAME_ONLY)
-    # d2d alone: no Sentry, so no crashpad_handler beside it.
+if(D2D_GAME_ONLY OR NOT (D2D_SENTRY OR D2D_SENTRY_PREFIX))
+    # d2d alone, or a development build: no Sentry, so no crashpad_handler beside it.
 elseif(D2D_SENTRY_PREFIX)
     if(NOT D2D_FLATPAK)
         message(FATAL_ERROR "D2D_SENTRY_PREFIX is for the Flatpak: the packages ship crashpad_handler from this build")
@@ -277,61 +278,94 @@ if(ANDROID)
     target_link_libraries(d2d PRIVATE -llog -lOpenSLES)   # the static OpenAL Soft's own (log alone is our component)
 else()
     add_executable(d2d)
+    # Windows gives main 1 MB; main's and load_scene's frames come near it
+    # (Sentry D2D-B): 16 MB, as Android's main thread (main.cpp).
+    if(MSVC)
+        target_link_options(d2d PRIVATE /STACK:16777216)
+    elseif(WIN32)
+        target_link_options(d2d PRIVATE -Wl,--stack,16777216)
+    endif()
 endif()
 target_sources(d2d PRIVATE
     # One a line, in name order: a new file goes where it sorts. A subsystem
-    # split over several files keeps them in its own directory (devctl/, town/).
-    automap_reveal.cpp
+    # split over several files keeps them in its own directory (audio/, devctl/,
+    # frontend/, input/ (touch/ in it), items/, panels/, render/, session/, skills/).
     common.cpp
-    controls.cpp
-    cursor.cpp
     devctl/debug.cpp
     devctl/debug_fight.cpp
     devctl/debug_hero.cpp
     devctl/debug_level.cpp
     devctl/debug_net.cpp
-    frontend.cpp
-    gamemenu.cpp
-    gamepad.cpp
-    help.cpp
-    hireling.cpp
+    frontend/frontend.cpp
+    frontend/lobby.cpp
+    frontend/roster.cpp
     handheld_hud.cpp
     handheld_script.cpp
-    ingame.cpp
-    items.cpp
+    input/gamepad.cpp
+    input/loot_chooser.cpp
+    input/loot_radial.cpp
+    input/pointer_events.cpp
+    input/teleport_aim.cpp
+    input/touch/effects.cpp
+    input/touch/gestures.cpp
+    input/touch/input.cpp
+    input/touch/theme.cpp
+    input/touch/trade.cpp
+    input/touch/ui_sound.cpp
+    items/cursor.cpp
+    items/items.cpp
+    items/use_item.cpp
     load.cpp
-    lobby.cpp
     main.cpp
     netgame.cpp
-    panels.cpp
-    party.cpp
-    roster.cpp
+    options.cpp
+    panels/automap_reveal.cpp
+    panels/char_tooltips.cpp
+    panels/controls.cpp
+    panels/gamemenu.cpp
+    panels/help.cpp
+    panels/hireling.cpp
+    panels/panels.cpp
+    panels/party.cpp
+    panels/scroll.cpp
+    panels/store.cpp
+    panels/store_selection.cpp
+    render/ingame.cpp
+    render/object_frames.cpp
+    render/tile_blit.cpp
+    render/world_view.cpp
     scene.cpp
     scene/render.cpp
-    skilltree.cpp
-    store.cpp
-    tile_blit.cpp
-    town/ambient.cpp
-    town/controls.cpp
-    town/draw.cpp
-    town/handheld_page.cpp
-    town/handheld_panels.cpp
-    town/input.cpp
-    town/lan.cpp
-    town/net.cpp
-    town/setup.cpp
-    town/skillpad.cpp
-    town/touch.cpp
-    town/update.cpp
-    town/use_item.cpp
-    town/view.cpp
-    town/walk.cpp
+    session/ambient.cpp
+    session/controls.cpp
+    session/corpse_select.cpp
+    session/draw.cpp
+    session/handheld_page.cpp
+    session/handheld_panels.cpp
+    session/input.cpp
+    session/item_reconcile.cpp
+    session/lan.cpp
+    session/loot.cpp
+    session/near_players.cpp
+    session/net.cpp
+    session/setup.cpp
+    session/skillpad.cpp
+    session/staff_show.cpp
+    session/touch.cpp
+    session/touch_combat.cpp
+    session/touch_draw.cpp
+    session/touch_effects.cpp
+    session/touch_items.cpp
+    session/unit_filing.cpp
+    session/update.cpp
+    session/use_item.cpp
+    session/view.cpp
+    session/walk.cpp
+    skills/tree.cpp
     ui.cpp
-    use_item.cpp
     window.cpp
-    world_view.cpp
     $<$<PLATFORM_ID:Windows>:${PROJECT_SOURCE_DIR}/assets/icon/d2d.rc>)
-# The source dir too: a file in a subdirectory (devctl/, town/) includes
+# The source dir too: a file in a subdirectory (devctl/, session/) includes
 # the client's headers by name, as the files here do.
 target_include_directories(d2d PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
 # The version reaches main.cpp through build_info.hpp, not a define: a
@@ -341,7 +375,7 @@ target_link_libraries(d2d PRIVATE
     game net mpq d2s rules drlg txt userdir cof compcode dc6 dcc ds1 dt1 font palette tbl devctl screenshot switches
     SDL3::SDL3 CLI11::CLI11 ${OPENAL_LIBRARY})
 target_include_directories(d2d SYSTEM PRIVATE ${OPENAL_INCLUDE_DIR})
-if(NOT D2D_GAME_ONLY)
+if(TARGET sentry)
     target_compile_definitions(d2d PRIVATE D2D_WITH_SENTRY)
     target_link_libraries(d2d PRIVATE sentry)
 endif()
@@ -353,23 +387,33 @@ if(TARGET crashpad_handler)
         "$<TARGET_FILE:crashpad_handler>" "$<TARGET_FILE_DIR:d2d>")
 endif()
 # PS Vita (VitaSDK): d2d as eboot.bin in d2d.vpk, in the extended-memory
-# app mode (ATTRIBUTE2=12) that main.cpp's newlib heap counts on.
-# ponytail: no LiveArea art (a blank icon); add sce_sys/ when it's wanted.
+# app mode (ATTRIBUTE2=12) that main.cpp's newlib heap counts on. Its
+# bubble and LiveArea art: assets/icon/vita (console-icons.py).
 if(VITA)
     include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
     # std::thread and std::mutex: VitaSDK's specs link libpthread, whole, on -pthread.
-    target_link_options(d2d PRIVATE -pthread)
+    # __sce_headroom: VitaSDK's link script puts the data segment at the next 64 KiB
+    # after the code, and vita-elf-create needs room there for the SCE module data
+    # ("Cannot allocate N bytes for SCE data at end of segment 0; segment 1 overlaps"
+    # when the code ends a few KiB short of the boundary). The headroom the script
+    # adds before its ALIGN(0x10000) always leaves a further 64 KiB block.
+    target_link_options(d2d PRIVATE -pthread "LINKER:--defsym=__sce_headroom=0x4000")
     set(VITA_MKSFOEX_FLAGS "-d ATTRIBUTE2=12")
     vita_create_self(eboot.bin d2d UNSAFE)
-    vita_create_vpk(d2d.vpk DDEC00001 eboot.bin VERSION 01.00 NAME "d2d")
+    set(D2D_VITA_ART "${PROJECT_SOURCE_DIR}/assets/icon/vita")
+    vita_create_vpk(d2d.vpk DDEC00001 eboot.bin VERSION 01.00 NAME "d2d"
+        FILE "${D2D_VITA_ART}/icon0.png" sce_sys/icon0.png
+             "${D2D_VITA_ART}/bg.png" sce_sys/livearea/contents/bg.png
+             "${D2D_VITA_ART}/startup.png" sce_sys/livearea/contents/startup.png
+             "${D2D_VITA_ART}/template.xml" sce_sys/livearea/contents/template.xml)
 endif()
-# Nintendo Switch (devkitA64): d2d.nro for the homebrew menu (docs/switch.md).
-# ponytail: libnx's default icon; pass ICON when there's art.
+# Nintendo Switch (devkitA64): d2d.nro for the homebrew menu (docs/switch.md),
+# its icon assets/icon/switch.jpg (console-icons.py).
 if(NINTENDO_SWITCH)
     nx_generate_nacp(d2d.nacp NAME "d2d" AUTHOR "D2: Decomped" VERSION "${D2D_VERSION}")
-    nx_create_nro(d2d NACP d2d.nacp)
+    nx_create_nro(d2d NACP d2d.nacp ICON "${PROJECT_SOURCE_DIR}/assets/icon/switch.jpg")
 endif()
-d2d_check_headers(d2d_headers SUBDIRS devctl town LINK
+d2d_check_headers(d2d_headers SUBDIRS audio devctl frontend input input/touch items panels render session skills LINK
     ${ffmpeg_target}   # first: its headers before a system FFmpeg's in /opt/homebrew/include
     game net mpq d2s rules drlg txt userdir cof compcode dc6 dcc ds1 dt1 font palette tbl devctl screenshot switches
     SDL3::SDL3 CLI11::CLI11 ${OPENAL_LIBRARY})

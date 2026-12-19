@@ -7,12 +7,14 @@
 // Fight::pets_turn. Needs the game data.
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
 #include <combat.hpp>
 #include <fight.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <level.hpp>
 #include <level_ids.hpp>
 #include <rules.hpp>
 #include <world.hpp>
@@ -64,7 +66,7 @@ int main() try {
         const auto centre = [&](int subtiles) { return (std::floor(at_x * 5) + float(subtiles) + 0.5f) / 5; };
         for (const int off : { 6, 7 }) {
             Monster fallen = make_monster(*data, fallen_row, centre(off), at_y, rng, 0);
-            fallen.align = 0; fallen.hit_points = fallen.last_hp = fallen.stats.hit_points = 1000;
+            fallen.align = 0; fallen.hit_points = fallen.stats.hit_points = 1000;
             fight.monsters.push_back(std::move(fallen));
         }
         const int near_resist = fight.target_of(0).res[0], near_fire = fight.target_of(0).res[2];

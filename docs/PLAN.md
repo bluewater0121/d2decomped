@@ -94,17 +94,29 @@ and sound.
 
 | Area | Rules (`components/rules`, tested) | Game (`components/game`) | Client (`apps/d2d`) |
 |---|---|---|---|
-| Items, stores, gambling, hiring, potions | `rules.hpp` (`test_rules`) | `inventory.hpp`, `item_text.hpp` | `items.hpp`, `store.hpp`, `cursor.hpp`, `panels.hpp` |
-| Monsters: tables, spawning, stats | `monsters.hpp` (`test_monsters`) | `ai.hpp` (units, AI, missiles) | `load.hpp` (`load_monsters`) |
-| Monster AI: each MonAI's think, by act | `thinks.hpp`, `thinks/act1..5.hpp` (`test_monster_thinks`, `test_monster_ai`: the emu oracles' cases) | `ai.cpp` (`think`, the driver), `ai/act1..5.cpp` (each AI's game side) | |
-| Combat: Fighter, blows, speed, experience | `combat.hpp` (`test_combat`) | `fight.hpp` (`Fight`) | |
-| Drops: treasure classes, quality | `drops.hpp` (`test_drops`) | `loot.hpp` (`Loot`) | |
-| Skills: records, calc VM, levels, mana | `skills.hpp` (`test_skills`) | skill use in `fight.hpp` | `skillbar.hpp` (HUD buttons, picker, hotkeys) |
-| Level layout, outdoor generator | `components/drlg` (`test_drlg`, `test_outdoor`) | `gamedata.hpp` (`build_level`, `build_outdoor`) | |
+| Items, stores, gambling, hiring, potions | `rules.hpp` (the tables), `items/vendor.hpp`, `items/item_price.hpp`, `items/wear.hpp`, `items/item_gen.hpp`, `items/drink.hpp`, `monsters/hire.hpp` (`test_rules`) | `items/inventory.hpp`, `items/item_text.hpp` | `items/items.hpp`, `panels/store.hpp`, `items/cursor.hpp`, `panels/panels.hpp` |
+| Monsters: tables, spawning, stats | `monsters/monsters.hpp` (`test_monsters`) | `ai/units.hpp` (Monster, Foe, Missile), `ai.hpp` (their functions) | `load.hpp` (`load_monsters`) |
+| Monster AI: each MonAI's think, by act | `ai/thinks.hpp`, `ai/thinks/act1..5.hpp` (`test_monster_thinks`, `test_monster_ai`: the emu oracles' cases) | `ai.cpp` (`think`, the driver), `ai/act1..5.cpp` (each AI's game side) | |
+| Combat: Fighter, blows, speed, experience | `combat/combat.hpp` (`test_combat`) | `fight.hpp` (`Fight`) | |
+| Drops: treasure classes, quality | `items/drops.hpp` (`test_drops`) | `items/loot.hpp` (`Loot`) | |
+| Skills: records, calc VM, levels, mana | `combat/skills.hpp` (`test_skills`), `points.hpp` (stat and skill points) | skill use in `fight.hpp` | `skills/bar.hpp` (HUD buttons, picker, hotkeys) |
+| Level layout, outdoor generator | `components/drlg` (`test_drlg`, `test_outdoor`) | `gamedata/level.hpp` (`Level`, `build_level`, `build_outdoor`), `gamedata/spawning.hpp` (rooms in play) | |
 | The game server: levels, units, commands, the 25 Hz tick | | `world.hpp` (`World`), `protocol.hpp` (`Command`), `replication.hpp` (`View`) | |
-| The client: input, panels, camera, drawing | | | `town.hpp` (`Town`), `world_view.hpp` (drawing the level and units) |
+| The client: input, panels, camera, drawing | | | `session.hpp` (`ClientSession`), `render/world_view.hpp` (drawing the level and units), `input/` (pad, keys, `input/touch/`) |
 | Scripted-test verbs | | | `devctl/verbs.hpp`, `debug`'s sub-verbs in `devctl/debug_*.cpp` (+ info/screenshot/quit in `main.cpp`) |
-| World sounds | | `cues.hpp` (`Cues`, queued by the World) | `audio.hpp` (`play_cues`) |
+| World sounds | | `cues.hpp` (`Cues`, queued by the World) | `audio/audio.hpp` (`play_cues`) |
+
+**Folders and headers.** Each component is grouped by subject:
+`components/rules/` in `ai/`, `combat/`, `items/`, `monsters/`, `quests/`,
+`sound/`, `ui/` and `world/`, and `components/game/` in `ai/`, `character/`,
+`fight/`, `gamedata/`, `items/`, `npc/` and `world/`. A component's folders
+are on its include path, so a file there is included by name
+(`<skills.hpp>`). The client's folders (`audio/`, `devctl/`, `frontend/`,
+`input/`, `items/`, `panels/`, `render/`, `session/`, `skills/`) are named in
+the include (`"panels/store.hpp"`). A header holds declarations; bodies go in
+its `.cpp` (AGENTS.md 7). `GameData` holds the town, the MPQs and the act
+layouts by pointer: include `level.hpp` only where a `Level` is built or
+walked, `spawning.hpp` where rooms come into play.
 
 **The game and the client.** The game is `components/game`, namespace
 `d2d::game`: a library that `test_game` links alone, so nothing there may
@@ -158,9 +170,9 @@ walk flags.
 
 `World` (world.hpp) owns the game's state (level, player, merc, NPCs,
 rng) and hands references to its subsystems (`Fight`, `Loot`); the client
-(`Town`) only sends it commands (protocol.hpp) and reacts to its events
+(`ClientSession`) only sends it commands (protocol.hpp) and reacts to its events
 (docs/design/multiplayer.md). A new game system goes into the World or a
-subsystem it owns; a new panel or input into `Town`.
+subsystem it owns; a new panel or input into `ClientSession`.
 
 ## Code style
 
@@ -292,12 +304,12 @@ C. **Levels from stamps** — done: the generator builds one `ds1::Map`
    for the level; `finish_level` gives it the town's lookup + collision.
 D. **Leaving camp** — done: levels know their neighbours (`Level::near`),
    so collision, pathing and drawing carry on across the edge; walk over
-   the town's bridge and `Town::cross_level` hands the player (path,
+   the town's bridge and `ClientSession::cross_level` hands the player (path,
    merc, automap, music) to the Blood Moor. Walking toward a level that
    isn't built (Stony Field) logs "not implemented". ponytail: the
    neighbour's NPCs aren't drawn across the edge.
 E. **Monsters** — spawning done: game.exe's monster region and room
-   population (docs/research/re/monsters.md, `components/rules/monsters.hpp`,
+   population (docs/research/re/monsters.md, `components/rules/monsters/monsters.hpp`,
    `test_monsters`); the Blood Moor's monsters draw with rolled components
    and wander (MonWndr). Combat: click a monster to walk up and swing
    (the hit on AnimData's event frame, hit chance and damage from
@@ -471,7 +483,7 @@ below, so new features land on the new structure:
    0x730dc0 and handlers 0x6e0d18; S → C table 0x7114d0; game frames
    at 1000 / fps in FUN_0052fc20 → FUN_0052d870, flush every 40 ms).
 2. The split: done (2026-09-27). `World` (world.hpp) owns the game and
-   steps at 25 Hz; `Town` is its client: input → `Command` (protocol.hpp:
+   steps at 25 Hz; `ClientSession` is its client: input → `Command` (protocol.hpp:
    Move, UseSkill, Interact, Pickup, Resurrect), `Event`s back (level
    changed, open UI); monsters have unit ids; the camera slides between
    ticks; devctl `cmd` sends commands and the smoke test walks and
@@ -1103,7 +1115,7 @@ Next: missile synergies in the fight; then the hero's quest lines.
 Branch `sounds`, after Bret's Steam Deck playtest (no hit or miss sounds,
 A did nothing on a waypoint or a town portal):
 
-- The pad: an open waypoint counted as the field (`Town::pad_field`), so A
+- The pad: an open waypoint counted as the field (`ClientSession::pad_field`), so A
   never reached its rows; the cursor now starts on its first row. A also
   takes town portals and corpses. `tests/pad_use_d2d.py`.
 - Sounds, traced in game.exe's client (UnitSnd.cpp, Skills.cpp) and

@@ -4,6 +4,8 @@
 // synthetic Huffman table (no game.exe bytes): docs/design/net-join-plan.md
 // M1-M3.
 #include <allow.hpp>
+#include <ansi.hpp>
+#include <d2gs/bit_buffer.hpp>
 #include <d2gs/c2s.hpp>
 #include <d2gs/exe_tables.hpp>
 #include <d2gs/frame.hpp>
@@ -20,6 +22,9 @@
 #include <cstdio>
 #include <exception>
 #include <random>
+#include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 using namespace d2d::net;
@@ -134,6 +139,12 @@ int main() try {
     {
         const auto join = d2gs::c2s::join_request(3, "Tester");
         assert(join.size() == d2gs::c2s::kJoinSize && join[0] == 0x68 && join[7] == 3 && join[8] == 0x0e && join[0x15] == 'T');
+        // 0x44, an object's item panel (FUN_00478700): 17 bytes, our unit, the object, the item, the action.
+        const auto place = d2gs::c2s::object_item(0x11223344, 0x55, 0x66, 3);
+        assert(place.size() == 17 && place[0] == 0x44 && place[1] == 0x44 && place[4] == 0x11 && place[5] == 0x55 && place[9] == 0x66 && place[13] == 3 && place[16] == 0);
+        // 0x3d, a door under the cursor (FUN_00466de0 -> FUN_00478680): 5 bytes, the object.
+        const auto hover = d2gs::c2s::door_hover(0x01020304);
+        assert(hover.size() == 5 && hover[0] == 0x3d && hover[1] == 0x04 && hover[4] == 0x01);
         const auto save = save_of(2516);
         const auto chunks = d2gs::c2s::save_chunks(save);
         std::size_t total = 0;
@@ -156,6 +167,45 @@ int main() try {
         assert((d2gs::c2s::select_skill(0, false) == d2d::net::Bytes{ 0x3c, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff }));
         // 0x31: 9 bytes, the host's size check (54ba90); Atma's 304 heard.
         assert((d2gs::c2s::quest_message(0x12345678, 304) == d2d::net::Bytes{ 0x31, 0x78, 0x56, 0x34, 0x12, 0x30, 0x01, 0x00, 0x00 }));
+        // FUN_00597e20 sends A1/S1 through these two correction-bearing forms.
+        const d2d::net::Bytes point_packet{ 0x6b, 123, 0, 0, 0, 12, 111, 0, 222, 0, 0, 0, 77, 1, 188, 1 };
+        const auto at_point = d2gs::s2c::monster_command(point_packet);
+        assert(at_point && at_point->id == 123 && at_point->command == 12 && !at_point->target);
+        assert(at_point->point && at_point->point->first == 111 && at_point->point->second == 222);
+        assert(at_point->correction && at_point->correction->first == 333 && at_point->correction->second == 444);
+        const d2d::net::Bytes unit_packet{ 0x6c, 123, 0, 0, 0, 10, 0, 142, 2, 0, 0, 0, 77, 1, 188, 1 };
+        const auto at_unit = d2gs::s2c::monster_command(unit_packet);
+        assert(at_unit && at_unit->command == 10 && !at_unit->point && at_unit->correction == at_point->correction);
+        assert(at_unit->target && at_unit->target->first == 0 && at_unit->target->second == 654);
+        assert(!d2gs::s2c::monster_command(std::span(point_packet).first(15)));
+        auto uncorrected = point_packet;
+        uncorrected[0] = 0x69;
+        uncorrected.resize(12);
+        const auto command_without_correction = d2gs::s2c::monster_command(uncorrected);
+        assert(command_without_correction && !command_without_correction->correction);
+        // FUN_0045df00 and FUN_0045df60 dispatch the two skill packet forms.
+        const d2d::net::Bytes council_target{ 0x4c, 1, 63, 0, 0, 0, 62, 0, 3, 0, 1, 0, 0, 0, 0, 0 };
+        const d2d::net::Bytes council_point{ 0x4d, 1, 63, 0, 0, 0, 62, 0, 0, 0, 3, 0x4b, 0x16, 0x83, 0x13, 0, 0 };
+        const auto target_cast = d2gs::s2c::unit_skill(council_target);
+        assert(target_cast && target_cast->type == 1 && target_cast->id == 63 && target_cast->skill == 62 && target_cast->level == 3 && !target_cast->point);
+        assert(target_cast->target && target_cast->target->first == 0 && target_cast->target->second == 1);
+        const auto point_cast = d2gs::s2c::unit_skill(council_point);
+        assert(point_cast && point_cast->type == 1 && point_cast->id == 63 && point_cast->skill == 62 && point_cast->level == 3 && !point_cast->target);
+        assert(point_cast->point && point_cast->point->first == 5707 && point_cast->point->second == 4995);
+        assert(!d2gs::s2c::unit_skill(std::span(council_target).first(15)));
+        assert(!d2gs::s2c::unit_skill(std::span(council_point).first(16)));
+        // FUN_0045ee20 reads the selected ItemStatCost fields as signed.
+        std::array<std::pair<int, int>, 97> send_widths{};
+        send_widths[67] = send_widths[68] = {10, 0};
+        send_widths[93] = send_widths[96] = {9, 0};
+        // The same stat list is decoded by game.exe in council_host_packets.py.
+        const std::array<std::uint8_t, 11> state_bytes{ 0x43, 0xc4, 0x27, 0xe2, 0x7c, 0x17, 0x0a, 0x60, 0xec, 0xff, 0x07 };
+        d2gs::BitReader state_bits(state_bytes);
+        const auto rates = d2gs::s2c::read_state_stats(state_bits, send_widths);
+        assert(rates && rates->animation.velocity == -30 && rates->animation.attack_rate == -50
+            && rates->animation.ias == 20 && rates->animation.frw == -10);
+        d2gs::BitReader truncated_state(std::span<const std::uint8_t>(state_bytes).first(10));
+        assert(!d2gs::s2c::read_state_stats(truncated_state, send_widths));
         // 0x27 mode 1: Atma's greeting (kind 0) and a topic (kind 2); a lone
         // kind 3 is a number, not lines. 0x5d's record 8 (Radament) is word 9.
         d2d::net::Bytes info(40, 0);
@@ -166,7 +216,13 @@ int main() try {
         assert(lines && lines->id == 0x44 && lines->lines.size() == 2 && lines->lines[0].message == 304 && lines->lines[0].greet && !lines->lines[1].greet);
         info[6] = 1; info[8] = 3;
         assert(!d2gs::s2c::npc_lines(info));
-        assert(d2gs::s2c::quest_word_of_record(8) == 9 && d2gs::s2c::quest_word_of_record(1) == 1 && d2gs::s2c::quest_word_of_record(30) == 34 && d2gs::s2c::quest_word_of_record(7) == -1);
+        // 0x01's flags (bit 1: the roster by 0x65's word) and 0x65's signed word.
+        const std::array<std::uint8_t, 8> flags_packet = { 0x01, 2, 0x06, 0x08, 0x10, 0x00, 1, 0 };
+        assert(d2gs::s2c::game_flags(flags_packet) == 0x00100806u && d2gs::s2c::roster_by_sort_key(0x00100806u) && !d2gs::s2c::roster_by_sort_key(0x00100804u));
+        const std::array<std::uint8_t, 7> kills = { 0x65, 0x07, 0, 0, 0, 0xfe, 0xff };
+        assert(d2gs::s2c::roster_key(kills) && d2gs::s2c::roster_key(kills)->id == 7 && d2gs::s2c::roster_key(kills)->sort_key == -2);
+        assert(!d2gs::s2c::roster_key(std::span(kills).first(6)) && !d2gs::s2c::game_flags(kills));
+        assert(d2gs::s2c::quest_word_of_record(8) == 9 &&d2gs::s2c::quest_word_of_record(1) == 1 && d2gs::s2c::quest_word_of_record(30) == 34 && d2gs::s2c::quest_word_of_record(7) == -1);
     }
     {   // 0xac: Lord De Seis as a 1.14d host sent him (2026-10-18): unique + superunique row 37
         const std::array<std::uint8_t, 26> de_seis = { 0xac, 0x67, 0x01, 0x00, 0x00, 0x38, 0x01, 0x61, 0x1e, 0x38, 0x14, 0x80, 0x1a,
@@ -211,6 +267,44 @@ int main() try {
         assert(session->save_back() == (Bytes{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee }) && session->save_back_total() == 5);
         assert(session->take_save_back() == (Bytes{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee }) && !session->take_save_back());
         assert(session->state() == JoinState::Closed);
+    }
+    {
+        // The install's language (FUN_00525150) goes in the 0x68 at +0x14 (0x477fab) and each chat's +2
+        // (0x7bb5dc, FUN_0047b090).
+        auto session = JoinSession::create(tables, save_of(600), 10);
+        assert(session);
+        const auto step = session->receive(Bytes{ 0xaf, 0x01 }, 0);
+        assert(step.to_send[0].size() == d2gs::c2s::kJoinSize && step.to_send[0][0x14] == 10);
+        auto plain = JoinSession::create(tables, save_of(600));
+        assert(plain);
+        const auto plain_step = plain->receive(Bytes{ 0xaf, 0x01 }, 0);
+        assert(plain_step.to_send[0][0x14] == 0);
+        const auto said = d2gs::c2s::chat("hi", {}, 10);
+        assert(said[0] == 0x15 && said[1] == 1 && said[2] == 10 && said[3] == 'h');
+        // The message is the box's text in the ANSI code page (WideCharToMultiByte at 0x47cc3a, d2d's 1252), at most
+        // 255 bytes: 300 e-acutes send 255 bytes of 0xe9.
+        std::string accents;
+        for (int letter = 0; letter < 300; ++letter) accents += "\xc3\xa9";
+        const auto long_said = d2gs::c2s::chat(accents);
+        assert(long_said.size() == 3 + 255 + 3 && long_said[3] == 0xe9 && long_said[3 + 254] == 0xe9 && long_said[3 + 255] == 0);
+        // Typed text reaches the box as an ANSI window's WM_CHAR bytes (code page 1252, best-fit included, '?' for
+        // none), each kept as a unit of that value: the euro is 0x80, U+0101 best-fits to 'a', U+0416 has none.
+        assert(d2d::tbl::box_units("\xe2\x82\xac") == "\xc2\x80");
+        assert(d2d::tbl::box_units("\xc4\x81\xd0\x96") == "a?");
+        // Narrowed again on Enter, a box unit 0x80..0x9f but the five 1252 leaves undefined goes as '?' (bugs.md
+        // #148): the typed euro goes as '?', 0x81 as itself.
+        assert(d2d::tbl::ansi_from_text(d2d::tbl::box_units("\xe2\x82\xac"), 255) == "?");
+        assert(d2d::tbl::ansi_from_text("\xc2\x81", 255) == "\x81");
+        // A chat line's bytes come back a unit each (FUN_0049e280 -> FUN_00526f20), at most 255; in languages 6, 7, 9
+        // and 0xc through the code page, and from a client of another language a byte past 0x7f drops the line.
+        assert(d2d::tbl::chat_text("\xe9", 0, 0) == "\xc3\xa9");
+        assert(d2d::tbl::chat_text("\xc3\xa9", 0, 0) == "\xc3\x83\xc2\xa9");
+        assert(d2d::tbl::chat_text("\x80", 0, 0) == "\xc2\x80");
+        assert(d2d::tbl::chat_text(std::string(300, 'a'), 0, 0)->size() == 255);
+        assert(d2d::tbl::chat_text("\x80", 6, 6) == "\xe2\x82\xac");
+        assert(d2d::tbl::chat_text("\x80", 7, 0xc) == "\xe2\x82\xac");
+        assert(!d2d::tbl::chat_text("\x80", 6, 0));
+        assert(d2d::tbl::chat_text("hi", 6, 0) == "hi");
     }
     {
         // Refused: B4, then the 01 00 02 the host still flushes gets no 6b.

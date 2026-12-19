@@ -8,11 +8,37 @@
 foreach(v CMAKE_CXX_FLAGS_RELEASE CMAKE_CXX_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_MINSIZEREL)
     string(REGEX REPLACE "[-/]DNDEBUG" "" ${v} "${${v}}")
 endforeach()
+# D2D_TESTS_DEBUG_INFO on: line tables only (-g1), enough for a backtrace
+# and a breakpoint; the libraries the tests link keep their full -g.
+# Off (CI): no debug info for this directory's
+# compiles, GCC / Clang's -g or MSVC's /Z7 (CMAKE_MSVC_DEBUG_INFORMATION_FORMAT
+# sets each target's as it's made), and no MSVC debug link: RelWithDebInfo's
+# /debug /INCREMENTAL still wrote a .pdb (the libraries' /Z7 info) and an .ilk
+# for each of the ~560 tests, which filled the Windows runner's disk.
+if (D2D_TESTS_DEBUG_INFO AND NOT MSVC)
+    foreach(v CMAKE_CXX_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_DEBUG)
+        string(REGEX REPLACE "(^| )-g[0-9]*( |$)" " -g1 " ${v} "${${v}}")
+    endforeach()
+elseif (NOT D2D_TESTS_DEBUG_INFO)
+    foreach(v CMAKE_CXX_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_DEBUG)
+        string(REGEX REPLACE "(^| )-g[0-9]*( |$)" " " ${v} "${${v}}")
+    endforeach()
+    set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "")
+    if (MSVC)
+        foreach(v CMAKE_EXE_LINKER_FLAGS_RELWITHDEBINFO CMAKE_EXE_LINKER_FLAGS_DEBUG)
+            string(REGEX REPLACE "(^| )[-/][Dd][Ee][Bb][Uu][Gg](:[A-Za-z]+)?( |$)" " " ${v} "${${v}}")
+            string(REGEX REPLACE "(^| )[-/]INCREMENTAL(:NO)?( |$)" " " ${v} "${${v}}")
+            string(APPEND ${v} " /DEBUG:NONE /INCREMENTAL:NO")
+        endforeach()
+    endif()
+endif()
 
 # A test with no data to run on (no MPQs, ISO or game.exe) exits 77
 # (D2D_TEST_SKIPPED in the C++ tests, sys.exit(77) in the .py tests): ctest
 # lists it as skipped, so a green run says which data-backed checks ran.
 set(d2d_skip_code 77)
+
+include(${PROJECT_SOURCE_DIR}/cmake/TestsShared.cmake)
 
 # Every test_*.cpp here or in a subdirectory (tests/game/, tests/monsters/)
 # is a test, named by its file (names stay unique): adding one needs no line here, so two
@@ -22,6 +48,12 @@ set(d2d_skip_code 77)
 #   // test-sources: apps/d2d/x.cpp   (extra sources, from the repo root)
 #   // test-includes: apps/d2d        (extra include dirs, from the repo root)
 file(GLOB_RECURSE d2d_test_sources CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test_*.cpp)
+# The oracle-mode tests: run alone they skip; ctest runs each through
+# tools/emu/oracle_test.py, game.exe's own code on the same cases (it skips
+# without the emu .venv or game.exe). A new one: its tools/emu recipe and name.
+set(d2d_oracle_tests armor_hit boss_level cold_length freeze_resume freeze_rules hammer_hit light_pierce missile_hit next_hit
+    sk_resist static_field umod_stats walk_velocity)
+find_package(Python3 COMPONENTS Interpreter)
 set(d2d_cpp_tests "")
 foreach(test_source ${d2d_test_sources})
     get_filename_component(name ${test_source} NAME_WE)
@@ -41,7 +73,10 @@ foreach(test_source ${d2d_test_sources})
         set(kind ${CMAKE_MATCH_1})
         separate_arguments(values UNIX_COMMAND "${CMAKE_MATCH_2}")
         if (kind STREQUAL "links")
-            target_link_libraries(${name} PRIVATE ${values})
+            foreach(value ${values})
+                d2d_test_library(${value} linked)
+                target_link_libraries(${name} PRIVATE ${linked})
+            endforeach()
         else()
             list(TRANSFORM values PREPEND ${PROJECT_SOURCE_DIR}/)
             if (kind STREQUAL "sources")
@@ -51,7 +86,19 @@ foreach(test_source ${d2d_test_sources})
             endif()
         endif()
     endforeach()
-    add_test(NAME ${name} COMMAND ${name})
+    string(REGEX REPLACE "^test_" "" recipe ${name})
+    if (Python3_Interpreter_FOUND AND recipe IN_LIST d2d_oracle_tests)
+        add_test(NAME ${name} COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/emu/oracle_test.py ${recipe} $<TARGET_FILE:${name}>)
+        set_tests_properties(${name} PROPERTIES TIMEOUT 900)
+    elseif (name STREQUAL "test_act_hop_landing")
+        add_test(NAME ${name} COMMAND ${name} ${PROJECT_SOURCE_DIR}/tools/emu/act_hop_landing.expect)
+    elseif (name STREQUAL "test_gidbinn_pack")
+        add_test(NAME ${name} COMMAND ${name} ${PROJECT_SOURCE_DIR}/tools/emu/gidbinn_pack.expect)
+    elseif (name STREQUAL "test_council_rounds")
+        add_test(NAME ${name} COMMAND ${name} ${PROJECT_SOURCE_DIR}/tools/emu/council_rounds.expect)
+    else()
+        add_test(NAME ${name} COMMAND ${name})
+    endif()
     set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE ${d2d_skip_code})
     list(APPEND d2d_cpp_tests ${name})
 endforeach()
@@ -66,7 +113,6 @@ set_tests_properties(test_load_gold_missing_cases PROPERTIES SKIP_REGULAR_EXPRES
 
 # End-to-end: headless d2d driven over devctl (SDL dummy driver).
 # Python3_EXECUTABLE rather than `python3`: Windows installs it as python.exe.
-find_package(Python3 COMPONENTS Interpreter)
 if (Python3_Interpreter_FOUND)
     add_test(NAME smoke_d2d
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/smoke_d2d.py $<TARGET_FILE:d2d>)
@@ -121,7 +167,7 @@ set(D2_MPQ_DIR "${d2d_default_mpq_dir}" CACHE PATH "Diablo II install dir with d
 set(D2_PATCH_INSTALLER "$ENV{D2_PATCH_INSTALLER}" CACHE FILEPATH "LODPatch_114d.exe for the 1.14d tables")
 set(D2_GAME_EXE "$ENV{D2_GAME_EXE}" CACHE FILEPATH "game.exe 1.14d (1.14.3.71) for test_exe_tables")
 set(D2_SAVES_DIR "$ENV{D2_SAVES_DIR}" CACHE PATH "Real .d2s saves for parser checks")
-set(d2d_test_env "")
+set(d2d_test_env "D2_BUILD=${PROJECT_BINARY_DIR}")                     # tools/emu's mpq-cat (oracle_test.py)
 if (D2_MPQ_DIR)
     list(APPEND d2d_test_env "D2_MPQ_DIR=${D2_MPQ_DIR}")
 endif()

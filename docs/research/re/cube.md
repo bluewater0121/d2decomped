@@ -1,7 +1,7 @@
 # The Horadric Cube — game.exe 1.14d
 
 The Cube's Transmute: cubemain.txt compiled at load, matched against what
-the Cube holds, the outputs made. d2d: `components/rules/cube.hpp`
+the Cube holds, the outputs made. d2d: `components/rules/items/cube.hpp`
 (`compile_cube_input` / `_output`, `cube_recipe`, `cube_match`,
 `cube_make`), `World::transmute`, `tests/test_cube.cpp`.
 
@@ -66,7 +66,10 @@ Jordan", an input).
 
 ## Which row (FUN_005665f0)
 
-Rows in order: enabled (or the debug flag), ladder only in a ladder game,
+Rows in order: enabled (or the debug flag), a ladder row (+1) unless the
+game's type (+0x6a) and its ladder flag (+0x74) are both 0 (a Battle.net
+game; single player is type 3 and a TCP/IP host 2, so offline the 21
+stock ladder rows, the rune upgrades from rune 14 on, take),
 version < 100 or an expansion game, min diff ≤ the game's, class −1 or the
 player's, numinputs == the items in the Cube (`FUN_00564fd0`: location 3),
 the row op 1..14 (the date: day of month in param..value, day of week;
@@ -111,10 +114,21 @@ Each output:
    level, ≤ 256, one of them on the game seed); the quality, the level,
    the named row, the forced prefixes / suffixes, `sock` without a count /
    with one (creation flags 0x10 / 8), `eth` (4, else 2). With `mod`: the
-   input copied, its class changed to the kind's, re-made (`FUN_00557ab0`).
+   input copied, its class changed to the kind's, re-made (`FUN_00557ab0`
+   without its quality step): off the copy's unit seed a stack's quantity,
+   armor durability (max the base's, current dur/2 + rand(dur/2), at most
+   255) then defence (minac + rand(maxac - minac + 1)), a weapon's
+   durability; quality, affixes, sockets and mods kept, the ethereal flag
+   kept without the x1.5 and halved durability written at creation.
 3. `rem`: the socketed items come out as their own items (`uns` drops them).
 4. **Mods** 1..5 (a property ≥ 0): a chance 1..99 rolls rand(100) on the
-   item's own seed (applied when the roll ≤ the chance); `FUN_00660240`.
+   item's unit seed (+0x20 / +0x24, at 0x566204; applied when the roll ≤
+   the chance), the values on its own seed (`FUN_0065e9e0`); each goes
+   through `FUN_00660240` with the item (so `sock` opens sockets), which
+   then re-applies an ethereal item's x1.5 (`FUN_0065e4d0`). A copied
+   input (`useitem`, `mod`: `FUN_0055a2a0`, a save and reload) is a fresh
+   unit: two game-seed draws (unit, own) for it and for each socketed
+   item, its unit seed restarted from the fingerprint.
 5. `rep`: a stack refilled to min(qty, its max); durability to its max
    (stat 0x48), or the broken flag cleared (`FUN_0055f900`). `rch`: charges
    (`FUN_0055fe80`).
@@ -131,12 +145,11 @@ counts, quest 10 bit 11); Khalim's Will ("qf2") `FUN_005b86e0`.
 
 ## Gaps
 
-d2d makes the items through `generate_item` (its rare roll isn't game.exe's
-yet), so: crafted (`crf`) is made rare and then called crafted; forced
-`pre=` / `suf=` aren't applied; `mod`'s new base doesn't recompute its
-stats; useitem / mod outputs roll their mods
-off a fresh seed, not the item's own; op 28's
-difficulty stat isn't checked; the auto placement is d2d's first fit. A
-valid recipes play `cursor_convert_ready`, then a successful transmute plays
-`cursor_convert_item`. Checked live (devctl, 2026-10-11): the Horadric Staff (bit 11) and
+Op 28's difficulty stat isn't checked; the auto placement is d2d's first fit.
+Anything made (the Cow Portal too) ends in the player's unit event 4
+(`FUN_00553380` at `0x566439`), which the client's class voice
+(`FUN_004cb9c0`, jump table `0x4cbd7c`) plays as sound 0xb,
+`cursor_convert_item`, with no unit; a recipe found plays nothing (no
+server call sends event 3, `cursor_convert_ready`, and the button's
+release `FUN_0048a190` plays none). Checked live (devctl, 2026-10-11): the Horadric Staff (bit 11) and
 three chipped rubies → a flawed ruby.

@@ -4,21 +4,35 @@
 #include "fight.hpp"
 
 #include "ai.hpp"
+#include "ai/units.hpp"
 #include "character.hpp"
+#include "client_ask.hpp"
 #include "cues.hpp"
 #include "gamedata.hpp"
 #include "internal.hpp"
+#include "level.hpp"
 #include "log.hpp"
+#include "missile_flight.hpp"
+#include "spawning.hpp"
 
+#include <aura_filter.hpp>
 #include <combat.hpp>
 #include <d2s.hpp>
 #include <d2s_items.hpp>
+#include <item_events.hpp>
+#include <item_price.hpp>
 #include <level_ids.hpp>
+#include <melee_reach.hpp>
+#include <merc.hpp>
+#include <missile_hits.hpp>
 #include <monsters.hpp>
+#include <overlays.hpp>
+#include <points.hpp>
 #include <quests.hpp>
 #include <rules.hpp>
 #include <shrines.hpp>
 #include <skills.hpp>
+#include <unit_size.hpp>
 
 #include <algorithm>
 #include <array>
@@ -29,9 +43,12 @@
 #include <format>
 #include <functional>
 #include <iterator>
+#include <limits>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -39,6 +56,11 @@
 
 namespace d2d::game {
 
+// A monster's or summon's max damage is its last swing's
+// (rules::swing_max_damage), the merc's its max damage stats (merc_foe).
+// None has a left skill: every FUN_005701b0 call with EDX 1 is a player's
+// (FUN_0055c5c0, FUN_0056af80 test unit type 0; FUN_0055da70 /
+// FUN_00580280 put a player's saved hands back).
 // Diablo's score of a pet or monster (FUN_005e8530 reads any unit's stats
 // so): its resists as stats 0x24 / 0x25 / 0x27 / 0x29 / 0x2b, raw, and its
 // aura as its right skill (FUN_005701b0 sets it: a merc's FUN_005e4d30, a
@@ -56,11 +78,16 @@ d2d::rules::DiabloPick unit_pick(const GameData& game_data, std::array<int, 5> r
     return pick;
 }
 
+// A cast's cost (FUN_0056bfe0): a charged entry's (Hero::charge, for
+// that skill) is a charge and no mana, else the skill's mana.
+
 // A cast's cost (FUN_0056bfe0, after the skill's start or do function):
 // from a charged entry for that skill, one charge (FUN_0056bec0) and no
 // mana; else its mana.
 auto Fight::from_charges(int skill) const -> bool { return actor->item_charge.item >= 0 && actor->item_charge.skill == skill; }
 
+// The cast's entry still there at cast time (FUN_00647840): its item
+// active, the same level, charges left.
 auto Fight::charge_live() const -> bool {
         const auto& cast = actor->item_charge;
         return std::ranges::any_of(charged_skills(actor->character.items),
@@ -74,6 +101,15 @@ auto Fight::cast_level(int skill) const -> int {
 
 auto Fight::cost_of(const d2d::rules::Skill& skill, int lvl) const -> int { return from_charges(skill.id) ? 0 : d2d::rules::mana_formula(skill, lvl); }
 
+// Whether the player's skill can go now (FUN_00647960), game.exe's status: 0, or the first
+// of 3 no row, 7 level 0, 6 aura, 5 passive, 2 the weapon (skill_refused), 1 mana (cost_of),
+// 4 restrict (Skill::restrict_form), 1 startmana x 256 out of state inferno, 8 skilldelay on
+// and the skill's delay above 0.
+
+// In state 0x72 (Blood Mana's curse, curses[0]) the cost is asked of life (FUN_00647540: stat 6,
+// not 8). FUN_00647840's status 2 (an entry's item at 0 charges) never comes: the stat hook takes
+// the entry away at 0 (SKILLS_AddOrRemoveItemSkill, skills.md "Item charges"), as charged_skills
+// does.
 auto Fight::skill_status(int skill, std::uint32_t now_ms) -> int {
         const auto* row = game_data->skills.get(skill);
         if (!row) return 3;
@@ -83,12 +119,32 @@ auto Fight::skill_status(int skill, std::uint32_t now_ms) -> int {
         if (row->passive) return 5;
         if (skill_refused(*game_data, actor->character, skill)) return 2;
         const auto mana = actor->character.stats.values[d2d::d2s::kMana];
-        if (mana < cost_of(*row, lvl)) return 1;
+        if ((blood_mana() ? actor->character.stats.values[d2d::d2s::kLife] : mana) < cost_of(*row, lvl)) return 1;
+        // FUN_00644060: restrict 0 refuses a player in a restrict state (FUN_0063a510: wolf, bear), 2 asks for
+        // one and for one of State1..3 (the list ends at the first empty), any other value passes.
+        if (row->restrict_form == 0 || row->restrict_form == 2) {
+            const bool shifted = std::ranges::any_of(actor->self_states, [&](const auto& held) {
+                const auto* held_row = game_data->skills.get(held.skill);
+                const auto found = held_row ? game_data->states.find(held_row->aurastate) : game_data->states.end();
+                return found != game_data->states.end() && found->second.restrict_form;
+            });
+            bool listed = false;
+            for (const auto& name : row->restrict_states) {
+                if (name.empty()) break;
+                if (state_of(name)) { listed = true; break; }
+            }
+            if (row->restrict_form == 0 ? shifted : !(shifted && listed)) return 4;
+        }
         if (row->startmana > 0 && mana < std::int64_t(row->startmana) * 256 && now_ms >= actor->burning) return 1;   // FUN_006440f0
         if (now_ms < actor->skill_delay && d2d::rules::eval_calc(game_data->skills, row->delay, calc_env(), skill, lvl) > 0) return 8;   // FUN_006478f0
         return 0;
     }
 
+// The client's ask before a skill goes (FUN_004610c0): status 1, 2 or 4 on a skill with
+// AttackNoMana asks again for Attack (0), which goes in its place, silently. 0 or 5 goes:
+// the skill that goes.
+
+// Else -1 and the status's line (0x711ddc): 1 needmana, 2..4 impossible, 6..8 none.
 auto Fight::ask(int skill, std::uint32_t now_ms) -> int {
         int status = skill_status(skill, now_ms);
         if (const auto* row = game_data->skills.get(skill); row && row->attack_no_mana && (status == 1 || status == 2 || status == 4)) {
@@ -101,6 +157,12 @@ auto Fight::ask(int skill, std::uint32_t now_ms) -> int {
         return -1;
     }
 
+// The end of the swing skill's do (FUN_0056f7f0 at LAB_0056fa93): its delay (Skills.txt
+// `delay`, frames) above 0 puts the player in skilldelay till now plus it (FUN_0056ef90).
+// An SQ skill (anim 0x12) only while its sequence position (unit +0x38, units.md) is under
+// a row: only an event on row 0, Charge's, whose delay is 0. Dragon Flight's events (rows 9,
+// 14) never start it, so the sequence path doesn't call this. A shift back (shift_back)
+// starts it too (FUN_0056f020).
 auto Fight::start_delay(std::uint32_t now_ms) -> void {
         const auto* row = game_data->skills.get(actor->swing_skill);
         if (!row) return;
@@ -108,10 +170,43 @@ auto Fight::start_delay(std::uint32_t now_ms) -> void {
         if (const int delay = d2d::rules::eval_calc(game_data->skills, row->delay, calc_env(), row->id, lvl); delay > 0) actor->skill_delay = now_ms + std::uint32_t(delay) * 40;
     }
 
+// FUN_004c6680's guard runs min(delay, 12) frames from the do (client_skill_guard); a cast's do comes on its
+// SC mode's action frame at the player's cast rate (set_pmode's), so the guard ends that far on. Till then
+// game.exe's client is in its own cast mode, which takes no new skill either.
+auto Fight::ground_cast_guard(int skill, std::uint32_t now_ms) -> std::uint32_t {
+        const auto* row = game_data->skills.get(skill);
+        if (!row) return 0;
+        const int lvl = skill_level ? skill_level(row->id) : 1;
+        const int delay = d2d::rules::eval_calc(game_data->skills, row->delay, calc_env(), row->id, lvl);
+        if (delay <= 0) return 0;
+        const auto& anim = player_anim(kModeSC);
+        const std::uint32_t action = anim.frames && anim.action >= 0
+            ? std::uint32_t(d2d::rules::cast_action_ticks(anim.action, int(anim.speed ? anim.speed : 256), actor->player_combat.fcr)) * 40 : 0;
+        return client_skill_guard(now_ms + action + std::uint32_t(delay) * 40, now_ms + action);
+    }
+
 auto Fight::pay(const d2d::rules::Skill& skill, int lvl) -> void {
         auto& mana = actor->character.stats.values[d2d::d2s::kMana];
+        actor->last_paid = 0;
         if (from_charges(skill.id)) (void)use_charge(actor->character.items, actor->item_charge);
-        else mana -= d2d::rules::mana_paid(skill, lvl, mana);
+        else if (blood_mana()) { if (skill.mana != 0 || skill.lvlmana != 0) (void)blood_pay(d2d::rules::mana_cost(skill, lvl)); }   // FUN_0056bfe0 -> FUN_005d2b60
+        else { actor->last_paid = d2d::rules::mana_paid(skill, lvl, mana); mana -= actor->last_paid; }
+    }
+
+auto Fight::blood_mana() const -> bool {
+        const auto* curse = game_data->skills.get(actor->curses[0].skill);
+        return curse && curse->auratarget == "blood_mana";
+    }
+
+// Short of it the state goes and life is set to 1 (0x100), false; paid, the state goes once life is
+// under the curse's Param5 (+0x158) points.
+auto Fight::blood_pay(std::int64_t cost) -> bool {
+        auto& life = actor->character.stats.values[d2d::d2s::kLife];
+        const auto* curse = game_data->skills.get(actor->curses[0].skill);
+        if (life < cost) { actor->curses[0] = {}; life = 0x100; return false; }
+        life -= cost;
+        if (curse && life < std::int64_t(curse->par[4]) * 256) actor->curses[0] = {};
+        return true;
     }
 
 // A skill with no start function pays in its do, on the cast mode's action frame (FUN_0056f7f0 ->
@@ -130,10 +225,17 @@ auto Fight::owe(const d2d::rules::Skill& skill, int lvl) -> void {
 
 auto Fight::settle_cast() -> void {
         const auto owed = std::exchange(actor->owed, {});
+        actor->last_paid = 0;                                   // nothing owed: nothing to give back
         const auto* skill = owed.skill >= 0 ? game_data->skills.get(owed.skill) : nullptr;
         if (skill) pay(*skill, owed.lvl);
     }
 
+// Holy Shield (FUN_005c9480): the holyshield state for auralencalc
+// ticks, its aurastats (toblock dm56) on the player. Without a shield
+// it is refused before this (weapon_gate: itypea1 shld).
+
+// Its row has no auraevent and no passivestat, so the aura events
+// (+0x84) and the passive part (FUN_005c6dc0) add nothing (skills.md).
 auto Fight::cast(int skill, std::uint32_t now_ms) -> bool {
         const auto* skill_row = game_data->skills.get(skill);
         if (!skill_row || dead() || actor->pmode >= 0 || !self_cast(*skill_row)) return false;
@@ -141,20 +243,23 @@ auto Fight::cast(int skill, std::uint32_t now_ms) -> bool {
         const int lvl = cast_level(skill);
         owe(*skill_row, lvl);
         actor->swing_skill = skill;
-        actor->attack_mon = -1;
+        actor->attack_mon = actor->attack_player = -1;
         set_pmode(kModeSC, now_ms);
         actor->pstruck = false;
         return true;
     }
 
+// Frenzy's state (FUN_005d8c70): each hit that lands raises it a level,
+// up to the skill's, for auralencalc ticks; its aurastats (velocitypercent
+// dm34, attackrate dm56) are taken at that level.
 auto Fight::frenzy(const d2d::rules::Skill& skill, std::uint32_t now_ms) -> void {
         const int lvl = skill_level ? skill_level(skill.id) : 1;
         const auto env = calc_env();
         const auto found = std::ranges::find(actor->self_states, skill.id, &SelfState::skill);
         const int frenzy_charges = std::min(found == actor->self_states.end() ? 1 : found->level + 1, lvl);
         const auto until = now_ms + std::uint32_t(std::max(d2d::rules::eval_calc(game_data->skills, skill.auralen, env, skill.id, lvl), 1)) * 40;
-        if (found == actor->self_states.end()) actor->self_states.push_back({ skill.id, frenzy_charges, until });
-        else *found = { skill.id, frenzy_charges, until };
+        if (found == actor->self_states.end()) actor->self_states.push_back({ skill.id, frenzy_charges, until, actor->next_effect_instance() });
+        else *found = { skill.id, frenzy_charges, until, found->instance };
     }
 
 auto Fight::next_target() -> bool {
@@ -163,6 +268,8 @@ auto Fight::next_target() -> bool {
         return actor->attack_mon >= 0 && monsters[std::size_t(actor->attack_mon)].alive();
     }
 
+// The range of the weapon in hand (FUN_00622870: FUN_0063c9b0's, the
+// right hand's else the left's; its rangeadder), 0 with none.
 auto Fight::weapon_range() const -> int {
         for (const int slot : { d2d::d2s::body_location::kRightArm, d2d::d2s::body_location::kLeftArm }) {
             const auto held = std::ranges::find_if(actor->character.items, [&](const d2d::d2s::Item& item) { return item.location == d2d::d2s::item_location::kEquipped && item.slot == slot; });
@@ -197,6 +304,24 @@ auto Fight::in_reach() const -> std::vector<int> {
     }
 
 auto Fight::engage(std::uint32_t now_ms) -> std::optional<std::pair<float, float>> {
+        if (actor->attack_mon < 0 && actor->attack_player >= 0 && actor->pmode < 0) {   // a hostile player: up to them, then the swing
+            const Hero* struck = hero_of(actor->attack_player);
+            if (!struck || !may_strike(*struck)) { actor->attack_player = -1; return std::nullopt; }
+            const auto* skill = game_data->skills.get(actor->attack_skill);
+            const float apart = std::hypot(struck->player.x - actor->player.x, struck->player.y - actor->player.y);
+            if (skill && moving_skill(*skill) && (skill->srvdofunc != ServerDoFunction::kCharge || apart > kMeleeReach)) {   // as at a monster (below)
+                actor->player.dir = direction16(struck->player.x - actor->player.x, struck->player.y - actor->player.y);
+                actor->move_x = struck->player.x; actor->move_y = struck->player.y;
+                if (!start_swing(now_ms)) actor->attack_player = -1;
+                return std::nullopt;
+            }
+            if (melee_reach_to(*struck, false)) {
+                turn_toward(struck->player.x, struck->player.y);
+                if (!start_swing(now_ms)) actor->attack_player = -1;
+                return std::nullopt;
+            }
+            return std::pair{ struck->player.x, struck->player.y };
+        }
         if (actor->attack_mon < 0 || actor->pmode >= 0) return std::nullopt;
         const auto& target = monsters[std::size_t(actor->attack_mon)];
         // Dead, or turned to the player's side while the button was held (Conversion): dropped, as
@@ -208,24 +333,71 @@ auto Fight::engage(std::uint32_t now_ms) -> std::optional<std::pair<float, float
             return std::nullopt;
         }
         if (skill && moving_skill(*skill) && (skill->srvdofunc != ServerDoFunction::kCharge || std::hypot(target.unit.x - actor->player.x, target.unit.y - actor->player.y) > kMeleeReach)) {
-            actor->player.dir = direction16(target.unit.x - actor->player.x, target.unit.y - actor->player.y);
+            turn_toward(target.unit.x, target.unit.y);
             actor->move_x = target.unit.x; actor->move_y = target.unit.y;                  // Whirlwind to it, Charge and Leap Attack at it
-            start_swing(now_ms);
+            static_cast<void>(start_swing(now_ms));   // refused, it dropped the target itself
             return std::nullopt;
         }
-        if (std::hypot(target.unit.x - actor->player.x, target.unit.y - actor->player.y) <= kMeleeReach) {
-            actor->player.dir = direction16(target.unit.x - actor->player.x, target.unit.y - actor->player.y);
-            start_swing(now_ms);
+        if (melee_reach_to(target, false)) {
+            turn_toward(target.unit.x, target.unit.y);
+            static_cast<void>(start_swing(now_ms));   // refused, it dropped the target itself
             return std::nullopt;
         }
         return std::pair{ target.unit.x, target.unit.y };
     }
 
+// The monster is in the player's melee reach (FUN_00622c40: the unit distance and the line of mask
+// 0x804), as the walk's end has it (`blow` false) or as the blow's to-hit test does (true).
+auto Fight::melee_reach_to(const Monster& target, bool blow, bool allow_moving) const -> bool {
+        // FUN_00622c40(player, monster, extra): within the weapon's range + extra + 1 by FUN_00641530
+        // (always at 0 or less; a tentacle or its head within the range + 8) and no wall of mask 0x804
+        // on the line (FUN_00622aa0). The client ends its walk, and the server starts the swing, with
+        // `extra` 1 while the monster moves (FUN_00622dc0: FUN_00480c80 at 0x480d0f, FUN_00549ba0 at
+        // 0x549cc8); the blow asks again with `extra` 1 for a player (FUN_0057ec10 at 0x57eca6).
+        // Passing `allow_moving = false` enforces literal `extra = 0` (e.g. Sacrifice start FUN_005ce790 at 0x5ce7ec).
+        const auto sub = [](float cells) { return int(std::floor(cells * 5)); };
+        const int from_x = sub(actor->player.x), from_y = sub(actor->player.y), to_x = sub(target.unit.x), to_y = sub(target.unit.y);
+        const int size = game_data->monsters.types[std::size_t(target.type)].size;
+        const bool tentacle = target.type == int(game_data->mon_bin[0x102]) || target.type == int(game_data->mon_bin[0x105]);
+        const bool vulture = target.type == int(game_data->mon_bin[0x6e]);
+        const int mode = target.unit.walking ? 2 : vulture && target.mode == "S1" ? 8 : vulture && target.mode == "S2" ? 9 : 1;
+        const int extra = blow || (allow_moving && d2d::rules::unit_moving(d2d::rules::UnitType::kMonster, mode, vulture ? 0x6e : -1)) ? 1 : 0;
+        const auto wall = [this](int at_x, int at_y) { return level->blocked((float(at_x) + 0.5f) / 5, (float(at_y) + 0.5f) / 5, 0x804); };
+        return d2d::rules::melee_reach(d2d::rules::unit_distance(from_x - to_x, from_y - to_y, 2, size), weapon_range(), tentacle, extra,
+                                       [&] { return d2d::rules::sight_blocked(from_x, from_y, 2, to_x, to_y, size, wall); });
+    }
+
+// The same for a player (FUN_00622c40 on two players: size 2 each, `extra` 1 while it walks or runs or for the blow).
+auto Fight::melee_reach_to(const Hero& target, bool blow, bool allow_moving) const -> bool {
+        const auto sub = [](float cells) { return int(std::floor(cells * 5)); };
+        const int from_x = sub(actor->player.x), from_y = sub(actor->player.y), to_x = sub(target.player.x), to_y = sub(target.player.y);
+        const int extra = blow || (allow_moving && target.player.walking) ? 1 : 0;
+        const auto wall = [this](int at_x, int at_y) { return level->blocked((float(at_x) + 0.5f) / 5, (float(at_y) + 0.5f) / 5, 0x804); };
+        return d2d::rules::melee_reach(d2d::rules::unit_distance(from_x - to_x, from_y - to_y, 2, 2), weapon_range(), false, extra,
+                                       [&] { return d2d::rules::sight_blocked(from_x, from_y, 2, to_x, to_y, 2, wall); });
+    }
+
 auto Fight::crowd(Crowd& crowd_out) -> void {
         for (auto& monster : monsters)
-            if (monster.targetable() && std::abs(monster.unit.x - actor->player.x) < 12 && std::abs(monster.unit.y - actor->player.y) < 12) crowd_out.units.push_back(&monster.unit);
+            if (monster.targetable() && std::abs(monster.unit.x - actor->player.x) < 12 && std::abs(monster.unit.y - actor->player.y) < 12) {
+                crowd_out.units.push_back(&monster.unit);
+                crowd_out.held.emplace_back(&monster.landing_mark, &monster.leaping);   // its landing while it leaps (FUN_005d9d50), one taken this frame too
+            }
         for (auto& pet : actor->pets)                                 // pets stand in the way too (Bone Wall)
             if (pet.monster.alive() && pet.where == level) crowd_out.units.push_back(&pet.monster.unit);
+    }
+
+// The same about (x, y): the monsters within 12 of it and every hero's pets on the level (FUN_0064d870's
+// grid holds every unit's stamp, wherever the acting player stands).
+auto Fight::crowd_around(Crowd& crowd_out, float x, float y) -> void {
+        for (auto& monster : monsters)
+            if (monster.targetable() && std::abs(monster.unit.x - x) < 12 && std::abs(monster.unit.y - y) < 12) {
+                crowd_out.units.push_back(&monster.unit);
+                crowd_out.held.emplace_back(&monster.landing_mark, &monster.leaping);   // its landing while it leaps (FUN_005d9d50), one taken this frame too
+            }
+        for (auto* hero : heroes)
+            for (auto& pet : hero->pets)
+                if (pet.monster.alive() && pet.where == level) crowd_out.units.push_back(&pet.monster.unit);
     }
 
 auto Fight::player_foe(std::uint32_t now_ms) -> Foe {
@@ -233,8 +405,11 @@ auto Fight::player_foe(std::uint32_t now_ms) -> Foe {
         foe.running = actor->owner_mode == 3;                   // RN (World: walking with run on and stamina)
         foe.neutral = actor->pmode < 0 && actor->owner_mode == 1;   // mode 1: no swing, cast or get-hit, not moving
         foe.id = player_foe_id();
+        foe.room_stamp = actor->player.room_stamp;
+        foe.seed = &actor->seed;
         foe.life_pct = int(std::int64_t(actor->character.stats.get(d2d::d2s::kLife)) * 100 / std::max<std::int64_t>(actor->character.stats.get(d2d::d2s::kMaxLife), 1));
         foe.max_life = int(actor->character.stats.values[d2d::d2s::kMaxLife]); foe.max_mana = int(actor->character.stats.values[d2d::d2s::kMaxMana]);
+        foe.mana = int(actor->character.stats.values[d2d::d2s::kMana]);
         // Diablo's score of the player (FUN_005e8530).
         const auto stat = [&](int id) { return int(actor->psum[std::size_t(id)]); };
         auto& pick = foe.pick;
@@ -253,12 +428,15 @@ auto Fight::player_foe(std::uint32_t now_ms) -> Foe {
 
 auto Fight::merc_foe(std::uint32_t now_ms) -> Foe {
         if (now_ms >= actor->curses[1].until) actor->curses[1] = {};   // merc_fighter reads one still on
-        for (auto& state : actor->merc_potion_states) if (now_ms >= state.until) state = {};
+        std::erase_if(actor->merc_potion_states, [now_ms](const PotionState& state) { return now_ms >= state.until; });
         Foe foe{ actor->merc ? float(actor->merc->unit.x) : 0.f, actor->merc ? float(actor->merc->unit.y) : 0.f, actor->merc_st.level, actor->merc && actor->merc->mode != "DT",
                  actor->merc && actor->merc->unit.walking, merc_fighter() };
         foe.fighter.prime_evil_pct = 200;                // a hireling under a prime evil's blow (FUN_0057c060)
         foe.pet = true;                                  // the merc: its MonStats class's size
+        foe.hireling = true;
+        if (actor->merc) { foe.room_stamp = actor->merc->unit.room_stamp; foe.seed = &actor->merc->seed; }
         foe.id = merc_foe_id();
+        foe.listed = actor->merc ? actor->merc_listed : 0;
         foe.neutral = actor->merc && actor->merc->mode == "NU";
         foe.life_pct = actor->merc ? int(std::int64_t(actor->merc->hit_points) * 100 / std::max(merc_max_life(), 1)) : 0;
         if (const int row = actor->merc_npc ? game_data->monsters.row(actor->merc_npc->id) : -1; row >= 0) {
@@ -299,8 +477,39 @@ auto Fight::zealots_spare() const -> bool {
         return d2d::rules::quest::bit(actor->character.header.quests[std::size_t(std::clamp(actor->character.header.active_difficulty(), 0, 2))], 0x15, 0);
     }
 
+// A LastCollide row passes the unit it struck last (FUN_005a8730); a
+// Pierce row with a charge left flies on, as skill_missile_hits'.
 auto Fight::plain_missile_hits(Missile& missile, std::size_t monster_index, std::uint32_t now_ms) -> bool {
-        auto blow = d2d::rules::player_blow(d2d::rules::simple_fighter(missile.min, missile.max, missile.attack_rating), target_of(monster_index), missile.level, rng);
+        // The merc's plain shot (a missile row with no Skill, so the owner's weapon damage x SrcDamage / 128, FUN_0064b860)
+        // as its swing's blow (merc_strike): its gear's elements, leech, Crushing Blow (halved), Open Wounds, item_slow,
+        // which a record with SrcDamage carries into the owner's event 6 (record flag 0x20, 0x5ad893).
+        // Its row's own physical (rogue1's MinDamage / MaxDamage 1, Fight::merc_shot) goes in the roll with the weapon's.
+        // FUN_005adf10 runs hit function 4 (FUN_005b07a0) before the arrow's record: the merc's explodingarrow
+        // makes explodingarrowexp2 with RogueMissile as its skill. That skill has no damage, but the sub-missile's
+        // other hit effects still run when it lands.
+        if (missile.by_merc && missile.info && missile.info->hit_func == 4) {
+            const auto rogue_skill = game_data->skills.by_name.find("RogueMissile");
+            if (rogue_skill != game_data->skills.by_name.end()) {
+                Missile hit = missile;
+                hit.skill = rogue_skill->second;
+                burst(hit, now_ms, int(monster_index));
+            }
+        }
+        d2d::rules::Swing flight{ .srcdam = missile.info ? missile.info->src_damage : 128 };
+        flight.missile = true;
+        if (missile.by_merc && missile.info) {
+            flight.row_lo = missile_phys(*game_data, *missile.info, merc_calc_env(), -1, missile.level, false);
+            flight.row_hi = missile_phys(*game_data, *missile.info, merc_calc_env(), -1, missile.level, true);
+        }
+        auto struck = missile.by_merc ? merc_target(monster_index) : target_of(monster_index);
+        struck.life_steal_divisor = struck.mana_steal_divisor = 1;   // a hireling's leech: no divisor (merc_target; the plain path's other owners too)
+        // The to-hit and the crits on its owner's seed, the physical on its own, the block on the struck unit's.
+        flight.crit = missile.crit;
+        auto& own_seed = missile_seed(missile, spawning.game);
+        auto& struck_seed = monsters[monster_index].seed;
+        auto blow = missile.by_merc && actor->merc ? d2d::rules::player_blow(merc_fighter(), struck, actor->merc_st.level, owner_seed(missile), flight, &own_seed, &struck_seed)
+                                                   : d2d::rules::player_blow(d2d::rules::simple_fighter(missile.min, missile.max, missile.attack_rating), struck, missile.by_merc ? actor->merc_st.level : missile.level,
+                                                                             owner_seed(missile), {}, &own_seed, &struck_seed);
         if (missile.info) blow.hit_class = missile.info->hit_class;   // an arrow's, not hand to hand's (as a skill's missile, Missiles.txt HitClass)
         land(monster_index, blow, false, now_ms, merc_foe_id());
         monster_return_fire(monster_index, missile, true, now_ms);
@@ -318,23 +527,83 @@ auto Fight::near_players(float x, float y) const -> bool {
         return std::ranges::any_of(heroes, [&](const Hero* hero) { return std::abs(x - hero->player.x) < 30 && std::abs(y - hero->player.y) < 30; });
     }
 
+auto Fight::restamp() -> void {
+        if (!level) return;
+        const auto seen = [&](UnitState& unit) {
+            const int room = room_of(*level, unit.x, unit.y);
+            if (room == unit.room_seen && unit.room_level == level) return;   // the same room of the same level
+            unit.room_seen = room;
+            unit.room_level = level;
+            unit.room_stamp = ++room_stamps;
+            if (unit.made_stamp == 0) unit.made_stamp = unit.room_stamp;
+        };
+        for (Hero* hero : heroes) {
+            seen(hero->player);
+            if (hero->merc) seen(hero->merc->unit);
+            for (auto& pet : hero->pets) if (pet.where == level) seen(pet.monster.unit);
+        }
+        for (auto& monster : monsters) seen(monster.unit);
+    }
+
 auto Fight::world(bool in_moor, std::uint32_t now_ms, float elapsed, const Crowd& crowd) -> void {
         Hero& acting = *actor;
+        frame_crowd = &crowd;
+        struct Release { const Crowd*& held; ~Release() { held = nullptr; } } release{ frame_crowd };
+        // The rooms' dying rings (ring_deaths, dying_near): every unit that can start dying, where it stands:
+        // the other levels' kept monsters too (one can die as its level's turn ends, before its ring is put).
+        spawning.each_unit = [this](const std::function<void(const Level&, const Monster&)>& visit) {
+            if (mon_level)
+                for (const auto& monster : monsters) visit(*mon_level, monster);
+            for (const auto& [kept_level, kept_monsters] : kept)
+                if (kept_level && kept_level != mon_level)
+                    for (const auto& monster : kept_monsters) visit(*kept_level, monster);
+            if (!level) return;
+            for (const Hero* hero : heroes) {
+                for (const auto& pet : hero->pets) visit(pet.where ? *pet.where : *level, pet.monster);
+                if (hero->merc) visit(*level, *hero->merc);
+            }
+        };
+        ring_deaths(spawning);                             // last frame's, before a raised unit can die again
+        if (now_ms >= acting.curses[0].until) acting.curses[0] = {};   // its state's end, in town too (blood_mana asks for it gone)
+        // The mercs' curses and potion states end in town too, each hero's (merc_turn runs for all of them
+        // below): merc_fighter (a sheet, a walk) reads one still held, and merc_foe, which drops them out of
+        // town, doesn't run there.
+        const auto merc_states_end = [now_ms](Hero& hero) {
+            if (now_ms >= hero.curses[1].until) hero.curses[1] = {};
+            std::erase_if(hero.merc_potion_states, [now_ms](const PotionState& state) { return now_ms >= state.until; });
+        };
+        merc_states_end(acting);
+        for (Hero* hero : heroes) merc_states_end(*hero);
         // Monsters think while a player is near (D2 runs the rooms around
         // each player); what they hit comes off that player's life, and a hit
         // of a twelfth of max life or more makes them flinch (GH).
-        // Armageddon / Hurricane's next run in town takes its state off
+        // Armageddon / Hurricane's next run in town takes its state off when InTown is unset
         // (FUN_005c8520 / FUN_005c8380 on FUN_0061ab00); buff_tick runs only out of town.
-        if (in_town(level))
+        // With InTown set on Hurricane, keep the state and reschedule (or cancel on aurarange <= 0)
+        // without rolling or striking.
+        if (in_town(level)) {
             std::erase_if(actor->self_states, [&](const SelfState& state) {
                 const auto* skill = game_data->skills.get(state.skill);
-                return skill && skill->srvdofunc == ServerDoFunction::kStormAroundCaster
-                    && now_ms >= (skill->aurastate == "armageddon" ? actor->armageddon_next : actor->hurricane_next);
+                if (!skill || skill->srvdofunc != ServerDoFunction::kStormAroundCaster) return false;
+                auto& next = skill->aurastate == "armageddon" ? actor->armageddon_next : actor->hurricane_next;
+                if (now_ms < next) return false;
+                if (!skill->in_town) {
+                    next = ~0u;
+                    return true;
+                }
+                if (skill->aurastate == "hurricane") {
+                    const int radius = calc(*skill, skill->aurarange, state.level);
+                    next = radius <= 0 ? ~0u : now_ms + std::uint32_t(std::max(skill->par[3], 1)) * 40;
+                }
+                return false;
             });
+        }
         if (in_moor) {
             // Each player's side: the player and the merc, then everyone's
             // pets; the monsters (Confuse, Attract) after them.
-            struct Side { Hero* hero; std::size_t at = 0, pets = 0; };
+            restamp();
+            // pets .. pets_end: this side's pet foes, the next side's after them (rebind_pet_foes stops at pets_end).
+            struct Side { Hero* hero; std::size_t at = 0, pets = 0, pets_end = 0; };
             std::vector<Side> sides;
             std::vector<Foe> foes;
             for (Hero* hero : heroes) {
@@ -343,66 +612,57 @@ auto Fight::world(bool in_moor, std::uint32_t now_ms, float elapsed, const Crowd
                 foes.push_back(player_foe(now_ms));
                 foes.push_back(merc_foe(now_ms));
             }
-            monster_auras(foes, now_ms);
             for (auto& side : sides) {
                 act_as(*side.hero);
                 side.pets = foes.size();
-                for (const auto& pet : actor->pets) foes.push_back(pet_foe(pet));
+                for (auto& pet : actor->pets) foes.push_back(pet_foe(pet));
+                side.pets_end = foes.size();
                 for (std::size_t k = side.pets; k < foes.size(); ++k) foes[k].a3q5_done = zealots_spare();
             }
+            // A boss's enemy aura takes the pets too: FUN_00554200 puts a summon on its owner's side (FUN_0058f0d0).
+            monster_auras(foes, now_ms);
             // With Confuse or Attract about, every monster is a foe too, after
             // the players' lists (lists 8 / 9, FUN_005dd0b0 mode 5's units),
             // hit as a player is (combat.md). Its death drops; the player
             // gets the experience when the killer or the dead one carries
             // its curse (FUN_0057e7b0: the stat list's owner, flag 0x800).
-            // ponytail: a monster's missiles, poison and Mana Burn reach only
-            // the players' side; monsters block as a player does; the
-            // experience is the first player's.
+            // The monsters' missiles fly with these foes too (missiles_update).
+            // A monster's poison reaches a monster foe through take_blows, and
+            // monster_blow uses that foe's block chance as it does a player's.
+            // A monster has no mana (FUN_00573cb0 sets no stat 8), so a Mana Burn
+            // on one takes nothing, as here.
+            // A poison or bleeding kill is its state's owner's (Monster::poison_owner, monster_dots).
             const std::size_t allies = foes.size();
-            if (std::ranges::any_of(monsters, [](const Monster& monster) { return monster.align || monster.set_kind; }))
-                for (const auto& monster : monsters) {
-                    const auto target = monster.target(*game_data);
-                    auto fighter = d2d::rules::simple_fighter(monster.stats.a1_min, monster.stats.a1_max, monster.stats.to_hit, target.armor_class);
-                    fighter.block = target.block;
-                    for (std::size_t k = 0; k < 4; ++k) fighter.res[k] = std::min(target.res[2 + k], 95);
-                    const auto& type_info = game_data->monsters.types[std::size_t(monster.type)];
-                    Foe& foe = foes.emplace_back(Foe{ monster.unit.x, monster.unit.y, monster.stats.level, monster.targetable() && monster.mode != "DT", monster.unit.walking, fighter });
-                    foe.size = type_info.size; foe.threat = type_info.threat; foe.of = &monster; foe.id = monster.id;
-                    monster_foe_props(*game_data, monster, foe);
-                    foe.pick = unit_pick(*game_data, { target.res[0], target.res[1], target.res[2], target.res[3], target.res[4] }, monster.aura, monster.aura_lvl,
-                                         d2d::rules::swing_max_damage(monster.swing_stats(), monster.swing_mode));
-                    foe.pick.state_b = now_ms < monster.chill_until;   // state 0xb, cold
-                }
+            // `for_missiles`: a monster's CollideFriend missile in flight (FUN_005a8730) strikes its owner's
+            // friends, so the monsters are foes then too, aligned or not.
+            const auto monster_foes = [&](bool for_missiles) {
+                const bool collide_friend = for_missiles && std::ranges::any_of(missiles, [](const Missile& missile) {
+                    return missile.owner >= 0 && !missile.friendly && missile.info && missile.info->collide_friend;
+                });
+                // A shot of a monster on the players' side (a revived pet's: alignment 2) strikes the monsters hostile to it.
+                const bool sided_shot = for_missiles && std::ranges::any_of(missiles, [](const Missile& missile) { return missile.owner >= 0 && !missile.friendly && missile.owner_align != 0; });
+                if (collide_friend || sided_shot || std::ranges::any_of(monsters, [](const Monster& monster) { return monster.align || monster.set_kind; }))
+                    for (auto& monster : monsters) foes.push_back(monster_foe(monster, now_ms));
+            };
+            monster_foes(false);
             std::vector<Monster> born;
             auto* rooms_in_play = &spawning.levels[level];
             act_as(*heroes.front());
             for (std::size_t i = 0; i < monsters.size(); ++i) {
                 auto& monster = monsters[i];
-                if (near_players(monster.unit.x, monster.unit.y)
-                    && monster_update(*game_data, *level, monster, foes, rng, now_ms, elapsed, crowd, missiles, monsters, &born, &area_seen, &open_door, rooms_in_play))
-                    killed(i, now_ms);                           // on a player's thorns
+                if (!near_players(monster.unit.x, monster.unit.y)) continue;
+                const std::size_t made_from = missiles.size();
+                const bool thorns_kill = monster_update(*game_data, *level, monster, foes, rng, now_ms, elapsed, crowd, missiles, monsters, &born, &area_seen, &open_door,
+                                                        rooms_in_play, game_players(), &spawning);
+                // What its think made takes its unit seed off the game seed now, in the order made, as game.exe
+                // seeds a missile as it's made (a visual-only one none).
+                seed_missiles(made_from);
+                if (thorns_kill) killed(i, now_ms, true, KillRecord::none);   // on a player's thorns: a reflected record raises no event 9
             }
-            const auto cursed = [&](const Monster& monster) { return monster.curse.skill >= 0 && now_ms < monster.curse.until; };
-            for (std::size_t i = allies; i < foes.size(); ++i) {
-                const auto monster_index = i - allies;
-                auto& struck = monsters[monster_index];
-                const bool was_alive = struck.alive();
-                // One damage record a landed blow (FUN_0057c6c0 then FUN_0057cee0's monster branch, which a
-                // pet or a hireling takes too): its own armor pool, then its get-hit on its own class and mark.
-                bool dead = false;
-                for (const auto& blow : foes[i].blows)
-                    if (!dead) {
-                        const int taken = soak(struck, blow.physical << 8, blow.damage << 8);
-                        dead = hurt(*game_data, struck, taken >> 8, now_ms, taken & 255, blow.hit_class, blow.marked);
-                    }
-                // Its Crushing Blows after the hits, less its own damageresist
-                // (FUN_005bffc0), and a knockback as the player's (knock_back).
-                for (const int divisor : foes[i].crushed)
-                    if (!dead && struck.alive()) dead = hurt(*game_data, struck, int(crushing_blow(struck.hit_points, divisor, struck.target(*game_data).res[0])), now_ms);
-                if (!dead && was_alive && struck.alive() && foes[i].knocked_from) knock_back(struck, foes[i].knocked_from->first, foes[i].knocked_from->second, now_ms);
-                if (dead)
-                    killed(monster_index, now_ms, cursed(struck) || std::ranges::any_of(foes[i].melee_by, [&](int striker) { const int at_index = this->monster_index(striker); return at_index >= 0 && cursed(monsters[std::size_t(at_index)]); }));
-            }
+            const auto monster_blows = [&] {
+                for (std::size_t i = allies; i < foes.size(); ++i) land_on_monster(i - allies, foes[i], now_ms);
+            };
+            monster_blows();
             for (const auto& side : sides)
                 if (foes[side.at].blessed) side.hero->wisp_blessing = { foes[side.at].blessed, now_ms + 0x1a5e00u * 40 };   // FUN_006251f0: 0x1a5e00 frames
             // Impregnate's state off at a death (FUN_005d21b0): the skill's summon
@@ -411,60 +671,115 @@ auto Fight::world(bool in_moor, std::uint32_t now_ms, float elapsed, const Crowd
             // FUN_005b23c0 -> FUN_005b2a00 radius 1 in the dead one's room,
             // spawn_spot; none: no worm).
             for (auto& monster : monsters)
-                if (!monster.alive() && std::exchange(monster.impregnated, false))
-                    if (const auto* impregnate = game_data->skills.get(game_data->skills.by_name.contains("Impregnate") ? game_data->skills.by_name.at("Impregnate") : -1)) {
-                        const auto worm = game_data->monsters.by_id.find(impregnate->summon);
-                        const int worm_type = level_monster(*game_data, *level, worm != game_data->monsters.by_id.end() ? int(worm->second) : int(game_data->mon_bin[0x227]));
-                        int at_x = 0, at_y = 0;
-                        if (!spawn_spot(*game_data, *level, crowd, &spawning.levels[level], worm_type, int(std::floor(monster.unit.x * 5)), int(std::floor(monster.unit.y * 5)), 1,
-                                        room_of(*level, monster.unit.x, monster.unit.y), at_x, at_y)) continue;
-                        auto young = make_monster(*game_data, worm_type, (float(at_x) + 0.5f) / 5, (float(at_y) + 0.5f) / 5, rng, monster.difficulty, true, players_in(foes), level->id);
-                        young.aware = true;
-                        young.seed = d2d::rules::Rng{ rng.next() };
-                        set_mode(*game_data, young, impregnate->summode.empty() ? "NU" : impregnate->summode, now_ms);
-                        d2d::log::info("a painworm comes out of {}", monster.npc.name);
-                        born.push_back(std::move(young));
+                if (!monster.alive() && std::exchange(monster.impregnated, false)) {
+                    const int skill_id = std::exchange(monster.impregnate_skill, -1);
+                    const int fallback_id = game_data->skills.by_name.contains("Impregnate") ? game_data->skills.by_name.at("Impregnate") : -1;
+                    const auto* impregnate = game_data->skills.get(skill_id >= 0 ? skill_id : fallback_id);
+                    int base_worm = -1;
+                    if (impregnate && !impregnate->summon.empty()) {
+                        base_worm = game_data->monsters.row(impregnate->summon);
                     }
+                    if (base_worm < 0) {
+                        constexpr std::size_t kPainwormBin = 0x227;
+                        if (kPainwormBin < game_data->mon_bin.size()) base_worm = int(game_data->mon_bin[kPainwormBin]);
+                        else if (game_data->mon_bin.empty() && kPainwormBin < game_data->monsters.types.size()) base_worm = int(kPainwormBin);
+                    }
+                    if (base_worm < 0) continue;
+                    const int worm_type = level_monster(*game_data, *level, base_worm);
+                    if (worm_type < 0 || std::size_t(worm_type) >= game_data->monsters.types.size()
+                        || std::size_t(worm_type) >= game_data->mon_npc.size()) continue;
+                    int at_x = 0, at_y = 0;
+                    if (!spawn_spot(*game_data, *level, crowd, &spawning.levels[level], worm_type, int(std::floor(monster.unit.x * 5)), int(std::floor(monster.unit.y * 5)), 1,
+                                    room_of(*level, monster.unit.x, monster.unit.y), at_x, at_y)) continue;
+                    auto young = make_monster(*game_data, worm_type, (float(at_x) + 0.5f) / 5, (float(at_y) + 0.5f) / 5, rng, monster.difficulty, true, game_players(), level->id,
+                                              d2d::rules::Rng{ spawning.game.next() }, spawning.region(level->id));
+                    young.aware = true;
+                    constexpr std::array<std::string_view, 16> kMonModes{ "DT", "NU", "WL", "GH", "A1", "A2", "BL", "SC", "S1", "S2", "S3", "S4", "DD", "KB", "SQ", "RN" };
+                    const std::string_view spawn_mode = impregnate && std::ranges::contains(kMonModes, std::string_view(impregnate->summode))
+                        ? std::string_view(impregnate->summode) : std::string_view("NU");
+                    set_mode(*game_data, young, spawn_mode, now_ms);
+                    d2d::log::info("a painworm comes out of {}", monster.npc.name);
+                    born.push_back(std::move(young));
+                }
             foes.resize(allies);
-            for (auto& young : born) add_monster(std::move(young));
+            std::vector<int> born_ids;
+            for (auto& young : born) {
+                if (young.owner_born >= 0 && std::size_t(young.owner_born) < born_ids.size()) young.party_owner = born_ids[std::size_t(young.owner_born)];
+                add_monster(std::move(young));
+                born_ids.push_back(spawning.next_monster_id - 1);
+            }
             boss_events(foes, now_ms);
             monster_dots(now_ms, elapsed);
-            for (auto& monster : monsters) monster.in_aura = false;
+            for (auto& monster : monsters) { monster.in_aura = false; monster.res_cut = {}; }
+            // Each pet foe's blows and Crushing Blows the pet loop applied (a monster missile's come after: missiles_update).
+            std::vector<std::size_t> pet_blows_taken(allies, 0), pet_crushes_taken(allies, 0);
             for (const auto& side : sides) {
                 act_as(*side.hero);
+                if (now_ms >= actor->curses[0].until) actor->curses[0] = {};   // its state's end (blood_mana asks for it gone)
                 monster_states(now_ms);
                 buff_events(foes[side.at], now_ms);
                 if (actor->merc) merc_buff_events(foes[side.at + 1], now_ms);
                 buff_tick(now_ms);
                 aura_pulse(now_ms);
                 for (auto& monster : monsters) monster.in_aura = monster.in_aura || (monster.alive() && in_aura(monster));   // its auratargetstate shows (states.md)
-                for (std::size_t k = 0; k < actor->pets.size(); ++k) {
-                    auto& pet = actor->pets[k];
-                    const auto& foe = foes[side.pets + k];
-                    for (const auto& blow : foe.blows) pet_hurt(pet, blow.damage, now_ms, blow.hit_class, blow.marked, blow.frac);   // a record a blow, as the monsters'
-                    for (const int divisor : foe.crushed)                // Crushing Blows, after the hits (FUN_005bffc0)
-                        if (pet.monster.alive()) pet_hurt(pet, int(crushing_blow(pet.monster.hit_points, divisor, foe.pick.damage_resist)), now_ms);
+                // Its resists as the client reads them (FUN_004526c0: GetUnitStat, the states' stats in): the curse
+                // and this side's auras; two sides' Convictions are one state, so the deepest cut stands.
+                for (std::size_t i = 0; i < monsters.size(); ++i)
+                    if (auto& monster = monsters[i]; monster.alive() && (monster.in_aura || monster.curse.skill >= 0 || !monster.states.empty() || monster.self_state.skill >= 0)) {
+                        const auto base = monster.target(*game_data).res, now = target_of(i, monster.align != 2).res;   // none on its side
+                        for (std::size_t k = 0; k < 6; ++k) monster.res_cut[k] = std::min(monster.res_cut[k], now[k] - base[k]);
+                    }
+                // Each pet foe's own pet, found by id: an item's summon since the foes were made (item_cast, from a
+                // kill in monster_dots or Blade Shield's hit in buff_tick) adds to or drops from the pets (CodeRabbit on #1068).
+                for (std::size_t slot = side.pets; slot < side.pets_end; ++slot) {
+                    auto& foe = foes[slot];
+                    const auto owned = std::ranges::find(actor->pets, foe.id, [](const Pet& candidate) { return candidate.monster.id; });
+                    if (owned == actor->pets.end()) continue;
+                    auto& pet = *owned;
+                    for (const auto& blow : foe.blows) {   // a record a blow, as the monsters'
+                        unit_drain_heal(blow, pet.monster.alive() ? pet.monster.life_fine() : 0);
+                        pet_hurt(pet, blow.damage, now_ms, blow.hit_class, blow.marked, blow.frac);
+                    }
+                    for (const int divisor : foe.crushed) pet_crushed(pet, divisor, foe.pick.damage_resist, now_ms);   // after the hits (FUN_005bffc0)
+                    pet_poisoned(pet, foe, now_ms);
                     if (foe.knocked_from && pet.monster.alive()) knock_back(pet.monster, foe.knocked_from->first, foe.knocked_from->second, now_ms);
+                    clay_slows(pet, foe, now_ms);
                     if (const auto curse = monster_curse(foe.cursed, now_ms); curse.skill >= 0 && pet.monster.alive()) { pet.curse = curse; pet_buffs(pet); }
-                    if (foe.flashed >= 0) { pet.monster.flash_overlay = foe.flashed; pet.monster.flash_at = now_ms; }
+                    if (foe.flashed >= 0) d2d::rules::add_one_shot(pet.monster.one_shots, foe.flashed, now_ms);
+                    pet_blows_taken[slot] = foe.blows.size();
+                    pet_crushes_taken[slot] = foe.crushed.size();
+                    foe.poison = foe.poison_ticks = 0;   // taken: what's left after the missiles is theirs
+                    foe.knocked_from.reset();
                 }
-                pets_turn(now_ms, elapsed, crowd);
+                pets_turn(now_ms, elapsed, crowd, false);     // their regeneration after the missiles' blows, below
+                // pets_turn may drop pets (and shift the rest): each pet foe's seed back on its own pet, found by
+                // id; one gone is no longer there to strike (CodeRabbit on #815).
+                rebind_pet_foes(std::span(foes).subspan(side.pets, side.pets_end - side.pets), actor->pets);
                 player_shots(now_ms);
+                hurricane_debris(now_ms);                    // the client player tick's state funcs (FUN_004c72f0)
             }
             missile_tick(now_ms);
             // The merc's arrows strike the first live monster they reach.
-            const auto reach = [&](float x, float y) { return missile_rooms(*game_data, *level, x, y); };
+            const auto reach = [&](float x, float y) { return missile_rooms(*game_data, *level, x, y, &spawning); };
             // A missile's sounds (FUN_004cd540, FUN_004d2d70): its TravelSound from its first frame,
             // on it while it flies; its HitSound where it struck (gone before its end).
             struct Flying { int sound; std::uint32_t dies; float x, y; int hit_sound; };
             std::vector<Flying> flying;
             for (auto& missile : missiles) {
                 if (!missile.info) continue;
-                const int phase = int((std::uint64_t(now_ms - missile.born) * std::uint32_t(missile.info->anim_speed)) / (40u * 16u));
-                const int length = std::max(missile.info->anim_len, 1);
-                if (missile.info->prog_sound > 0 && phase % length == length - 2 && phase != missile.prog_sound_phase) {
-                    cues.cue_on(missile.sound ? unit_key(kSoundOnMissile, missile.sound) : 0, missile.info->prog_sound, now_ms, missile.x, missile.y);
-                    missile.prog_sound_phase = phase;
+                // A row's ProgSound (+0x34) plays only where a client function plays it, never on a loop of its
+                // animation: do 9 (FUN_004d39c0, Meteor's centre with its skill) once at age CltParam1 - 2, FUN_004ba790
+                // first stopping one playing on it (no do-9 row has a TravelSound); do 51's recycler blast at its birth
+                // (missiles_update); the Andariel control's columns (FUN_004d5310 -> FUN_004ce850 at age 0x13b), which
+                // d2d doesn't make.
+                // ponytail: moltenboulder's (do 47, FUN_004d5950) on each bounce, as its motion target (FUN_004da2f0's
+                // count from hit 53, FUN_004d0eb0) falls a ground hit: the motion record's throw and bounce aren't ported.
+                if (missile.info->clt_do == 9) {
+                    const int age = int(now_ms - missile.born) / 40;
+                    if (missile.info->prog_sound > 0 && missile.clt_light_to > 0 && age == std::max(missile.info->clt_params[0], 1) - 2 && age != missile.prog_sound_phase) {
+                        cues.cue_on(missile.sound ? unit_key(kSoundOnMissile, missile.sound) : 0, missile.info->prog_sound, now_ms, missile.x, missile.y);
+                        missile.prog_sound_phase = age;
+                    }
                 }
                 if (missile.sound == 0) {
                     missile.sound = ++missile_sounds;
@@ -472,19 +787,43 @@ auto Fight::world(bool in_moor, std::uint32_t now_ms, float elapsed, const Crowd
                 }
                 flying.push_back({ missile.sound, missile.dies, missile.x, missile.y, missile.info->hit_sound });
             }
-            missiles_update(*level, missiles, foes, rng, now_ms, reach, [&](Missile& missile) {
+            monster_foes(true);                                  // a monster's missile strikes the monsters hostile to its owner (FUN_005a8730)
+            // Hit 55 (FUN_005acb60) reads the mana as it stands when the missile lands: Prayer's payments
+            // (aura_pulse) come after player_foe's copy.
+            for (const auto& side : sides) foes[side.at].mana = int(side.hero->character.stats.values[d2d::d2s::kMana]);
+            // An item's summon in the pass (item_cast, on a hit or a kill) adds to or drops from its side's pets: each
+            // pet foe's seed back on its pet, found by id, before the next missile can strike one (CodeRabbit on #1068).
+            const auto rebind_summoned = [&] {
+                if (!item_summoned) return;
+                item_summoned = false;
+                for (const auto& side : sides) rebind_pet_foes(std::span(foes).subspan(side.pets, side.pets_end - side.pets), side.hero->pets);
+            };
+            struct AfterStrike {
+                const decltype(rebind_summoned)& rebind;
+                ~AfterStrike() { rebind(); }
+            };
+            missiles_update(*level, missiles, foes, spawning.game, now_ms, reach, [&](Missile& missile) {
+                const AfterStrike after{ rebind_summoned };
                 if (Hero* caster = hero_of(missile.caster)) act_as(*caster);
                 merc_blow = casting_merc = missile.by_merc;
                 const bool moving = missile.velocity_x != 0 || missile.velocity_y != 0;
+                if (missile.skill >= 0 && bolt_heals_ally(missile, now_ms)) return true;   // Holy Bolt on a party member: spent
                 for (std::size_t i = 0; i < monsters.size(); ++i) {
                     auto& monster = monsters[i];
                     if (!monster.targetable()) continue;
+                    // FUN_005a8730: the player's side's missile passes a monster on its side (rogue2, a converted
+                    // one) by, unless CollideFriend (FUN_00554200: the owner, a player, against its alignment).
+                    if (d2d::rules::friends(2, monster.align) && !(missile.info && missile.info->collide_friend)) continue;
                     if (const int size = game_data->monsters.types[std::size_t(monster.type)].size;
                         moving ? !missile_struck(*level, missile, monster.unit.x, monster.unit.y, size) : !standing_struck(missile, monster.unit.x, monster.unit.y, size)) continue;
-                    if (missile.row) {                             // a shrine's potion: everyone in its burst
-                        for (std::size_t j = 0; j < monsters.size(); ++j)
-                            if (monsters[j].targetable() && std::hypot(monsters[j].unit.x - missile.x, monsters[j].unit.y - missile.y) * 5 <= float(std::max(missile.burst, 1)))
-                                land(j, d2d::rules::missile_blow(*missile.row, target_of(j), {}, rng), true, now_ms, -1);   // a shrine's: no unit of the foes
+                    if (missile.row_cloud) {                       // a shrine's gas cloud: its poison on each monster it reaches, once
+                        if (std::ranges::contains(*missile.struck, int(i))) continue;
+                        missile.struck->push_back(int(i));
+                        land(i, d2d::rules::missile_blow(*missile.row, target_of(i), {}, missile_seed(missile, spawning.game)), true, now_ms, -1);
+                        continue;
+                    }
+                    if (missile.row) {                             // a shrine's potion: its hit function (shrine_potion_burst)
+                        shrine_potion_burst(missile, now_ms);
                         return true;
                     }
                     if (missile.skill >= 0) {
@@ -498,21 +837,52 @@ auto Fight::world(bool in_moor, std::uint32_t now_ms, float elapsed, const Crowd
                     if (std::ranges::contains(*missile.struck, int(i)) || (missile.info && missile.info->last_collide && missile.last_hit == int(i))) continue;
                     return plain_missile_hits(missile, i, now_ms);
                 }
+                if (missile.friendly && missile.owner < 0)   // a player's, their merc's or a shrine's at a hostile player (player_missile_hits)
+                    for (Hero* struck : heroes) {
+                        if (!may_strike(*struck)) continue;
+                        if (moving ? !missile_struck(*level, missile, struck->player.x, struck->player.y, 2) : !standing_struck(missile, struck->player.x, struck->player.y, 2)) continue;
+                        if (player_missile_hits(missile, *struck, now_ms)) return true;
+                    }
                 return false;
-            }, [&](int owner) { const int index = monster_index(owner); return index >= 0 && monsters[std::size_t(index)].alive(); },
+            }, [&](int owner) {
+                const int index = monster_index(owner);
+                if (index >= 0) return monsters[std::size_t(index)].alive();
+                const auto* pet = pet_monster(owner);            // a revived pet's shot (FUN_005ae780's owner test)
+                return pet && pet->alive();
+            },
             [&](Missile& missile) {                       // its flight over: the hit with no unit, as where its Range runs out
+                const AfterStrike after{ rebind_summoned };
+                if (missile.row && !missile.row_cloud) { shrine_potion_burst(missile, now_ms); return; }   // AlwaysExplode
                 if (missile.skill < 0 || !missile.info || !std::ranges::contains(kNoUnitHit, missile.info->hit_func)) return;
                 if (Hero* caster = hero_of(missile.caster)) act_as(*caster);
                 merc_blow = casting_merc = missile.by_merc;
                 burst(missile, now_ms);
-            });
+            }, [&](int owner) -> d2d::rules::Rng* {                     // a monster shooter not among the foes: its own seed
+                const int index = monster_index(owner);
+                if (index >= 0) return &monsters[std::size_t(index)].seed;
+                if (owner >= kNpcOwner && std::size_t(owner - kNpcOwner) < level->npcs.size()) return &level->npcs[std::size_t(owner - kNpcOwner)].seed;
+                auto* pet = pet_monster(owner);
+                return pet ? &pet->seed : nullptr;
+            }, [&](int owner, int rolled) { leech_shooter(owner, rolled); },
+            [&](const Foe& foe, const Missile& missile, d2d::rules::Rng& seed) { vortex_heals(foe, missile, seed, now_ms); });
+            if (actor) {                                         // an Inferno that finds no mana makes no record: out before the hooks read them
+                Hero& was_acting = *actor;
+                for (const auto& side : sides) {
+                    act_as(*side.hero);
+                    drop_dry_infernos(foes[side.at], now_ms);
+                }
+                act_as(was_acting);
+            }
+            war_cry_reach(*game_data, *level, missiles, monsters, now_ms);   // a monster's nova on its allies (hit 18): the subtiles it just crossed
             merc_blow = casting_merc = false;
             for (auto& foe : foes)                               // the shooters' hit hooks: MonProp's events (knock, crush), Cursed
                 for (const int owner : foe.shot_by)
                     if (const int shooter = monster_index(owner); shooter >= 0) {
                         monprop_hit(monsters[std::size_t(shooter)], foe, true);
-                        cursed_hit(*game_data, monsters[std::size_t(shooter)], foes, foe);
+                        cursed_hit(*game_data, *level, monsters[std::size_t(shooter)], foes, foe);
                     }
+            monster_blows();                                     // the monsters' missiles' blows on monsters
+            foes.resize(allies);
             for (const auto& side : sides) {
                 act_as(*side.hero);
                 return_fire(foes[side.at], now_ms);              // the missiles that reached the player just now
@@ -522,6 +892,14 @@ auto Fight::world(bool in_moor, std::uint32_t now_ms, float elapsed, const Crowd
                     cues.cue_on(unit_key(kSoundOnMissile, flown.sound), flown.hit_sound, now_ms, flown.x, flown.y);
             std::ranges::move(pending, std::back_inserter(missiles));
             pending.clear();
+            // Each missile its sound id (its identity on the client: View::Shot::sound) before any view sees
+            // it, the frame it's made: its TravelSound starts then too.
+            for (auto& missile : missiles)
+                if (missile.info && missile.sound == 0) {
+                    missile.sound = ++missile_sounds;
+                    cues.cue_on(unit_key(kSoundOnMissile, missile.sound), missile.info->travel_sound, now_ms, missile.x, missile.y, missile.sound);
+                    if (missile.birth_sound > 0) cues.cue_on(unit_key(kSoundOnMissile, missile.sound), missile.birth_sound, now_ms, missile.x, missile.y);   // FUN_004b9a00 on it, no delay
+                }
             for (auto& monster : monsters) {
                 if (near_players(monster.unit.x, monster.unit.y)) monster_sounds(monster, now_ms);
                 else { monster.seq_sounds = 0; monster.skill_sound = -1; }   // a far Jab's event-3 rows and skill start go unheard, not saved for later
@@ -529,8 +907,28 @@ auto Fight::world(bool in_moor, std::uint32_t now_ms, float elapsed, const Crowd
             for (const auto& side : sides) {
                 act_as(*side.hero);
                 hurt_side(std::span(foes).subspan(side.at, 2), now_ms);
+                // A monster's missile that struck a pet (missiles_update: Foe::take, monprop_hit) after the pet loop read
+                // its foe: those blows, Crushing Blows, poison and knockback now, in the pet loop's order, the pet found
+                // by its id (pets_turn may have dropped or added some).
+                for (std::size_t slot = side.pets; slot < side.pets_end; ++slot) {
+                    const auto& foe = foes[slot];
+                    const auto pet = std::ranges::find_if(actor->pets, [&](const Pet& owned) { return owned.monster.id == foe.id; });
+                    if (pet == actor->pets.end()) continue;
+                    for (std::size_t index = pet_blows_taken[slot]; index < foe.blows.size(); ++index) {
+                        const auto& blow = foe.blows[index];
+                        unit_drain_heal(blow, pet->monster.alive() ? pet->monster.life_fine() : 0);
+                        pet_hurt(*pet, blow.damage, now_ms, blow.hit_class, blow.marked, blow.frac);
+                    }
+                    for (std::size_t index = pet_crushes_taken[slot]; index < foe.crushed.size(); ++index)
+                        pet_crushed(*pet, foe.crushed[index], foe.pick.damage_resist, now_ms);
+                    pet_poisoned(*pet, foe, now_ms);
+                    if (foe.knocked_from && pet->monster.alive()) knock_back(pet->monster, foe.knocked_from->first, foe.knocked_from->second, now_ms);
+                }
+                pets_regen(now_ms);                              // after every hit this frame (pets.cpp, FUN_005414d0's order)
             }
         }
+        // An item's reanimate rises once this frame's foes, which list each side's pets, are done with.
+        if (in_moor) reanimate_rise(now_ms, crowd);
         for (Hero* hero : heroes) {
             act_as(*hero);
             // In town each pet runs its own think as out of it: the AI driver
@@ -548,18 +946,154 @@ auto Fight::world(bool in_moor, std::uint32_t now_ms, float elapsed, const Crowd
         act_as(acting);
     }
 
+// A monster as a foe of the monsters' side's blows and shots (a converted or confused one's, a revived pet's): its
+// swing, armor, block and resistances, its unit pick (Diablo's), its cold (state 0xb).
+auto Fight::monster_foe(Monster& monster, std::uint32_t now_ms) -> Foe {
+        // Its curse, cries and the auras over it count whoever strikes it: stats on the unit, which FUN_0057be00 reads
+        // as the defender's total (FUN_00625480, 0x57be11); a curse's value as FUN_005c3540 stored it (target_of). The
+        // player's own enemy auras don't reach one on the player's side (alignment 2).
+        const std::less<const Monster*> before;
+        const bool held = !monsters.empty() && !before(&monster, monsters.data()) && before(&monster, monsters.data() + monsters.size());
+        const auto target = held ? target_of(std::size_t(&monster - monsters.data()), monster.align != 2, now_ms) : monster.target(*game_data);
+        auto fighter = d2d::rules::simple_fighter(monster.stats.a1_min, monster.stats.a1_max, monster.stats.to_hit, target.armor_class);
+        fighter.block = target.block;
+        fighter.dr_pct = target.res[0];       // its physical resistance (FUN_0057bf80's percent, as player_blow's res[0])
+        // Its elements' resistances as they are: FUN_0057be00 floors a monster's at -100 with no upper cap (a player's is
+        // capped at 75 + its max, 95 at most), 100 or more immune (combat.md "Resists", tools/emu/sk_resist.py).
+        for (std::size_t k = 0; k < 4; ++k) { fighter.res_total[k] = target.res[2 + k]; fighter.res[k] = std::max(fighter.res_total[k], -100); }
+        fighter.res_magic = std::max(target.res[1], -100);               // magic: the same, no cap
+        const auto& type_info = game_data->monsters.types[std::size_t(monster.type)];
+        Foe foe{ monster.unit.x, monster.unit.y, monster.stats.level, monster.targetable() && monster.mode != "DT", monster.unit.walking, fighter };
+        foe.size = type_info.size; foe.threat = type_info.threat; foe.monster = &monster; foe.id = monster.id; foe.room_stamp = monster.unit.room_stamp;
+        foe.seed = &monster.seed;
+        monster_foe_props(*game_data, monster, foe);
+        foe.pick = unit_pick(*game_data, { target.res[0], target.res[1], target.res[2], target.res[3], target.res[4] }, monster.aura, monster.aura_lvl,
+                             d2d::rules::swing_max_damage(monster.swing_stats(), monster.swing_mode));
+        foe.pick.state_b = now_ms < monster.chill_until;   // state 0xb, cold
+        return foe;
+    }
+
+// Hit 31 (firehead, FUN_005abd70) writes stat 6 on the owner FUN_00552fd0 finds: a wild Vampire or a revived one.
+// ponytail: game.exe's heals a dead owner too while its unit stays (no mode test in FUN_005abd70 or FUN_00552f60's
+// hash walk): the corpse's stat 6 goes up. d2d's Monster::alive() reads the life, so a dead one is left.
+auto Fight::leech_shooter(int owner, int rolled) -> void {
+        const int index = monster_index(owner);
+        Monster* shooter = index >= 0 ? &monsters[std::size_t(index)] : pet_monster(owner);
+        if (!shooter || !shooter->alive()) return;
+        shooter->set_life_fine(d2d::rules::leech_life(shooter->life_fine(), shooter->max_life_fine(), rolled));
+    }
+
+// Hit 43 (FUN_005ac350, the overseers' healing vortex) writes stat 6 on the unit it struck (0x5ac463), whoever it is:
+// the row's CollideFriend lets it strike a player as well as a minion. The ProgOverlay (+0x36, healing) is a
+// one-shot on it (FUN_00621e40, 0x5ac44d) when its life wasn't at its max. Written as the missile strikes, as
+// game.exe does; the frame's blows on a player land after (hurt_side). The foes are taken as the frame began: a unit
+// an earlier missile killed this frame takes the draw (0x5ac413 comes first) but no life, so its corpse stays one.
+auto Fight::vortex_heals(const Foe& foe, const Missile& missile, d2d::rules::Rng& seed, std::uint32_t now_ms) -> void {
+        if (!missile.heal || !missile.info) return;
+        const auto [low, high] = *missile.heal;
+        const int overlay = game_data->overlay_row(missile.info->prog_overlay);
+        const auto draw_only = [&] { static_cast<void>(seed(high - low)); };
+        Monster* unit = nullptr;
+        int max_life = 0;
+        for (Hero* hero : heroes) {
+            if (foe.id == -2 - 2 * hero->id) {                  // player_foe_id
+                auto& life = hero->character.stats.values[d2d::d2s::kLife];
+                if (life <= 0) { draw_only(); return; }
+                const auto healed = d2d::rules::vortex_heal(int(life), int(hero->character.stats.values[d2d::d2s::kMaxLife]), low, high, seed);
+                life = healed.life;
+                if (healed.overlay && overlay > 0) d2d::rules::add_one_shot(hero->one_shots, overlay, now_ms);
+                return;
+            }
+            if (foe.id == -3 - 2 * hero->id && hero->merc) {     // merc_foe_id: its max life is the merc's own (merc_max_life)
+                unit = &*hero->merc;
+                Hero* const was = actor;
+                act_as(*hero);
+                max_life = merc_max_life() << 8;
+                if (was) act_as(*was);
+            }
+        }
+        if (!unit) {
+            const int index = monster_index(foe.id);
+            unit = index >= 0 ? &monsters[std::size_t(index)] : pet_monster(foe.id);
+            if (unit) max_life = unit->max_life_fine();
+        }
+        if (!unit || !unit->alive()) { draw_only(); return; }
+        const auto healed = d2d::rules::vortex_heal(unit->life_fine(), max_life, low, high, seed);
+        unit->set_life_fine(healed.life);
+        if (healed.overlay && overlay > 0) d2d::rules::add_one_shot(unit->one_shots, overlay, now_ms);
+    }
+
+// A pet's monster by its unit id, any hero's (a revived pet's shot names it as its owner), or none.
+auto Fight::pet_monster(int id) -> Monster* {
+        for (auto* hero : heroes)
+            for (auto& pet : hero->pets)
+                if (pet.monster.id == id) return &pet.monster;
+        return nullptr;
+    }
+
+auto Fight::pet_owner(int id) const -> Hero* {
+        for (auto* hero : heroes)
+            if (std::ranges::contains(hero->pets, id, [](const Pet& pet) { return pet.monster.id; })) return hero;
+        return nullptr;
+    }
+
+// The blows a monster foe took landing on its monster: one damage record a landed blow (FUN_0057c6c0 then
+// FUN_0057cee0's monster branch, which a pet or a hireling takes too: its own armor pool, then its get-hit on its
+// own class and mark), its Crushing Blows after the hits, less its own damageresist (FUN_005bffc0), and a knockback
+// as the player's (knock_back); a kill is credited when it or a melee striker of it is cursed, or a pet's,
+// its blow or its shot (its owner's: FUN_0057e7b0 takes a monster killer's owner, FUN_0058f0d0).
+auto Fight::land_on_monster(std::size_t monster_index, const Foe& foe, std::uint32_t now_ms, bool by_pet) -> void {
+        const auto cursed = [&](const Monster& monster) { return monster.curse.skill >= 0 && now_ms < monster.curse.until; };
+        auto& struck = monsters[monster_index];
+        // A monster's curse on it (a Cursed boss's Amplify Damage, cursed_hit): its put (FUN_0056e970), as a pet's.
+        if (const auto curse = monster_curse(foe.cursed, now_ms); curse.skill >= 0 && struck.alive())
+            static_cast<void>(put_state(*game_data, struck, { curse.skill, curse.level, curse.until }, now_ms));   // a refused put is no curse
+        const bool was_alive = struck.alive();
+        bool dead = was_alive && take_blows(struck, foe, now_ms);
+        for (const int divisor : foe.crushed)
+            if (!dead && struck.alive()) dead = hurt(*game_data, struck, int(crushing_blow(struck.hit_points, divisor, struck.target(*game_data).res[0])), now_ms);
+        if (!dead && was_alive && struck.alive() && foe.knocked_from) knock_back(struck, foe.knocked_from->first, foe.knocked_from->second, now_ms);
+        // A revived pet's shot: its owner's kill, credited as that hero (the missiles' blows land under the last to act).
+        Hero* shot_owner = nullptr;
+        for (const int shooter : foe.shot_by)
+            if (const auto found = std::ranges::find(revived_ids, shooter, &std::pair<int, int>::first); found != revived_ids.end() && !shot_owner) shot_owner = hero_of(found->second);
+        if (!dead) return;
+        // The killer is a monster or a pet, with no gear: its event 9 has nothing to roll (KillRecord::none).
+        const auto kill = [&] { killed(monster_index, now_ms, by_pet || shot_owner || cursed(struck) || std::ranges::any_of(foe.melee_by, [&](int striker) { const int at_index = this->monster_index(striker); return at_index >= 0 && cursed(monsters[std::size_t(at_index)]); }), KillRecord::none); };
+        if (!shot_owner) { kill(); return; }
+        Hero& acting = *actor;
+        act_as(*shot_owner);
+        kill();
+        act_as(acting);   // back to the hero who was acting
+    }
+
 // What the monsters did to the acting player (`side` [0]) and their merc ([1])
 // this frame: the merc's life and flinch, then the player's poison, chill,
 // stun, knockback, curses, Mana Burn, block, armour wear and life.
 // A monster's curse as it takes hold: its auralen, dimvision's and terror's
-// over AiCurseDivisor, 25 frames at least; skill -1 for none.
-auto Fight::monster_curse(const Foe::Cast& cursed, std::uint32_t now_ms) -> Hero::Curse {
+// over AiCurseDivisor, 25 frames at least; skill -1 for none. Then the
+// target's curse_resistance (stat 0x6d) as FUN_0056e970 puts a curse state
+// (FUN_0063a420): 100 or more none, else the length less that % of it
+// (d2d_rules_mul_div).
+auto Fight::rebind_pet_foes(std::span<Foe> pet_foes, std::vector<Pet>& pets) -> void {
+        for (auto& foe : pet_foes) {
+            if (!foe.pet) break;
+            const auto owned = std::ranges::find(pets, foe.id, [](const Pet& pet) { return pet.monster.id; });
+            foe.seed = owned != pets.end() ? &owned->monster.seed : nullptr;
+            if (owned == pets.end()) foe.alive = false;
+        }
+    }
+
+auto Fight::monster_curse(const Foe::Cast& cursed, std::uint32_t now_ms, int curse_resistance) -> Hero::Curse {
         const auto* skill = game_data->skills.get(cursed.skill);
         if (!skill) return {};
         int length = calc(*skill, skill->auralen, cursed.level);
         if (const int divisor = game_data->curse_divisor[std::size_t(std::clamp(game_difficulty, 0, 2))]; divisor != 0 && (skill->auratarget == "dimvision" || skill->auratarget == "terror"))
             length /= divisor;
-        return { skill->id, cursed.level, now_ms + std::uint32_t(std::max(length, 25)) * 40, cursed.pick };
+        length = std::max(length, 25);
+        const auto frames = d2d::rules::curse_duration(length, curse_resistance);
+        if (!frames) return {};
+        return { skill->id, cursed.level, now_ms + std::uint32_t(*frames) * 40, cursed.pick };
     }
 
 auto Fight::curse_stats(const Hero::Curse& curse, const d2d::rules::CalcEnv& env) const -> std::vector<std::pair<int, int>> {
@@ -577,7 +1111,169 @@ auto Fight::curse_stats(const Hero::Curse& curse, const d2d::rules::CalcEnv& env
         return stats;
     }
 
+// FUN_005809d0 starts a get-hit only if FUN_0057edd0 (the modes) and FUN_0057eec0 (the used skill) both agree. The second refuses a unit
+// whose used skill's Skills.txt `interrupt` is clear (Zeal, Smite, Charge, Jab, Strafe, Fend, Whirlwind, Frenzy, Concentrate, Kick, the
+// scrolls and tomes); the used-skill pointer lives from the skill's start to the end of its swing or cast (idle, walk and run clear it),
+// so only a swing or a cast is held by it. FUN_0057edd0 allows a get-hit from A1, A2, SC, TH, and from KK while its end event is queued.
+auto Fight::skill_in_use() const -> bool {
+        return attack_mode(actor->pmode) || actor->pmode == kModeA2 || actor->pmode == kModeSC || actor->pmode == kModeTH;
+    }
+
+auto Fight::hit_interrupts() -> bool {
+        if (uninterruptable()) return false;   // state 0x36 is FUN_0057eec0's first test (0x57eec7): a Leap, Leap Attack or Whirlwind under way refuses every new mode
+        if (!skill_in_use()) return true;
+        const auto* used = game_data->skills.get(actor->swing_skill);
+        // The barrel kick (World::operate) swings KK with no skill id; game.exe starts it with the unit's skill 1, Kick (FUN_005868a0 -> FUN_00580a70), whose `interrupt` is blank.
+        if (actor->pmode == kModeKK && actor->swing_skill == 0)
+            if (const auto kick = game_data->skills.by_name.find("Kick"); kick != game_data->skills.by_name.end()) used = game_data->skills.get(kick->second);
+        if (!used) return true;
+        if (!used->interrupt) return false;
+        // Under the Concentration aura's state (0x2a, 0x57ef51) a rand(100) on the unit's seed (+0x20, 0x57ef72)
+        // under that state's stat 164 (skill_concentration: its Param5) holds the swing; else Concentrate's state
+        // (0xf, its swing's aurastate: self_state) does (0x57ef85). A monster is cut all the same (0x57ef94).
+        if (const auto hold = actor->psum[d2d::d2s::kSkillConcentration]; hold > 0 && std::int64_t(actor->seed(100)) < hold) return false;
+        return std::ranges::none_of(actor->self_states, [&](const SelfState& state) {
+            const auto* skill = game_data->skills.get(state.skill);
+            return skill && skill->aurastate == "concentrate";
+        });
+    }
+
+// A swing or cast that a get-hit cut off: nothing of it goes on (its repeats, sequence and movement), as when it ends.
+auto Fight::cancel_swing() -> void {
+        actor->kicks_left = 0;
+        actor->seq = {};
+        actor->seq_loop = false;
+        actor->smove = {};
+        actor->charge_next_do = 0;
+        actor->item_charge = {};
+    }
+
+// Resolves one side's queued blows on the player and its allies, with the hits sent back (Iron Maiden's
+// record, FUN_005c5f50) and their get-hit gate (FUN_0057cee0).
+// A record's drain heal (rules::drain_hit) reads the target's life, mana and stamina as the records before left it: its
+// +8 capped at that life (0x57c7f8..0x57c820), then the gear absorb's life back (FUN_0057a980, 0x57c844, capped at the
+// max) and the total off (0x57c85e). A dead target runs nothing (FUN_005541b0, 0x57c77f), so neither does a record
+// after the one that killed it; a striker its strike events killed stays dead. The heal stops at the striker's max life
+// (FUN_006272b0 on stat 6).
+// ponytail: a merc or pet target gives no mana drain (d2d's merc keeps no mana; unit_drain_heal heals the life part).
+// Under Energy Shield, absorb took each record's mana drain after its shield charge (StruckBlow::mana_found).
+auto Fight::drain_preview() const -> DrainPreview {
+        using namespace d2d::d2s;
+        const auto& values = actor->character.stats.values;
+        return { values[kLife], values[kMana], values[kStamina], values[kMaxLife], dead() };
+    }
+
+auto Fight::drain_heal(const d2d::rules::StruckBlow& blow, DrainPreview& preview) -> void {
+        if (preview.over) return;
+        const std::int64_t mana = blow.mana_found >= 0 ? blow.mana_found : preview.mana;
+        const auto hit = d2d::rules::drain_hit(std::clamp<std::int64_t>(d2d::rules::physical_now(blow), 0, preview.life), blow, mana, preview.stamina);
+        if (const int index = monster_index(blow.striker); index >= 0 && hit.heal > 0 && monsters[std::size_t(index)].alive())
+            heal_fine(monsters[std::size_t(index)], hit.heal);
+        preview.mana = hit.mana; preview.stamina = hit.stamina;
+        if (const std::int64_t took = d2d::rules::blow_absorbed(blow); took > 0) preview.life = std::max(std::min(preview.life + took, preview.max_life), preview.life);
+        if (const auto total = d2d::rules::blow_total(blow); total > 0 && (preview.life -= total) < 0x100) preview.over = true;
+    }
+
+// A merc's or a pet's record from a monster goes through the same FUN_0057c6c0 (0x57c826): the target's life caps the
+// physical the drain reads; a unit with no mana or stamina gives none of those.
+auto Fight::unit_drain_heal(const d2d::rules::StruckBlow& blow, std::int64_t target_life) -> void {
+        if (target_life < 0x100) return;
+        const auto hit = d2d::rules::drain_hit(std::clamp<std::int64_t>(d2d::rules::physical_now(blow), 0, target_life), blow, 0, 0);
+        if (const int index = monster_index(blow.striker); index >= 0 && hit.heal > 0 && monsters[std::size_t(index)].alive())
+            heal_fine(monsters[std::size_t(index)], hit.heal);
+    }
+
+// Iron Maiden's reflect on what the absorbs and the reduction left of the blow's physical: a melee hit's
+// FUN_0057dbf0 runs FUN_0057c1e0 (its event 0xb, the absorbs; 0x57dc43) as it stores the record, and
+// FUN_0057d4f0 hands it to FUN_0057c6c0 (0x57d5c7), which raises the striker's domeleedamage (0x57c7e3).
+auto Fight::iron_maiden_back(const d2d::rules::StruckBlow& blow, std::uint32_t now_ms) -> void {
+        if (!blow.reflect || blow.striker < 0) return;
+        const int index = monster_index(blow.striker);
+        if (index < 0) return;
+        auto& striker = monsters[std::size_t(index)];
+        const auto* maiden = striker.curse.skill >= 0 ? game_data->skills.get(striker.curse.skill) : nullptr;
+        if (!maiden || maiden->auratarget != "ironmaiden" || !striker.alive()) return;
+        const int physical = blow.raw >= 0 ? int(std::max<std::int64_t>(d2d::rules::reduce_fine_signed(blow.raw, blow.pct, blow.flat), 0)) : blow.physical << 8;
+        if (const auto back = d2d::rules::iron_maiden_fine(true, false, false, physical, striker.reflect_pct, 0, 0)) {
+            const int fine = d2d::rules::resisted_fine(*back, std::max(striker.target(*game_data).res[0], -100));
+            const bool out_of_gh = striker.mode != "GH";
+            if (hurt(*game_data, striker, fine >> 8, now_ms, fine & 255, maiden->hit_class, false, 0, record_gets_hit(maiden->result_flags | 0x20))) { killed(std::size_t(index), now_ms, true, KillRecord::none); return; }   // FUN_005c5f50's record: ResultFlags | 0x20, a GH only with flag 4 (FUN_0057cee0)
+            if (out_of_gh) striker.struck_event = true;   // 0x4021: FUN_0057cee0's 0x4000 branch raises event 4
+        }
+    }
+
+// The struck player's own event 1 / 2 (FUN_0057c6c0 0x57c7ed..0x57c7f3, after its striker's 5 / 6, before the
+// striker's heal at 0x57c826), for a record that raises it (StruckBlow::struck_event). item_damagetomana (stat
+// 114, FUN_005bfbb0): a player wearer, the record total (+0x4c) above 0, mana under the most: mana + MulDiv(total,
+// value, 100) (rules::mana_from_damage), overlay 0x98 (stealmana).
+auto Fight::struck_events(const d2d::rules::StruckBlow& blow, std::uint32_t now_ms) -> void {
+        constexpr int kStealMana = 0x98;
+        if (!blow.struck_event) return;
+        auto& values = actor->character.stats.values;
+        const auto clamped = [](std::int64_t value) { return int(std::clamp<std::int64_t>(value, std::numeric_limits<int>::min(), std::numeric_limits<int>::max())); };
+        if (const auto mana = d2d::rules::mana_from_damage(clamped(values[d2d::d2s::kMana]), clamped(values[d2d::d2s::kMaxMana]), clamped(d2d::rules::blow_total(blow)),
+                                                          int(actor->psum[d2d::rules::kStatDamageToMana]))) {
+            values[d2d::d2s::kMana] = *mana;
+            d2d::rules::add_one_shot(actor->one_shots, kStealMana, now_ms);
+        }
+        get_hit_casts(blow, false, now_ms);
+    }
+
+// Skill when struck (stat 201, FUN_005c05a0): the record's result flag 4 (StruckBlow::landed), a roll on the
+// wearer's seed (FUN_0045c3e0), cast by the wearer on its striker, or at its own spot with none, flag 0. The merc
+// files the same hooks: the monster stat initialiser (FUN_00573cb0) installs FUN_0055b800 as a player's does.
+auto Fight::get_hit_casts(const d2d::rules::StruckBlow& blow, bool merc, std::uint32_t now_ms) -> void {
+        if (!blow.struck_event || (merc && (!actor->merc || !actor->merc->alive()))) return;
+        const int other = blow.striker >= 0 ? monster_index(blow.striker) : -1;
+        auto& seed = merc ? actor->merc->seed : actor->seed;
+        for (const auto& event_skill : worn_event_skills(d2d::rules::kStatSkillOnGetHit, merc)) {
+            const auto* row = game_data->skills.get(event_skill.skill);
+            if (d2d::rules::get_hit_cast(event_skill.chance, blow.landed, other >= 0, row != nullptr, seed).cast)
+                static_cast<void>(item_cast({ .skill = event_skill.skill, .level = event_skill.level, .target = other, .merc = merc }, now_ms));   // a refused cast is no cast
+        }
+    }
+
+// Thorns' percent (FUN_005d10c0, rules::thorns_back_fine) on what the absorbs and the reduction left of a melee
+// blow's physical (+8, any sign), resisted on its striker (FUN_0057c1e0, res[0]): a record of 0x4021, no get-hit roll.
+auto Fight::thorns_back(const d2d::rules::StruckBlow& blow, std::uint32_t now_ms) -> void {
+        if (blow.thorns_pct <= 0 || blow.striker < 0) return;
+        const int physical = blow.raw >= 0 ? d2d::rules::reduce_fine_signed(blow.raw, blow.pct, blow.flat) : blow.physical << 8;
+        const auto back = d2d::rules::thorns_back_fine(physical, blow.thorns_pct, false);
+        if (!back) return;
+        if (const int index = monster_index(blow.striker); index >= 0) {
+            auto& striker = monsters[std::size_t(index)];
+            if (!striker.alive()) return;
+            const int back_fine = std::max(d2d::rules::resisted_fine(*back, std::max(striker.target(*game_data).res[0], -100)), 0);
+            const bool out_of_gh = striker.mode != "GH";
+            if (hurt(*game_data, striker, back_fine >> 8, now_ms, back_fine & 255, 0, false, 0, record_gets_hit(0x4021))) { killed(std::size_t(index), now_ms, true, KillRecord::none); return; }
+            if (out_of_gh) striker.struck_event = true;   // 0x4021: FUN_0057cee0's 0x4000 branch raises event 4
+            return;
+        }
+        for (auto* owner : heroes)                        // another player's pet (pet_hits_player)
+            for (auto& pet : owner->pets)
+                if (pet.monster.id == blow.striker && pet.monster.alive()) {
+                    const int back_fine = std::max(d2d::rules::resisted_fine(*back, std::max(pet.monster.target(*game_data).res[0], -100)), 0);
+                    const bool out_of_gh = pet.monster.mode != "GH";
+                    pet_hurt(pet, back_fine >> 8, now_ms, 0, false, back_fine & 255, record_gets_hit(0x4021));
+                    if (out_of_gh && pet.monster.alive()) pet.monster.struck_event = true;   // 0x4021's event 4, as the monster's
+                }
+    }
+
 auto Fight::hurt_side(std::span<Foe> side, std::uint32_t now_ms) -> void {
+        // Other players' blows on this one (hit_player), as a monster's land in its frame: the striker a player
+        // (Foe's id for a player, -2 - 2 x Hero::id), so a death they cause names them (FUN_0054d8a0).
+        for (const auto& [taken, striker, knocked_from, stun_ticks] : std::exchange(actor->player_blows, {})) {
+            side[0].take(taken, -2 - 2 * striker);
+            if (taken.hit) actor->struck_by = { 0, striker };
+            if (taken.hit) side[0].stun_ticks = std::max(side[0].stun_ticks, stun_ticks);   // a Stun's or Smite's, as a monster's Smite
+            if (taken.hit && knocked_from) side[0].knocked_from = knocked_from;   // as a monster's swing (below)
+        }
+        // Another player's pets' swings (their owner hostile to this one: pets_turn), as a monster's: the striker
+        // the pet (its Monster::id), whom FUN_0058f0d0 takes to its owner at the death.
+        for (const auto& hits : std::exchange(actor->pet_hits, {})) {
+            side[0].take_from(hits);
+            if (hits.striker_id >= 0) actor->struck_by = { 1, hits.striker_id };
+        }
         side[1].damage += std::exchange(actor->merc_hurt, 0);      // its swings' thorns (merc_strike), its poison (apply_regen)
         if (side[1].poison > 0 && side[1].poison_ticks > 0) {       // one at a time: a new one at least as strong replaces it (FUN_0057ac50)
             const double rate = side[1].poison / 256.0 / 40.0;      // its life is whole points, the poison 256ths a frame
@@ -585,6 +1281,26 @@ auto Fight::hurt_side(std::span<Foe> side, std::uint32_t now_ms) -> void {
                 actor->merc_poison_rate = rate;
                 actor->merc_poison_until = now_ms + std::uint32_t(side[1].poison_ticks) * 40;
             }
+            // FUN_0057ac50 files a monster's event 3 (its regeneration) for the next frame, the merc's too.
+            if (actor->merc && actor->merc->hit_points > 0) actor->merc->stats.regen = d2d::rules::merc_life_regen(actor->merc_st.life);
+        }
+        // Each record's drain heals its striker on the merc's life as the records before left it (unit_drain_heal).
+        if (actor->merc && actor->merc->hit_points > 0 && actor->merc->mode != "DT") {
+            std::int64_t life = actor->merc->life_fine();
+            const std::int64_t max_life = std::int64_t(merc_max_life()) << 8;
+            for (const auto& blow : side[1].blows) {
+                if (life < 0x100) break;
+                get_hit_casts(blow, true, now_ms);   // its event 1 / 2 (0x57c7f3), before the striker's heal
+                unit_drain_heal(blow, life);
+                if (const std::int64_t took = d2d::rules::blow_absorbed(blow); took > 0) life = std::max(std::min(life + took, max_life), life);
+                life -= std::max<std::int64_t>(d2d::rules::blow_total(blow), 0);
+            }
+        }
+        // What the merc's gear absorb took off the blows is given back as life first, a blow at a time, capped at its max life
+        // (FUN_0057c6c0 -> FUN_0057a980, 0x57c844, as for the player below); the blows' totals come off after.
+        if (actor->merc && actor->merc->hit_points > 0 && actor->merc->mode != "DT" && !side[1].blows.empty()) {
+            const std::int64_t life = actor->merc->life_fine();
+            actor->merc->set_life_fine(int(life + d2d::rules::absorb_heal(side[1].blows, life, std::int64_t(merc_max_life()) << 8)));
         }
         if (actor->merc && actor->merc->mode != "DT")           // Crushing Blows, after the hits (monprop_hit)
             for (const int divisor : side[1].crushed) {
@@ -608,11 +1324,20 @@ auto Fight::hurt_side(std::span<Foe> side, std::uint32_t now_ms) -> void {
             actor->merc->hit_points -= side[1].damage;
             if (actor->merc->hit_points == 1 && actor->merc->life_frac > 0) actor->merc->hit_points = 0;   // under one whole point is dead (hurt, 0057c86c)
             if (actor->merc->hit_points <= 0) actor->merc->life_frac = 0;
+            // Still alive, a hurt unit with a regeneration (total stat 0x4a) files its event 3 for the
+            // next frame (FUN_0057c6c0, 0x57c8fd..0x57c92f): the merc's runs from its first hurt (apply_regen).
+            else if (const int regen = d2d::rules::merc_life_regen(actor->merc_st.life); regen + merc_gear().sum[d2d::d2s::kHitPointRegeneration] != 0)
+                actor->merc->stats.regen = regen;
             auto& unit = actor->merc->unit;
             const auto mode = actor->merc->hit_points <= 0                                     ? std::string_view("DT")
                             : actor->merc->mode != "KB" && d2d::rules::struck_big(side[1].blows, std::int64_t(merc_max_life()) << 8, actor->merc->seed) ? std::string_view("GH")
                                                                                                    : actor->merc->mode;
             if (mode != actor->merc->mode) {
+                // Its killed event (10) as the hit takes the life (FUN_0057c6c0 0x57c95e), the last striker the other:
+                // its gear's skills on death (stat 197, FUN_005c0670), before DT.
+                if (mode == "DT")
+                    death_level_skills(d2d::rules::kStatSkillOnDeath, true, side[1].striker_id >= 0 ? monster_index(side[1].striker_id) : -1, now_ms, {});
+                if (mode == "DT") start_dying(*actor->merc);                // DT's start (FUN_005a6ff0): its room's ring
                 actor->merc->mode = mode; unit.mode_ms = now_ms; unit.walking = false; unit.path.clear();
                 actor->merc->mode_until = now_ms + (mode == "GH" ? d2d::game::get_hit_ms(game_data->npc_timing(actor->merc->npc, mode), merc_fighter().fhr) : game_data->npc_timing(actor->merc->npc, mode).length_ms());
             }
@@ -671,7 +1396,9 @@ auto Fight::hurt_side(std::span<Foe> side, std::uint32_t now_ms) -> void {
             if (actor->pmode != kModeGH || now_ms >= actor->pmode_until) actor->knock.reset();   // done, or cut short
         }
         bool knocked_now = false;   // this call started a knock: game.exe's flag chain is knockback OR get-hit per hit (LAB_0057d364)
-        if (foe.knocked_from && !attack_mode(actor->pmode) && actor->pmode != kModeBL) {
+        // FUN_00580a70 asks FUN_0057edd0 for new mode 0x13 first (0x580adc): it refuses a knockback in a get-hit (a slide, drawn as GH
+        // with `knock` set, is allowed: 0x13 from 0x13) and in a block, like a big hit's mode 4 (tools/emu/mode_switch.py compare-knock).
+        if (foe.knocked_from && !attack_mode(actor->pmode) && actor->pmode != kModeBL && (actor->pmode != kModeGH || actor->knock)) {
             const auto [from_x, from_y] = *foe.knocked_from;
             const float dx = actor->player.x - from_x, dy = actor->player.y - from_y, distance = std::max(std::hypot(dx, dy), 0.01f);
             if (const float next_x = actor->player.x + dx / distance, next_y = actor->player.y + dy / distance; !level->unit_blocked(next_x, next_y, actor->player.shape)) {
@@ -682,31 +1409,98 @@ auto Fight::hurt_side(std::span<Foe> side, std::uint32_t now_ms) -> void {
             }
         }
         for (std::size_t k = 0; k < 2; ++k)
-            if (const auto curse = monster_curse(side[k].cursed, now_ms); curse.skill >= 0) {
+            if (const auto curse = monster_curse(side[k].cursed, now_ms, k == 0 ? int(actor->psum[d2d::d2s::kCurseResistance]) : 0); curse.skill >= 0) {
+                if (k == 0) {
+                    // A player's shrine booster shares the 0x20 curse slot (FUN_0056e970):
+                    // a landing monster curse removes it and runs a stamina shrine's
+                    // removal callback (FUN_00583a40, stamina to max).
+                    if (const int row = actor->boost.shrine; row > 0 && std::size_t(row) < game_data->shrines.size()
+                        && game_data->shrines[std::size_t(row)].code == 14)
+                        actor->character.stats.values[d2d::d2s::kStamina] = actor->character.stats.values[d2d::d2s::kMaxStamina];
+                    actor->boost = {};
+                }
                 actor->curses[k] = curse;
                 d2d::log::info("{} cursed: skill {} level {}", k ? "the merc" : "the player", curse.skill, curse.level);
             }
-        if (side[0].flashed >= 0) { actor->flash_overlay = side[0].flashed; actor->flash_at = now_ms; }
-        if (side[1].flashed >= 0 && actor->merc) { actor->merc->flash_overlay = side[1].flashed; actor->merc->flash_at = now_ms; }
+        if (side[0].flashed >= 0) d2d::rules::add_one_shot(actor->one_shots, side[0].flashed, now_ms);
+        if (side[1].flashed >= 0 && actor->merc) d2d::rules::add_one_shot(actor->merc->one_shots, side[1].flashed, now_ms);
         for (std::size_t k = 0; k < 2; ++k)
             if (const auto* skill = game_data->skills.get(side[k].marked.skill)) {
                 if (now_ms >= actor->marks[k].until) d2d::log::info("{} marked: {}", k ? "the merc" : "the player", skill->auratarget);
                 actor->marks[k] = { skill->id, side[k].marked.level, now_ms + std::uint32_t(std::max(calc(*skill, skill->auralen, side[k].marked.level), 5)) * 40 };
             }
-        if (foe.mana_burn > 0) {                             // Mana Burn
-            actor->character.stats.values[d2d::d2s::kMana] = std::max<std::int64_t>(actor->character.stats.values[d2d::d2s::kMana] - (std::int64_t(foe.mana_burn) << 8), 0);
-            d2d::log::info("mana burn: -{} mana", foe.mana_burn);
-        }
         if (foe.blocked && actor->pmode < 0) set_pmode(kModeBL, now_ms);   // a block plays out (FBR)
         for (int landed = 0; landed < foe.hits; ++landed) wear_armor(now_ms);
         foe.damage = absorb(foe, now_ms);                   // leaves foe.frac what the absorbs left of the 256ths
+        // Baal's inferno (hit 55, FUN_005acb60) writes the mana less its drain itself (FUN_00627260), with no floor,
+        // before FUN_005adf10 rolls its damage (FUN_005a89a0): under Energy Shield the absorb took each record's drain
+        // before its charge and left none here; with no shield the order doesn't matter.
+        if (foe.mana_drop > 0) actor->character.stats.values[d2d::d2s::kMana] -= foe.mana_drop;
+        frozen_armor_events(foe, now_ms);                    // after the absorbs, as FUN_0057dbf0 runs 0xb first (0x57dc43)
+        // FUN_0057c6c0 takes the records one at a time (FUN_0057d4f0, 0x57d5c7): a record's strike events
+        // (0x57c7cc..0x57c7f3: Iron Maiden's domeleedamage, Thorns'), then its striker's heal (FUN_0057c420, 0x57c826),
+        // before the next record's. Once a record took the life, the player is in death mode and FUN_0057c6c0 returns
+        // at FUN_005541b0 (modes 0 / 0x11) for the rest: their strike events (Iron Maiden's) and their own
+        // (struck_events) raise nothing. Thorns (FUN_005d10c0) still answers them: FUN_0057d4f0 calls it after
+        // FUN_0057c6c0 (0x57d64a), and neither it nor FUN_00622c40 asks whether the struck unit is dead.
+        // What a record's events change in the live stats (a striker's death levelling the player up refills them)
+        // the preview takes too, before that record's take.
+        auto preview = drain_preview();
+        for (const auto& blow : foe.blows) {
+            const auto live = drain_preview();
+            if (!preview.over) iron_maiden_back(blow, now_ms);
+            thorns_back(blow, now_ms);
+            if (!preview.over) struck_events(blow, now_ms);
+            const auto after = drain_preview();
+            preview.life += after.life - live.life; preview.mana += after.mana - live.mana;
+            preview.stamina += after.stamina - live.stamina; preview.max_life += after.max_life - live.max_life;
+            drain_heal(blow, preview);
+        }
+        // Mana Burn and the El drains (FUN_0057aa60 / FUN_0057aaa0: under one point left is none).
+        for (const auto& [drained, stat] : { std::pair{ foe.mana_burn, d2d::d2s::kMana }, std::pair{ foe.stamina_drain, d2d::d2s::kStamina } }) {
+            if (drained <= 0) continue;
+            auto& value = actor->character.stats.values[stat];
+            value -= drained;
+            if (value < 0x100) value = 0;
+            d2d::log::info("drained: -{} {}", drained / 256, stat == d2d::d2s::kMana ? "mana" : "stamina");
+        }
         const int fine = foe.frac;
         foe.damage += int(actor->self_hurt >> 8);
         actor->self_hurt &= 255;
         using namespace d2d::d2s;
         bool died = false;
+        // A blast (a trap object, an exploding barrel: take_blast) took the life itself: that death
+        // first, before this frame's blows name another striker.
+        if (!dead() && actor->struck_by.kind == 2 && actor->character.stats.values[kLife] <= 0) { die(now_ms); died = true; }
+        if (foe.striker_id >= 0) actor->struck_by = { 1, foe.striker_id };
+        // A player's Crushing Blows (FUN_005bffc0, its strike event 5 / 6 in FUN_0057c6c0) took the life before 0x57c844's heal.
+        if (foe.crush_fine > 0 && !dead()) {
+            auto& life = actor->character.stats.values[kLife];
+            life -= foe.crush_fine;
+            if (life < 0x100) life = 0;
+            if (life <= 0) { die(now_ms); died = true; }
+        }
+        // What the gear's absorb took off the blows is given back as life first, a blow at a time (FUN_0057c6c0 -> FUN_0057a980, 0x57c844),
+        // capped at the max life; the blows' totals then come off below.
+        if (!foe.blows.empty() && !dead()) {
+            auto& life = actor->character.stats.values[kLife];
+            life += d2d::rules::absorb_heal(foe.blows, life, actor->character.stats.values[kMaxLife]);
+        }
         if ((foe.damage > 0 || fine > 0) && !dead()) {      // a dead player takes no more (no second death)
             auto& life = actor->character.stats.values[kLife];
+            // FUN_0057c6c0 takes the records off one at a time, so the killer (FUN_0054d8a0's) is the striker of the
+            // record that took the life under one point (0x57c865), not the frame's last; the blows are in landing order.
+            if (life - ((std::int64_t(foe.damage) << 8) + fine) < 0x100) {
+                std::int64_t left = life;
+                for (const auto& blow : foe.blows) {
+                    left -= (std::int64_t(blow.damage) << 8) + blow.frac;
+                    if (left < 0x100) {
+                        if (blow.striker >= 0) actor->struck_by = { 1, blow.striker };
+                        else if (blow.striker <= -2 && blow.striker % 2 == 0) actor->struck_by = { 0, (-2 - blow.striker) / 2 };   // a player's (hit_player)
+                        break;
+                    }
+                }
+            }
             life -= (std::int64_t(foe.damage) << 8) + fine;
             if (life < 0x100) life = 0;                     // under one whole point is dead (FUN_0057c6c0, 0057c865)
             if (life <= 0) { die(now_ms); died = true; }
@@ -726,12 +1520,21 @@ auto Fight::hurt_side(std::span<Foe> side, std::uint32_t now_ms) -> void {
         // is refused. A hit inside a get-hit or block starts no new one,
         // stunned or not (FUN_0057edd0 refuses mode 4 from modes 4 and 9).
         // Else the size test per landed blow (rules::struck_big).
-        // ponytail: a blow's damage is its whole points; the rolls take d2d's rng, not the player's own seed.
-        const bool big = d2d::rules::struck_big(foe.blows, actor->character.stats.get(kMaxLife), rng);
+        // The rolls are on the player's own seed (FUN_0057cb00: the struck unit's +0x20, 0x57cbb8).
+        bool big = d2d::rules::struck_big(foe.blows, actor->character.stats.get(kMaxLife), actor->seed);
+        // The player's own records with flag 4 (a Paladin's raise: FUN_005c2ff0) roll the same test at hit class 0,
+        // with no attacker; a small one plays the struck sound (0x8000), as a monster's.
+        const auto self_struck = std::exchange(actor->self_struck, {});
+        // A self-hit's record is hit class 0 (+0x60): with no foe's blow landed this frame, its impact plays that.
+        if (!self_struck.empty() && foe.hits == 0 && foe.soft_hits == 0) actor->struck_class = actor->shown_class = 0;
+        for (const int total : self_struck)
+            if (now_ms < actor->stunned || d2d::rules::get_hit(actor->character.stats.get(kMaxLife), total, 0, false, actor->seed)) big = true;   // state 0x15 first: no roll
+        const bool struck = foe.hits > 0 || !self_struck.empty();
         // A real get-hit refuses another (FUN_0057edd0: GH from GH); a knockback slide is drawn as GH but is game.exe's
-        // mode 0x13, which allows it (0x57ee0b), and the get-hit then ends the slide.
+        // mode 0x13, which allows it (0x57ee0b), and the get-hit then ends the slide. A swing or cast is cut only if its skill allows it (FUN_0057eec0).
         const bool get_hit_running = actor->pmode == kModeGH && !actor->knock;
-        if (!died && (big || (foe.hits > 0 && now_ms < actor->stunned)) && !attack_mode(actor->pmode) && actor->pmode != kModeBL && !get_hit_running && !knocked_now) {
+        if (!died && (big || (struck && now_ms < actor->stunned)) && actor->pmode != kModeBL && !get_hit_running && !knocked_now && hit_interrupts()) {
+            if (skill_in_use()) cancel_swing();   // the swing's queued strike is gone with its mode
             actor->knock.reset();
             set_pmode(kModeGH, now_ms);
         }
@@ -740,55 +1543,224 @@ auto Fight::hurt_side(std::span<Foe> side, std::uint32_t now_ms) -> void {
         // calling FUN_004cc5b0 with mode 0x13 (LAB_00461439). A miss or a block
         // never gets here (hits stays 0). An attack in progress is not cancelled.
         // A burner's soft hit (result flag 0x4000, no 4) sets the same 0x8000, even stunned.
-        else if (!died && (foe.hits > 0 || foe.soft_hits > 0) && actor->pmode != kModeGH && actor->pmode != kModeDT && actor->pmode != kModeDD) play_player_hit(now_ms);
+        else if (!died && (struck || foe.soft_hits > 0) && actor->pmode != kModeGH && actor->pmode != kModeDT && actor->pmode != kModeDD) play_player_hit(now_ms);
     }
 
+// Bosses' auras (Aura Enchanted), each at its level within its
+// aurarange: Might, Blessed Aim, Fanaticism add their damage / to-hit %
+// to the monsters there; Conviction cuts the foes' resistances and
+// defense; Holy Fire, Shock and Freeze strike the foes every perdelay
+// through FUN_0056b7e0 (integer-subtile area_reach, aurafilter LOS and
+// town checks) and FUN_0056c8e0 -> FUN_0057c1e0 (MDR before resistance,
+// then % and flat gear absorb in 256ths).
+
+// Fanaticism's attackrate speeds their attacks (Monster::aura_rate);
+// Holy Freeze's slow is the player's stats (update_fighters), from the
+// list its pulse puts (Hero::boss_aura).
+
+// That list: FUN_005d0920 (do 81) hands its target record to FUN_0056b7e0,
+// whose callback FUN_005d07c0 (0x5d0bc7) puts it with FUN_005cedc0 ->
+// FUN_0056e970: the player's one list of holywindcold (FUN_006256b0);
+// the same skill at the same level only runs longer, a lower level than
+// the one held is refused (0x56ead3), anything else replaces it. It lasts
+// to the frame after the boss's next pulse (length FUN_0056cd50 + 1 - now,
+// 0x5d09ab..0x5d09bd; event 12, FUN_00627460, ends it). So the slow starts
+// on a pulse (d2d's frame loop runs update_fighters before this, so the stats
+// take it a frame later; it ends on time), outlasts the boss's leaving by up to a pulse, and a weaker
+// boss pulsing while a stronger one's list lasts adds nothing.
+// Conviction (do 66, FUN_005cf3a0) puts its record the same way: its callback
+// FUN_005cf2a0 (0x5cf349) -> FUN_005cedc0, length FUN_0056cd50 + 1 - now
+// (0x5cf426..0x5cf43d). The player's list (Hero::conviction) cuts its foe's
+// resistances and defense from the frame's start, and again from the pulse
+// that puts a new one, so a pulse sees the lists put before it.
+// ponytail: the merc's and pets' lists are still the highest level in reach each frame.
 auto Fight::monster_auras(std::vector<Foe>& foes, std::uint32_t now_ms) -> void {
         for (auto& monster : monsters) monster.aura_dmg = monster.aura_th = monster.aura_rate = 0;
-        for (auto& aura_monster : monsters) {
-            if (!aura_monster.alive() || !aura_monster.aura || !near_players(aura_monster.unit.x, aura_monster.unit.y)) continue;
+        // Each aura's reach (its aurarange in subtiles, FUN_0056b7e0), worked out once; <= 0 walks nothing.
+        std::vector<int> reach(monsters.size(), 0);
+        for (std::size_t index = 0; index < monsters.size(); ++index) {
+            const auto& aura_monster = monsters[index];
+            if (!aura_monster.alive() || !aura_monster.aura || aura_monster.aura_lvl < 1 || !near_players(aura_monster.unit.x, aura_monster.unit.y)) continue;
+            if (const auto* skill = game_data->skills.get(aura_monster.aura)) {
+                const d2d::rules::CalcEnv env{ [](int) { return 0; }, [](int) { return 0; }, [](int) { return 0; }, aura_monster.stats.level, &rng };
+                reach[index] = d2d::rules::eval_calc(game_data->skills, skill->aurarange, env, skill->id, aura_monster.aura_lvl);
+            }
+        }
+        const auto subtile = [](float cells) { return int(std::floor(cells * 5)); };
+        const auto in_radius = [&](std::size_t index, int target_x, int target_y) {
+            return reach[index] > 0
+                && d2d::rules::area_reach(target_x - monsters[index].unit.x.subtile(), target_y - monsters[index].unit.y.subtile(), reach[index]);
+        };
+        const auto takes_foe = [&](std::size_t index, const d2d::rules::Skill& skill, const Foe& foe) {
+            if (!foe.alive || !in_radius(index, subtile(foe.x), subtile(foe.y))) return false;
+            const auto& aura_monster = monsters[index];
+            return d2d::rules::aura_walk_takes(skill.aura_filter, {
+                .player = !foe.pet, .dead = false, .ally = aura_monster.align == 2, .in_town = in_town(level),
+                .clear_line = filter_line(skill.aura_filter, aura_monster.unit.x, aura_monster.unit.y, foe.x, foe.y),
+            });
+        };
+        // A player foe's hero, and the list a boss's enemy aura puts on it (Holy Freeze's, Conviction's), else null.
+        const auto hero_at = [&](const Foe& foe) { return foe.pet || foe.id > -2 || foe.id % 2 != 0 ? nullptr : hero_of((-2 - foe.id) / 2); };
+        const auto list_of = [](Hero& hero, const d2d::rules::Skill& skill) -> Hero::BossAura* {
+            if (skill.srvdofunc == ServerDoFunction::kHolyFreeze) return &hero.boss_aura;
+            if (skill.srvdofunc == ServerDoFunction::kEnemyAura && !skill.auratarget.empty()) return &hero.conviction;
+            return nullptr;
+        };
+        // A unit holds one stat list per aura state (FUN_005cedc0 -> FUN_0056e970): a higher level replaces it, an equal
+        // one renews it, a lower one is refused, so of two bosses' same enemy aura over a foe (or same friendly aura
+        // over a monster) only the highest (the first at a tie: the same values) counts. The pulses stay each caster's own.
+        std::vector<std::map<std::string, std::pair<int, std::size_t>>> holder(foes.size());
+        std::vector<std::map<std::string, std::pair<int, std::size_t>>> friendly_holder(monsters.size());
+        const auto friendly_state = [](const d2d::rules::Skill& skill, bool self) {
+            if (self) return !skill.aurastate.empty() ? skill.aurastate : std::to_string(skill.id);
+            return !skill.auratarget.empty() ? skill.auratarget
+                                             : (!skill.aurastate.empty() ? skill.aurastate : std::to_string(skill.id));
+        };
+        for (std::size_t index = 0; index < monsters.size(); ++index) {
+            const auto& aura_monster = monsters[index];
+            if (!aura_monster.alive() || !aura_monster.aura || aura_monster.aura_lvl < 1 || !near_players(aura_monster.unit.x, aura_monster.unit.y)) continue;
+            const auto* skill = game_data->skills.get(aura_monster.aura);
+            if (!skill) continue;
+            if (skill->srvdofunc == ServerDoFunction::kFriendlyAura) {
+                for (std::size_t target = 0; target < monsters.size(); ++target) {
+                    const auto& monster = monsters[target];
+                    // FUN_005cf010 applies a friendly aura directly to its caster via FUN_0056b740 (0x5cf143)
+                    // before walking allies via FUN_0056b7e0(check_no_aura=1) with skill->aura_filter (0x5cf224).
+                    if (!monster.alive()) continue;
+                    if (target != index
+                        && (!in_radius(index, monster.unit.x.subtile(), monster.unit.y.subtile())
+                            || !filter_takes(skill->aura_filter, monster, aura_monster.unit.x, aura_monster.unit.y, d2d::rules::friends(aura_monster.align, monster.align))
+                            || game_data->monsters.types[std::size_t(monster.type)].no_aura))
+                        continue;
+                    const std::string state = friendly_state(*skill, target == index);
+                    const auto [held, fresh] = friendly_holder[target].try_emplace(state, aura_monster.aura_lvl, index);
+                    if (!fresh && aura_monster.aura_lvl > held->second.first) held->second = { aura_monster.aura_lvl, index };
+                }
+                continue;
+            }
+            if (reach[index] <= 0) continue;
+            const std::string state = skill->auratarget.empty() ? std::to_string(skill->id) : skill->auratarget;
+            for (std::size_t at = 0; at < foes.size(); ++at) {
+                if (Hero* hero = hero_at(foes[at]); hero && list_of(*hero, *skill)) continue;   // its hero's list (below)
+                if (!takes_foe(index, *skill, foes[at])) continue;
+                const auto [held, fresh] = holder[at].try_emplace(state, aura_monster.aura_lvl, index);
+                if (!fresh && aura_monster.aura_lvl > held->second.first) held->second = { aura_monster.aura_lvl, index };
+            }
+        }
+        // Conviction's resistances and defense on a foe (`value`: each aurastat's). With `armor`, skill_armor_percent
+        // joins it instead (a player's: FUN_006223f0 scales its bare defense once by all of them).
+        const auto cut = [](Foe& foe, const d2d::rules::Skill& skill, const auto& value, std::int64_t* armor = nullptr) {
+            for (std::size_t i = 0; i < skill.aurastat.size(); ++i) {
+                switch (skill.aurastat[i]) {
+                    case 39: d2d::rules::add_resist(foe.fighter, 0, value(i)); break;       // fireresist: on the total, then the cap
+                    case 41: d2d::rules::add_resist(foe.fighter, 1, value(i)); break;       // lightresist
+                    case 43: d2d::rules::add_resist(foe.fighter, 2, value(i)); break;       // coldresist
+                    case 171:                                                               // skill_armor_percent
+                        if (armor) *armor += value(i);
+                        else foe.fighter.defense += foe.fighter.defense * value(i) / 100;
+                        break;
+                    default: break;
+                }
+            }
+        };
+        // A player foe as it came in, and its hero's Conviction list on it while the list lasts.
+        std::vector<std::optional<d2d::rules::Fighter>> bare(foes.size());
+        const auto convict = [&](std::size_t foe_at) {
+            Hero* hero = hero_at(foes[foe_at]);
+            if (!hero) return;
+            auto& fighter = foes[foe_at].fighter;
+            auto& own = bare[foe_at];
+            if (!own) own = fighter;
+            fighter.res = own->res; fighter.res_total = own->res_total; fighter.defense = own->defense;
+            const auto& held = hero->conviction;
+            const auto* skill = now_ms < held.until ? game_data->skills.get(held.skill) : nullptr;
+            if (!skill) return;
+            const d2d::rules::CalcEnv held_env{ [](int) { return 0; }, [](int) { return 0; }, [](int) { return 0; }, held.monster_level, nullptr };
+            std::int64_t armor = 0;
+            cut(foes[foe_at], *skill, [&](std::size_t stat) { return d2d::rules::eval_calc(game_data->skills, skill->aura_calc[stat], held_env, skill->id, held.level); }, &armor);
+            if (armor != 0) fighter.defense = hero->defense(armor);
+        };
+        for (std::size_t at = 0; at < foes.size(); ++at) convict(at);
+        for (std::size_t index = 0; index < monsters.size(); ++index) {
+            auto& aura_monster = monsters[index];
+            if (!aura_monster.alive() || !aura_monster.aura || aura_monster.aura_lvl < 1 || !near_players(aura_monster.unit.x, aura_monster.unit.y)) continue;
             const auto* skill = game_data->skills.get(aura_monster.aura);
             if (!skill) continue;
             const d2d::rules::CalcEnv env{ [](int) { return 0; }, [](int) { return 0; }, [](int) { return 0; }, aura_monster.stats.level, &rng };
             auto val = [&](const d2d::rules::Calc& calc_row) { return d2d::rules::eval_calc(game_data->skills, calc_row, env, skill->id, aura_monster.aura_lvl); };
-            const float radius = float(val(skill->aurarange)) / 5;                     // subtiles -> cells
-            auto in_range = [&](float x, float y) { return std::hypot(x - aura_monster.unit.x, y - aura_monster.unit.y) <= radius; };
             if (skill->srvdofunc == ServerDoFunction::kFriendlyAura) {
-                for (auto& monster : monsters)
-                    if (monster.alive() && in_range(monster.unit.x, monster.unit.y))
-                        for (std::size_t i = 0; i < skill->aurastat.size(); ++i) {
-                            if (skill->aurastat[i] == 25) monster.aura_dmg += val(skill->aura_calc[i]);     // damagepercent
-                            if (skill->aurastat[i] == 119) monster.aura_th += val(skill->aura_calc[i]);     // item_tohit_percent
-                            if (skill->aurastat[i] == 68) monster.aura_rate += val(skill->aura_calc[i]);    // attackrate (Fanaticism)
-                        }
-                continue;
-            }
-            for (auto& foe : foes) {
-                if (!foe.alive || !in_range(foe.x, foe.y)) continue;
-                for (std::size_t i = 0; i < skill->aurastat.size(); ++i) {
-                    const int value = val(skill->aura_calc[i]);
-                    switch (skill->aurastat[i]) {
-                        case 39: foe.fighter.res[0] += value; break;                         // fireresist
-                        case 41: foe.fighter.res[1] += value; break;                         // lightresist
-                        case 43: foe.fighter.res[2] += value; break;                         // coldresist
-                        case 171: foe.fighter.defense += foe.fighter.defense * value / 100; break;   // skill_armor_percent
-                        default: break;
+                for (std::size_t target = 0; target < monsters.size(); ++target) {
+                    auto& monster = monsters[target];
+                    const std::string state = friendly_state(*skill, target == index);
+                    if (const auto held = friendly_holder[target].find(state); held == friendly_holder[target].end() || held->second.second != index) continue;
+                    for (std::size_t i = 0; i < skill->aurastat.size(); ++i) {
+                        if (skill->aurastat[i] == 25) monster.aura_dmg += val(skill->aura_calc[i]);     // damagepercent
+                        if (skill->aurastat[i] == 119) monster.aura_th += val(skill->aura_calc[i]);     // item_tohit_percent
+                        if (skill->aurastat[i] == 68) monster.aura_rate += val(skill->aura_calc[i]);    // attackrate (Fanaticism)
                     }
                 }
+                continue;
             }
-            if (skill->etype < 0 || skill->etype > 2 || now_ms < aura_monster.aura_next) continue;
-            aura_monster.aura_next = now_ms + std::uint32_t(std::max(skill->perdelay, 25)) * 40;
-            const int low = d2d::rules::elem_damage(game_data->skills, *skill, env, aura_monster.aura_lvl, false) >> 8;
-            const int high = std::max(d2d::rules::elem_damage(game_data->skills, *skill, env, aura_monster.aura_lvl, true) >> 8, low);
+            if (reach[index] <= 0) continue;
+            const std::string state = skill->auratarget.empty() ? std::to_string(skill->id) : skill->auratarget;
+            for (std::size_t at = 0; at < foes.size(); ++at)
+                if (const auto held = holder[at].find(state); held != holder[at].end() && held->second.second == index)
+                    cut(foes[at], *skill, [&](std::size_t stat) { return val(skill->aura_calc[stat]); });
+            if (now_ms < aura_monster.aura_next) continue;
+            aura_monster.aura_next = aura_due(*skill, aura_monster.aura_lvl, now_ms);
+            for (std::size_t at = 0; at < foes.size(); ++at) {
+                Hero* hero = hero_at(foes[at]);
+                auto* list = hero ? list_of(*hero, *skill) : nullptr;
+                if (!list || !takes_foe(index, *skill, foes[at])) continue;
+                auto& held = *list;
+                const bool lasts = now_ms < held.until && held.skill == skill->id;
+                if (lasts && held.level > aura_monster.aura_lvl) continue;   // refused
+                if (!lasts || held.level != aura_monster.aura_lvl) held = { skill->id, aura_monster.aura_lvl };
+                held.monster_level = aura_monster.stats.level;              // FUN_005cedc0 sets the stats again
+                held.until = aura_monster.aura_next + 40;                   // the frame after its next pulse
+                if (list == &hero->conviction) convict(at);
+            }
+            if (skill->etype < 0 || skill->etype > 2) continue;
+            // FUN_0056e0c0 once a pulse (256ths, on the aura's monster's seed), before the walk:
+            // every foe struck takes that roll through FUN_0056c8e0 -> FUN_0057c1e0 -> FUN_0057bf80 / FUN_0057bf10.
+            const int rolled = d2d::rules::aura_element_roll(d2d::rules::elem_damage(game_data->skills, *skill, env, aura_monster.aura_lvl, false),
+                                                             d2d::rules::elem_damage(game_data->skills, *skill, env, aura_monster.aura_lvl, true), aura_monster.seed);
+            const auto slot = std::size_t(skill->etype);
             for (auto& foe : foes)
-                if (foe.alive && in_range(foe.x, foe.y)) {
-                    const int dealt = std::max(d2d::rules::resisted(rng.range(low, high), foe.fighter.res[std::size_t(skill->etype)]) - foe.fighter.mdr, 0);
-                    foe.damage += dealt; foe.elemental += dealt;
-                    foe.blows.push_back({ dealt, 0, true, 0, dealt });
+                if (takes_foe(index, *skill, foe)) {
+                    const int raw_fine = aura_monster.stats.prime_evil && foe.fighter.prime_evil_pct != 100 && rolled > 0
+                                             ? d2d::rules::mul_div(rolled, foe.fighter.prime_evil_pct, 100)
+                                             : rolled;
+                    const int mdr_fine = foe.fighter.mdr << 8;
+                    const int res = foe.fighter.res[slot];
+                    const int abs_pct = foe.fighter.absorb_pct[slot];
+                    const int abs_flat = foe.fighter.absorb_flat[slot];
+                    const int fine = d2d::rules::elemental_fine(raw_fine, mdr_fine, res, true, abs_pct, abs_flat);
+                    const int took = d2d::rules::elemental_took(raw_fine, mdr_fine, res, true, abs_pct, abs_flat);
+                    const int clamped = std::max(fine, 0);
+                    const int dealt = clamped >> 8;
+                    const int frac = clamped & 255;
+                    foe.damage += dealt; foe.frac += frac; foe.elemental += dealt;
+                    Foe::Blow blow{ dealt, 0, fine > 0, 0, dealt, false, frac, 0 };
+                    blow.parts[slot] = { raw_fine >> 8, dealt, res, fine, abs_pct, abs_flat, took };
+                    blow.mdr = foe.fighter.mdr;
+                    blow.sum = fine;
+                    blow.striker = aura_monster.id;
+                    foe.blows.push_back(blow);
+                    foe.striker_id = aura_monster.id;
                 }
         }
     }
 
+// A magic shrine's missiles from (x, y), at level clvl / 5 (1..8): the
+// Storm Shrine's 16 fireballs (FUN_00582da0, missile 62) toward x = +-5k
+// subtiles (k 1..4, + for odd k), y 5, -10, 15, -20; the Exploding and
+// Poison Shrines' 6 potions (FUN_005830e0 / FUN_00583410, missiles 45 /
+// 48) toward (-6, 6), (-6, -6), (0, 6), (0, -6), (6, 6), (6, -6).
+
+// Each is the operator's (the maker's params +4, param_1[2]: FUN_0059fa30
+// takes only a player or monster there; +8, the shrine, is where it starts),
+// so it strikes what that player's missiles strike: monsters, and players hostile to the operator (player_missile_hits).
 auto Fight::shrine_missiles(int code, float x, float y, int clvl, std::uint32_t now_ms) -> void {
         const int lvl = std::clamp(clvl / 5, 1, 8);
         if (code == 19) {
@@ -810,13 +1782,68 @@ auto Fight::shrine_missiles(int code, float x, float y, int clvl, std::uint32_t 
         for (const auto& [dx, dy] : kBurst) {
             const float dir_x = float(dx) / 5, dir_y = float(dy) / 5, speed = missile_speed(missile_info, lvl), distance = std::hypot(dir_x, dir_y);
             Missile missile{ &missile_info, x, y, dir_x / distance * speed, dir_y / distance * speed, missile_heading(dir_x, dir_y), now_ms, now_ms + std::uint32_t(std::max(missile_info.range, 1)) * 40, {} };
-            missile.friendly = true; missile.caster = actor->id; missile.row = damage; missile.burst = missile_info.hit_par1;
+            missile.friendly = true; missile.caster = actor->id; missile.row = damage; missile.burst = missile_info.hit_par1; missile.level = lvl;
+            missile.aim_at = offset_target(x, y, dx, dy);
+            seed_made(missile);
             pending.push_back(std::move(missile));
         }
     }
 
+// The potions' hit functions (both rows AlwaysExplode: on a monster or where
+// the Range runs out, once): 3 (explosivepotion) the row's damage on every
+// monster within sHitPar1 subtiles; 2 (chokinggaspoition, FUN_005a9d80 ->
+// FUN_005a9370) a ring of HitSubMissile1, chokinggascloud, as burst's case
+// 2 makes them: every sHitPar2'th of the 16 ways at its Param1 << 7, every
+// sHitPar1'th of the odd ones at its Param2 << 7 (x 75 / 100), each its
+// Range plus sHitPar3 x (SubStop - SubStart) frames; a cloud's own row (its
+// poison, at the potion's level) on each monster it reaches, once
+// (LastCollide).
+auto Fight::shrine_potion_burst(Missile& missile, std::uint32_t now_ms) -> void {
+        if (!missile.info || !missile.row || missile.frame >= 0) return;
+        missile.frame = int(now_ms / 40);
+        const auto& potion = *missile.info;
+        if (potion.hit_func != 2) {
+            for (std::size_t j = 0; j < monsters.size(); ++j)
+                if (monsters[j].targetable() && std::hypot(monsters[j].unit.x - missile.x, monsters[j].unit.y - missile.y) * 5 <= float(std::max(missile.burst, 1)))
+                    land(j, d2d::rules::missile_blow(*missile.row, target_of(j), {}, missile_seed(missile, spawning.game)), true, now_ms, -1);   // a shrine's: no unit of the foes
+            for (Hero* struck : heroes)                                   // the operator's foes among the players too
+                if (may_strike(*struck) && std::hypot(struck->player.x - missile.x, struck->player.y - missile.y) * 5 <= float(std::max(missile.burst, 1)))
+                    land_on_player(*struck, d2d::rules::missile_blow(*missile.row, player_struck(*struck), {}, missile_seed(missile, spawning.game)));
+            return;
+        }
+        const auto found = potion.hit_sub.empty() ? game_data->missiles.end() : game_data->missiles.find(potion.hit_sub);
+        if (found == game_data->missiles.end()) return;
+        const auto& cloud_info = found->second;
+        const int loops = potion.hit_par3 > 0 && cloud_info.sub_loop ? (cloud_info.sub_stop - cloud_info.sub_start) * potion.hit_par3 : 0;
+        const int frames = cloud_info.range + cloud_info.lev_range * missile.level + loops;
+        const auto cloud_row = d2d::rules::row_damage(cloud_info.etype, cloud_info.emin, cloud_info.emax, cloud_info.emin_lev, cloud_info.emax_lev, cloud_info.hitshift,
+                                                     cloud_info.elen, cloud_info.elen_lev, missile.level);
+        const auto centre = [](float cells) { return (std::floor(cells * 5) + 0.5f) / 5; };
+        const auto ways = [&](int first, int step, int velocity) {
+            for (int way = first; way < 16; way += step) {
+                const float dx = float(kRingWayX[std::size_t(way)]), dy = float(kRingWayY[std::size_t(way)]), span = std::hypot(dx, dy);
+                const float speed = missile_speed((velocity << 7) * 75 / 100);
+                Missile cloud{ &cloud_info, centre(missile.x), centre(missile.y), dx / span * speed, dy / span * speed, missile_heading(dx, dy), now_ms,
+                               now_ms + std::uint32_t(std::max(frames, 1)) * 40, {} };
+                cloud.friendly = true; cloud.caster = missile.caster; cloud.level = missile.level;
+                cloud.row = cloud_row; cloud.row_cloud = true;
+                cloud.aim_at = std::pair{ cloud.x + dx / 5, cloud.y + dy / 5 };
+                seed_made(cloud);
+                pending.push_back(std::move(cloud));
+            }
+        };
+        ways(0, std::max(potion.hit_par2, 1), cloud_info.param1);
+        if (potion.hit_par1 > 0) ways(1, potion.hit_par1, cloud_info.param2);
+    }
+
+// The player went to `to`: its monsters come back, the last level's are
+// kept as they were; nothing in flight follows. Its monsters come as its
+// rooms come into play (rooms_up). A town has a list of its own too: none
+// spawn there, but a pet's think makes its young wherever it stands
+// (FUN_005b2a00 has no town test), and they stay in the town's list.
 auto Fight::enter(const Level* destination) -> void {
-        if (in_town(destination) || destination == mon_level) return;
+        if (in_town(destination)) actor->hit_records.drop_self(player_key());   // FUN_00553570 -> FUN_0057c980: drop records on entering town
+        if (destination == mon_level) return;
         if (mon_level) kept[mon_level] = std::move(monsters);
         monsters.clear();
         if (const auto found = kept.find(destination); found != kept.end()) {
@@ -827,11 +1854,12 @@ auto Fight::enter(const Level* destination) -> void {
         missiles.clear();
         kept_missiles.erase(destination);   // what a turn of its own left in flight (take_turn): nothing follows here either
         actor->attack_mon = actor->merc_target = -1;
-        for (auto& pet : actor->pets) pet.target = -1;
+        actor->hit_records.drop_self(player_key());   // FUN_00553570 -> FUN_0057c980: drop records on area change
+        for (auto& pet : actor->pets) { pet.target = -1; pet.target_hero = -1; }
     }
 
 auto Fight::take_turn(const Level* destination) -> void {
-        if (in_town(destination) || destination == mon_level) return;
+        if (destination == mon_level) return;
         if (mon_level) { kept[mon_level] = std::move(monsters); kept_missiles[mon_level] = std::move(missiles); }
         monsters.clear(); missiles.clear();
         if (const auto found = kept.find(destination); found != kept.end()) { monsters = std::move(found->second); kept.erase(found); }
@@ -839,13 +1867,54 @@ auto Fight::take_turn(const Level* destination) -> void {
         mon_level = destination;
     }
 
+// The player at (x, y) in `here`: the rooms coming into play round
+// the player populate (player_moved), their monsters joining `monsters`
+// or the level's `kept`, room by room as populate() ran them (FUN_0052d160):
+// the room's NPCs take their monster ids (FUN_00552ee0), then its spawns are
+// made. `arrived`: just came in through a warp.
+// (Named `here` because `level` would shadow the class member.)
 auto Fight::rooms_up(const Level& here, float x, float y, bool arrived) -> void {
-        for (const auto& [grown, from] : player_moved(*game_data, spawning, here, x, y, arrived)) {
-            if (remote_monsters) continue;          // the rooms still come up (their objects); the host has the monsters
+        spawning.populated.clear();
+        static_cast<void>(player_moved(*game_data, spawning, here, x, y, arrived));   // its levels grown: `populated` has them by room
+        const auto rooms = std::exchange(spawning.populated, {});
+        // Each level's new spawns made in one pass, as the level's batch (spawn_monsters keeps the region's
+        // joins across it); then the rooms in populate order, each its NPCs' ids, then its monsters.
+        struct Batch { const Level* level; std::size_t from, to; std::vector<Monster> made; std::size_t next = 0; };
+        std::vector<Batch> batches;
+        for (const auto& room : rooms) {
+            if (remote_monsters || room.spawns_to == room.spawns_from) continue;   // the rooms still come up (their objects); the host has the monsters
+            auto batch = std::ranges::find(batches, room.level, &Batch::level);
+            if (batch == batches.end()) batches.push_back({ room.level, room.spawns_from, room.spawns_to, {} });
+            else { batch->from = std::min(batch->from, room.spawns_from); batch->to = std::max(batch->to, room.spawns_to); }
+        }
+        for (auto& batch : batches) {
+            const auto& spawns = spawning.levels[batch.level].spawns;
+            const auto& region = std::size_t(batch.level->id) < spawning.regions.size() ? spawning.regions[std::size_t(batch.level->id)] : d2d::rules::Region{};
+            batch.made = spawn_monsters(*game_data, std::span(spawns).subspan(batch.from, batch.to - batch.from), region, rng, game_difficulty, game_players(), batch.level->id);
+        }
+        for (const auto& room : rooms) {
+            for (const auto npc : room.npcs) spawning.number_npc(room.level->npcs[npc]);
+            const auto batch = std::ranges::find(batches, room.level, &Batch::level);
+            if (batch == batches.end()) continue;
+            const Level* grown = room.level;
             const auto& spawns = spawning.levels[grown].spawns;
-            const auto& region = std::size_t(grown->id) < spawning.regions.size() ? spawning.regions[std::size_t(grown->id)] : d2d::rules::Region{};
-            auto made = spawn_monsters(*game_data, std::span(spawns).subspan(from), region, rng, game_difficulty, int(heroes.size()), grown->id);
-            for (auto& monster : made) add_monster(std::move(monster), grown);
+            // A spawn's leader is a `spawns` index (its placement's first); in the level's monster list it's
+            // where that spawn landed, which other units made before (a quest's, a birth) and the rows
+            // spawn_monsters skips move.
+            auto& slots = spawning.levels[grown].spawn_slots;
+            slots.resize(spawns.size(), -1);
+            // The batch's made monsters before this room's: one per spawn of a row spawn_monsters takes.
+            const auto takes = [&](std::size_t index) { return spawns[index].type >= 0 && std::size_t(spawns[index].type) < game_data->mon_npc.size(); };
+            std::size_t next = 0;
+            for (std::size_t index = batch->from; index < room.spawns_from; ++index) next += takes(index) ? 1 : 0;
+            for (std::size_t index = room.spawns_from; index < room.spawns_to && next < batch->made.size(); ++index) {
+                if (!takes(index)) continue;                                           // spawn_monsters' skip
+                auto& monster = batch->made[next++];
+                const auto& list = grown == mon_level ? monsters : kept[grown];       // add_monster's
+                if (monster.leader == int(index)) monster.leader = int(list.size());   // its group's first: itself
+                else if (monster.leader >= 0) monster.leader = std::size_t(monster.leader) < slots.size() ? slots[std::size_t(monster.leader)] : -1;
+                slots[index] = add_monster(std::move(monster), grown);
+            }
         }
     }
 

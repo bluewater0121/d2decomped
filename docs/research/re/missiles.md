@@ -4,7 +4,7 @@ How a missile is made and moved on the server. `.\MISSILES\Missiles.cpp`
 (make), `.\MISSILES\MissMode.cpp` (per frame), Path.cpp (the move).
 Proven by `tools/emu/missiles.py`: game.exe's own FUN_0059fa30 and
 srvdofunc 1 in a Blood Moor game, frame by frame, against
-`components/rules/missiles.hpp` (thousands of flights: arrow, spike1/5,
+`components/rules/combat/missiles.hpp` (thousands of flights: arrow, spike1/5,
 shafire1, firebolt, icebolt, andypoisonbolt, chargedbolt, random
 Vel/MaxVel/Accel rows; walls, rooms and foes of size 1..3).
 
@@ -19,13 +19,18 @@ its EDX, run after the path is set.
 - Row record (0x1a4 bytes): +0x96 Range, +0x98 LevRange (shorts), +0x9a
   Vel, +0x9b VelLev, +0x9c MaxVel (bytes), +0x9e Accel (short), +0x136
   Activate, +0x183 CollideType, +0x18a Size.
-- Velocity: ((Vel + VelLev × lvl / 8, C division) << 8), × stat-87 % with
-  that state (not built), then **× 75 / 100** for every missile (+0x7c).
+- Velocity: ((Vel + VelLev × lvl / 8, C division) << 8), × the owner's state 0x57
+  (Slow Missiles) stat 161 % when the row CanSlow (+4 bit 8; d2d:
+  `slow_missiles_pct`, `tests/game/test_slow_missiles.cpp`), then **× 75 / 100** for every missile (+0x7c).
   MaxVel << 8 (+0x84, **not** scaled) and Accel (+0x88) come after.
 - No target unit and target = start: target + (1, 1). Over 99 subtiles
   off on an axis: no missile.
 - The unit (FUN_00555230, type 3) stands at the start subtile; mode =
-  CollideType. Range + LevRange × lvl frames (+0x10 of the missile data,
+  CollideType. Its seed (+0x20) is {a game seed step, 666} (FUN_00552df0 ->
+  FUN_00650e40, after the range checks above): every server missile steps
+  the game seed once, so later drops roll on. Hit function 7's heal draw
+  (FUN_005a9fb0, 0x5aa0a6) is on that seed. d2d: `Missile::seed`, given at
+  the frame's first `Fight::missile_tick` (the Cairn Stones' where made). Range + LevRange × lvl frames (+0x10 of the missile data,
   a short) and Range − Activate (+8).
 - Path: type 4 with flag 0x40000 (FUN_00649760 → FUN_006492f0): one point,
   the target; position (16.16) the start subtile's centre; unit vector
@@ -34,12 +39,27 @@ its EDX, run after the path is set.
   d2d keeps both when the missile has no target point: `missile_fly` aims
   with FUN_0064fc60 at the start plus (1, 1), and the room follows only
   when that point lies outside the first room.
+  A re-plan in flight (FUN_00649970 on the missile: Guided Arrow's do 7,
+  FUN_005ae780) runs FUN_006492f0 again: the one point the target unit's
+  subtile, the path's fine position kept, FUN_0064fe40 -> FUN_0064fc60
+  from there, flag 1 set when the point is outside the path's room, none
+  over 99 subtiles off. d2d: `Missile::retarget`, aimed in `missile_fly`.
 - Flag 0x400 (FUN_0056ee90): range = (FUN_006417f0 distance << 16) /
   (velocity << 4), the frames to arrive.
 - Collision mask (path +0x50) = DAT_0073c724[CollideType]; the unit
-  filter DAT_0073c720[CollideType] (3: 0x184 and FUN_005a8850 →
+  filter DAT_0073c720[CollideType] (3: 0x184 and 0x5a8850 →
   FUN_005a8730: targetable, not the last unit hit, hostile unless
-  CollideFriend).
+  CollideFriend). In FUN_005a8730 (ESI the unit, EDI the owner, EBX the
+  row): unit +0xc4 bits 2 and 3 set; row +0x188 with the unit in state
+  0x56: no; `FUN_0064a470(missile, unit)` (struck already): no; no owner,
+  `FUN_00554200` (owner, unit) hostile, or CollideFriend (+0x187): yes.
+  `FUN_00554200` takes a monster's or a missile's owner for it, gives 0
+  when both are one unit, else `FUN_00650d70` (alignments) for two non-players.
+  d2d: `missiles_update`'s `hostile` (`Missile::owner_align`, set where a
+  monster's missile is made; `MissileInfo::collide_friend`), the monsters
+  as foes past the players' side whenever any is aligned or cursed
+  (Fight::world's `monster_foes`, again around `missiles_update`);
+  `tests/game/test_missile_sides.cpp`. Row +0x188 is NextHit (below).
 
 ## Unit vectors — FUN_0064fc60
 
@@ -64,6 +84,63 @@ minor axis, signs by the target's side. Length 4096.
    |dx|+|dy| ≤ 2 (2,2); |dx| < 3 and |dy| < 2, or |dy| < 3 and |dx| ≤ 1
    (2,3 / 3,2); 5×5 (3,3). A missile sized outside 1..3 (a blank Size: the
    explosions, trails, lights) strikes no unit. `rules::missile_touches`.
+
+### The unit walk — FUN_00641cb0
+
+`FUN_00641cb0(room, x, y, callback, ..., missile_size)` returns null when
+`room` is null or `missile_size` is outside 1..3. Otherwise
+`FUN_00619790` reads the room's near-list pointer (room +0) and count
+(room +0x24), and the function walks that array in order. `FUN_00641930`
+rejects a room whose rectangle (`FUN_00619730`) lies beyond a margin from
+the test point (the margin's source is not traced). An admitted room's unit
+chain starts at room +0x74 and follows unit +0xe8, so units made in or
+re-filed into that room most recently come first (`FUN_0064c2c0`). No global
+unit list is consulted.
+
+The chain admits type 0 (players) except modes 0 and 0x11, type 1 (monsters)
+except modes 0 and 0xc, and type 3 (missiles); other types (objects, items) do
+not reach the footprint test. It gets each admitted unit's size from
+`FUN_00620510`, skips sizes below 1 and clamps sizes above 3 to 3, reads x/y
+through `FUN_006488c0` / `FUN_00648900` (types 2, 4 and 5 read +0xc / +0x10),
+then applies the footprint shapes of step 5. On a geometric hit it calls
+`callback`; zero continues, nonzero returns that unit at once. Exhausting
+every room returns null.
+
+`FUN_005ae520` (missile do 5, a standing burner) ends in `FUN_005ae1f0`, which
+calls `FUN_00641cb0` on the missile's room (`FUN_00620bb0`) with the callback
+from the table at 0x73c720 (indexed by the missile's row field at +0x10 times 8)
+and, on a unit, hands it to `FUN_005adf10`. All nine `pSrvDoFunc` 5 rows have
+`CollideType` 3 except `moltenboulderfirepath`'s 8; both table entries are
+`LAB_005a8850`. It rejects a null context or row, a null unit, and any type but
+player (0) or monster (1), then calls `FUN_005a8730`. That common filter requires
+unit flags `0x4` and `0x8`, rejects state 0x56 when the row's `NextHit` is set,
+rejects the unit recorded by `FUN_0064a470` for a `LastCollide` row, and, with
+an owner, requires `FUN_00554200(owner, unit)` unless `CollideFriend` is set.
+The stock do-5 rows have `NextHit`, `LastCollide` and `CollideFriend` clear, so
+their material extra gate is hostility to the owner. The callback reads no
+global itself. `FUN_00639df0` bounds state 0x56 by data tables `+0xc4` and reads
+the unit's state bitmap; `FUN_0064a470` bounds the missile class by data tables
+`+0xb6c`, takes its row from `+0xb64`, and compares the row-enabled last-unit
+record at missile data `+0x18/+0x1c`; `FUN_00554200` resolves monster owners
+with `FUN_0058f0d0`, tests player relations with `FUN_0055b300`, and otherwise
+compares alignments through `FUN_00650d70`. `tools/emu/burner_filter.py` runs
+both callback bodies with those three query boundaries hooked and
+`--mutation-check` breaks each gate.
+
+Thus two accepted monsters in different rooms are not compared by creation
+time: the first near-list room with one wins, and only then that room's newest.
+An allied monster earlier in the walk is skipped before that choice.
+
+d2d: `Fight::missile_tick`'s do 5 builds the missile's `near_rooms` (this
+level), `Fight::restamp` keeps each room chain's newest-first order, and
+`rules::room_order` over the hostile, targetable monsters `standing_struck`
+takes gives the unit, none in state 0x56 when the row has NextHit (+0x188; no
+burner row does); no burner row is LastCollide, so no last unit is passed by. Not traced: the step list `FUN_005ae1f0` walks (d2d tests
+the missile's own position).
+`tools/emu/burner_room_order.py` runs the stock function on synthetic
+multi-room cases against that selection model; `--mutation-check` shows it
+catches reversed rooms, oldest-first chains, a global-newest walk and
+dead-mode admission.
 
 ### The move — FUN_00650840 → FUN_006502d0, FUN_00650660
 
@@ -110,6 +187,28 @@ rolled. `rules::missile_blow` follows this for the elements, and
 tools/emu/missile_hit.py checks it with the skill's min / max and the hit
 (Sorceress elements only).
 
+A SrcDamage missile's record (FUN_0064b860, EBX the record, 0x64b867) puts
+the skill's element in its field by EType (the switch at 0x64be18: fire
++0xc / +0x10, lightning +0x18 / +0x1c, magic +0x20 / +0x24, cold +0x28 /
++0x2c and length +0x30, poison +0x34 / +0x38 and length +0x3c), then, on the
+weapon path (`[ebp-0xc]` the SrcDamage, 0x64bebe), FUN_0064a930 adds the
+owner's stats 0x30..0x37 shifted by BL 8 (0x64becf), 0x38 cold length, 0x39 /
+0x3a the poison a frame as they are, 0x65 when over 0 else 0x3b to the
+poison length, and FUN_0064aa60 (ECX the record, ESI the SrcDamage)
+scales all but the poison length toward zero. So the skill's element is
+scaled with the owner's (Lightning Bolt's at 96 / 128) and each element is
+one roll of the sum. The other path (0x64bef5: `[ebp-0x1c]` and the unit)
+adds the stats with BL 0, not traced further. FUN_0064a930 also adds stat 0x146 (poison_count)
+to +0x40 when 0x65 isn't over 0 (scaled with the rest), and FUN_0064ac60
+puts +0x3c / +0x40 on the missile as stats 0x3b / 0x146; the hit
+(FUN_005a89a0, 0x5a8a7d..) divides the length by that count when it is
+over 1, toward zero: `tools/emu/missile_poison_len.py`. Its +0x60 / +0x64
+/ +0x68 (stats 0x13c / 0x13d / 0x13b, burningmin / max, firelength) are
+named by ItemStatCost alone: no 1.14d table sets them, so a hit's burn is 0. d2d: `rules::missile_record`,
+rolled in `player_blow`'s missile path in 256ths, the pierce on the
+resistance, a burst's rolls shared (`MissileRoll::record`;
+`test_missile_elements`).
+
 The physical part (+0x08, inline) reads as the same rule in the decompile,
 but `rules::missile_blow` does not follow it: it rolls the physical with the
 inclusive `rng.range(phys_lo, phys_hi)` whenever `phys_hi > 0`, even with
@@ -136,6 +235,26 @@ off: the pCltHitFunc (table 0x72a508), HitSound, then when
 ExplosionMissile ≥ 0 that missile is made at the missile's spot
 (`FUN_004cdba0`), the same owner and level. With a unit hit, CollideKill 0
 leaves the missile flying.
+
+A missile that flies on through units (CollideKill 0) goes off at each one
+the client's copy meets: `FUN_004d2d70` runs the ExplosionMissile (`FUN_004cdba0`
+at the missile's spot) before it reads CollideKill (+0x186), and a unit hit
+with CollideKill 0 then returns 0, leaving it flying. Only a row with
+ClientCol (+0x185) tests units along its path in `FUN_004d30c0`. In
+Missiles.txt (read from the 1.14d MPQs) the rows with CollideKill 0, an
+ExplosionMissile and ClientCol 1 are bonespear, viper_bonespear, viper_fire
+and advlighttrailingjav; spidergoolay and impfireball (ClientCol blank) test
+no unit. d2d: `missiles_update` (monster missiles, `MissileInfo::client_col`)
+bursts at each hit unit; a friendly one's is not done there. Not traced: the
+unit flag the client reads (+0xc4 bit 2) and `FUN_004cd310`'s change to the
+hit mask.
+
+A server-side end that is not a hit: the guided do 7 (`FUN_005ae780`) returns 2
+when its owner is gone or dying (`FUN_005541b0`), and `FUN_005adbb0` then frees
+the missile (`FUN_00555600`) without `FUN_005adf10`: no hit function, no
+HitSubMissile. `FUN_0053bda0` (S->C 0x0a) sends nothing for a unit type 3, so
+the client's copy is not told and flies to its own end. d2d keeps it as a
+visual-only missile.
 
 `fireexplode` (a fire bolt's, the firebolt trap's): 12 frames (Range,
 AnimLen), RandStart 5, Light 13, additive, one direction. RandStart
@@ -205,10 +324,102 @@ and coldunique aim their 64 at
 circle of 30 rounded to whole subtiles, so the angles step 3.9, 5.9, 6.1 ...
 degrees, not 5.625. Frozen Orb's burst (FUN_005abb00: 0x6e2738 / 0x6e2638)
 and spin (0x6e2b78 / 0x6e2a78) hold the same rows. d2d: `rules::kNovaRing`.
+Each call is FUN_0059fa30 with flag 2 (target = start subtile + [7] / [8]),
+so every missile has its own target point; d2d gives it one with
+`offset_target` (`test_ring_targets`). Without one, `missile_fly` aims at
+the start plus (1, 1) and the whole ring flies off down-screen together.
+The player's own Nova, Frost Nova and war cries (`Fight::fire`) still do:
+their fix is #583.
 PrimePoisonNova (do 99, FUN_005ccd10) has its own 16 (0x6e31e8 / 0x6e31a8,
 `rules::kPoisonNova`): the even 8 at Param1 << 6, then every calc2th from
 the second at Param2 << 6. Re-check: `cd tools/emu && uv run python -c
 "import emu,struct; e=emu.Emu(); print(struct.unpack('<64i', e.read(0x6e1288, 256)))"`.
+
+## A star burst — FUN_0056d4e0 (the helper of hit 38 and 45)
+
+`FUN_0056d4e0` (0x56d4e0..0x56d5eb; ECX game, EDX a count, one params block on
+the stack) makes a burst out of that one block: it writes a pair of offsets
+into params[7] / params[8] and runs `FUN_0059fa30`, again and again. Hit 38
+(`005ac0a0`) counts (level − 1) × Param2 + Param1 and falls back to the skill's
+calc4, at least 1; hit 45 (`005ac480`) passes Param1. Both zero the 0x5c block,
+set flags 3 and the path callback `0x5ac040` (hit 45 only when Param2 is set).
+
+The count is checked first. `(count − 1) × 0x66666667` keeps its high word,
+`SAR 1` with the sign bit added back, and a quotient over 7 runs the
+internal-error path (line 0xf0d, DAT_006cc837, `FUN_00681e09(-1)`); a count of
+40 is the last one through. Then (14, −14) goes into the two words, the last
+row of the ring table below, and the first missile is made.
+
+The stack word then becomes a budget of count − 1, and seven arms run while it
+is not exactly 0. An arm lays up to four pairs, two missiles at a time, while
+the budget is over 0: the magnitudes at 0x6e14f4 / 0x6e14c8 (18/8, 20/2,
+17/11, 20/4, 15/13, 19/6, 18/9) against the signs at 0x6e1510 (−1, 1, 1, −1)
+and 0x6e14e4 (−1, −1, 1, 1), the second missile of a pair taking the two
+factors swapped — eight points on a circle of 20 subtiles. A ninth missile per
+arm comes from the two-word table at 0x6e14a8 / 0x6e1488: (20, 0), (−20, 0),
+(0, 20), (0, −20), (14, 14), (−14, 14), (−14, −14). A pair costs 2 of the
+budget and the ninth costs 1, so the budget decides how far the ring gets while
+the arms run to the end unless it lands on exactly 0.
+
+d2d carries the nova's 64 as `rules::kNovaRing`
+(`components/rules/combat/missiles.hpp`), and this burst as
+`rules::star_offsets` (`components/rules/combat/missile_hits.cpp`; none for a
+count over 40, where game.exe halts). `tools/emu/missile_star_burst.py
+--mutation-check` proves the trace; its `--inc` writes game.exe's offsets for
+every count 1..40 (`tests/star_burst_cases.inc`), which
+`tests/game/test_catapult_hits.cpp` holds `rules::star_offsets` to.
+
+A count of 4 (the catapults' charged ball at level 1: sHitPar1 4, sHitPar2 2)
+makes 12: the first, two pairs, then each arm's last (the budget is then
+below 0, never exactly 0, so all seven arms run).
+
+The callback `0x5ac040` (hit 38's; it isn't a function in Ghidra) is
+`FUN_005c9290`'s body without the index: the missile's frames
+(`FUN_0064a300`) at most 255, not cut to 77; its seed (+0x20) set to {its
+path's target x, 666} (`FUN_00648a00`, `FUN_00650e40`); path type 10
+(`FUN_00648cf0`) with those frames (`FUN_00648e70`); and `FUN_00649970`.
+So each bolt wanders as Charged Bolt's of index 0. d2d: `Missile::bolt` 0
+(catapultchargedballbolt's Range, 20, is under 77, so the cut d2d's bolts
+take changes nothing).
+
+Re-check: `python3 tools/ghidra/fn.py 005c9290`, and the bytes at
+`0x5ac040..0x5ac093`.
+
+## A scatter round a spot — FUN_005d5bf0 (hit 40, Shock Web)
+
+ECX game, EDX a unit; stack owner, row, count, radius, skill, level (ret
+0x18). `FUN_0056d2c0` gives the target: the unit's target unit's spot
+(`FUN_00553540`), else its path's target point (path +0x10 / +0x12); none
+returns 0. The unit's seed (+0x20) is set to {target x, 666}
+(`FUN_00650e40`, 0x5d5c21). The params block: flags 0x420 (from the start
+unit [2], the target as is; flag 0x400 the Range the frames to get there),
+[1] owner, [2] the unit, [4] row, [0xb] / [0xc] skill and level.
+
+- A count of 1 or less (0x5d5c4b) or a radius under 2 (0x5d5c67): one
+  missile at the target (0x5d5d44), no draw.
+- Else `count` times: x = rand(2 x radius) + target x − radius (0x5d5c89),
+  then y the same (0x5d5ca0), on that seed: −r..r − 1 round the target. It
+  is sent when its squared distance from the unit's own spot (path +0x2 /
+  +0x6) is 4 or more (`FUN_006492a0`, 0x5d5d1c): a spot (1, 1) off it is
+  dropped, (2, 0) is sent.
+
+Hit 40 (`FUN_005ac250`, the catapults' spike ball) hands it its count and
+count / 4, the ball as the unit: its target point is a subtile on from it
+(`FUN_0056ede0` made it at a point), and catapult spike ball's count is its
+skill's calc4 (Skills.txt Catapult Spike Ball: `ln12`, 20 + 5 per level).
+Each catapult spike in air (hit 36, `FUN_005abf70`) lays a catapult spike
+on ground where it comes down.
+
+d2d: `rules::scatter_targets` (`components/rules/combat/missile_hits.cpp`),
+sent by `missiles_update`'s `hit_spawn` for hit 40, and hit 36's spike there
+for a monster's missile. `tools/emu/scatter_targets.py --mutation-check` runs
+game.exe's own on 300 cases; its `--inc` writes them
+(`tests/scatter_targets_cases.inc`, checked by
+`tests/game/test_catapult_hits.cpp`). Shock Web (Skills.txt Shock Field,
+`FUN_005d5d70`) runs it too, from `Fight::fire`: the count is prgcalc1
+(`FUN_005d3da0`, skill +0x38) and none is sent at 0 or less (0x5d5dcf); the
+radius is aurarangecalc (+0x64, 0x5d5ddb); the unit is the caster, so its
+seed is the one set to {target x, 666} (`tests/game/test_shock_web.cpp`).
 
 ## Its frame direction — FUN_00620100 → FUN_006487f0, FUN_00600c90
 
@@ -271,9 +482,12 @@ sub missile, the start and the flags-0x20 aim, and keeps its own rng
 and the sub missile moves, both aim (+1, +1) subtiles away (0x59fbbe..0x59fc11:
 velocity [ebp-0x10] nonzero, no target unit, target equal to the start;
 tests/game/test_missile_seed_spots.cpp). The gates do not match: game.exe's also needs an owner
-(FUN_00552fd0) and a class inside the table; `hit_spawn` itself checks only the
-sub missile and hit function number (58 / 59), and its caller checks expiry
-(`now_ms >= dies`) before calling it. No owner lookup in d2d.
+(FUN_00552fd0) and a class inside the table; `hit_spawn` checks the
+sub missile, the hit function number (58 / 59) and an owner (`missile.owner >= 0`:
+FUN_00552fd0 returns 0 for a missile whose flag +0xc8 bit 10 is clear; an owner id the
+unit hash (FUN_00552f60) no longer holds is not modelled, d2d's monsters stay in their list),
+and its caller checks expiry (`now_ms >= dies`) before calling it
+(tests/game/test_missile_hit_owner.cpp; cited from the decompile, no oracle run).
 
 ## Server hit function 59 — FUN_005acf20 (ECX game, EDX the missile)
 
@@ -310,8 +524,8 @@ odd ones at a stride of sHitPar1 entries (at least 1) at Param2 << 7 and the × 
 Each spoke's target is that ring offset added to the start subtile (flag 2), so
 the ways do not share the no-target (+1, +1) aim. Two
 notes: its comment says "flags 0x14", game.exe's is 0x17 (the velocity is as
-given in both, so the numbers agree as cited from the decompile, no oracle run), and d2d does not check that an owner
-exists as the gate does (not examined further).
+given in both, so the numbers agree as cited from the decompile, no oracle run), and the owner gate is
+the same as slot 58's (`hit_spawn` lays nothing for `owner < 0`).
 
 ## Server hit function 23 — FUN_005acfc0 (ECX game, EDX the missile, stack unit)
 
@@ -331,15 +545,16 @@ paths I read in the decompile return 1.
 d2d: not ported as a hit function (`git grep` for hit_func 23 finds no
 case). The general FUN_0056d810 table dispatch is not ported either. d2d
 handles one case only: `srv_do == 14` with Param2 = the curse function
-(fight/missiles.cpp:535); no other table index is dispatched.
+(fight/missiles.cpp:547); no other table index is dispatched.
 
 ## Server damage functions 1, 2, 4 and 12 — FUN_005ad050, FUN_005ad1b0, FUN_005ad290, FUN_005ad0f0
 
 These four sit in the **pSrvDmgFunc** table 0x73c960 (`+ slot × 4`: 0x73c964
 = 1, 0x73c968 = 2, 0x73c970 = 4, 0x73c990 = 12), not the hit table. They run
-with ECX game, EDX the missile, then a unit and the damage record. Cited from
-the decompile, no oracle run; the decompile drops ECX / EDX, so which operand FUN_00483360
-(a × b / c, here c = 100) got is a reading, not proof.
+with ECX game, EDX the missile, then a unit and the damage record. Read from
+the disassembly; FUN_00483360 (a × b / c, c = 100) gets the physical in ECX and
+the percentage in EDX for 1 and 12 (0x5ad0b4, 0x5ad160), the cold length in ECX and
+dParam1 in EDX for 2 (0x5ad1e7..0x5ad1f8). `tools/emu/missile_dmg.py` runs them.
 
 - **1, FUN_005ad050**: class gate, then FUN_0064b7c0(missile, owner, record
   +0x90 calc, -1, -1) > 0. Then the physical (damage +8) loses
@@ -356,9 +571,22 @@ the decompile, no oracle run; the decompile drops ECX / EDX, so which operand FU
   after FUN_00625480(missile, 0x38, 0) (stat 0x38 of the missile).
 - **4, FUN_005ad290**: no gate: damage +0x34 = +0x30, then +0x30 = 0.
 
-d2d: pSrvDmgFunc is read only for 5 (`dmg_func` in gamedata.hpp); 1, 2, 4
-and 12 are **not ported**. Which Missiles.txt rows use them needs the game's
-table, not read here.
+12's clear (FUN_005a91c0) also drops the bypass flags 0x700 and, but for a cold
+row (EType 4 keeps +0x30 / +0x34, 0x5a9234), the cold lengths. With no physical
+left, FUN_005ad730 passes FUN_0057dfb0 a can-block of 0: such a hit is never
+blocked.
+
+FUN_005adf10 calls the slot (0x5ae158..0x5ae17f) after FUN_005a89a0, on the
+missile's own hit alone: the bursts (FUN_0056bad0) hand out their record without it.
+Rows: 1 firearrow, magicarrow, coldarrow (DmgCalc1 `dl12`: dParam1 + (level − 1) ×
+dParam2); 2 icearrow, royalstrikechaosice; 4 iceblast; 7 warcry, shockwave; 8
+erruption crack 1 and 2; 9 twister; 10 bladesoficecubes; 11 rabiescontagion; 12
+lightningjavelin; 14 moltenboulder. 6 and 13 have no row that is made.
+
+d2d: 1, 2, 4, 7, 8, 9, 10, 12 and 14 in `rules/combat/missile_damage.hpp`,
+`player_blow` and `Fight::strike` (`test_missile_damage`, `test_missile_damage_hits`),
+for the player's and the merc's missiles. Not ported: 11, and 1 on a monster's
+Fire / Cold Arrow (skills 340 and 341, cr_archer6..8).
 
 ## Server damage function 3 — FUN_005ad220 (flag 0x4000 roll)
 
@@ -387,8 +615,15 @@ firewall, immolationfire, meteorfire, the vampires' two), dParam1 19.
 
 d2d: the burner on a foe (`missiles_update`: `Foe::soft_hits`, the blow's
 `landed` off) and on a monster (`Fight::burn`'s `soft`: `Monster::got_hit`,
-`soft_hit`); `test_burn_fraction`. Rolled on d2d's rng: its missiles keep no
-seed.
+`soft_hit`); `test_burn_fraction`. The draw is on the missile's own seed
+(`Missile::seed`, `test_missile_seed`): the step above, kept pass or fail,
+the fight's rng no part of it. The caller is the missile (second operand),
+not a monster. Its first value is `{step, 666}` of the game seed
+(FUN_00555230 -> FUN_00552df0, a missile too: its type is not 0):
+`Fight::missile_tick` gives it from `spawning.game`; a missile it has not
+seeded (a bare or client-made one) takes one step of the fight's rng for it
+(`soft_hit`). Oracle:
+`tools/emu/missmode.py` case `5ad220`.
 
 ## Server damage function 10 — FUN_005ad2b0
 
@@ -398,7 +633,7 @@ Slot 10 of pSrvDmgFunc (`0x73c988`). Cited from the decompile, no oracle run.
 - Then damage record +0x34 = +0x30. Unlike slot 4 (FUN_005ad290) it does
   **not** clear +0x30, and unlike slot 2 it calls nothing.
 
-d2d: **not ported**.
+d2d: `rules::missile_cold_lengths`.
 
 ## Server damage function 5 — FUN_005ad2f0 (Blessed Hammer)
 
@@ -410,7 +645,7 @@ FUN_0063e990(unit) (undead) and for dParam2 (+0x7c) > 0 and FUN_0063e940(unit)
 (demon) FUN_005a9270 adds FUN_00483360(100) (roll × dParam / 100) more.
 
 d2d: reads the same, cited from the decompile, no oracle run in this pass
-(ported at fight/missiles.cpp:718 and components/rules/combat.hpp:699; an existing
+(ported at fight/missiles.cpp:739 and components/rules/combat/combat.cpp:536; an existing
 tools/emu/hammer_hit.py and tests/game/test_hammer_hit.cpp are not part of
 this change). The
 slot-13 wrapper (FUN_005ad5c0) is not ported.
@@ -443,8 +678,12 @@ paths I read in the decompile return 1.
   skills.md), at least 1; a skill out of range (`+0xba0`, 0x23c each)
   or null ends it.
 - Burst: FUN_0056bad0(x, y, radius, &rec, 0), which walks the units in the
-  radius with callback FUN_0056ba90 (0x8583 default, Skills.cpp); which of
-  them it hits is not read here.
+  radius with callback FUN_0056ba90 (0x8583 default, Skills.cpp). The filter
+  takes players (0x1) the owner is hostile to (0x8000, FUN_00554200), out of
+  town (0x100); FUN_0056ba90 copies the record and hands it to FUN_0056b9c0,
+  which lands it through FUN_0057cee0 with no unit-type test of its own, so a
+  hostile player in the radius is struck as a monster is. d2d: `Fight::area`
+  after its monsters; `tests/game/test_pvp_world.cpp`.
 - Then, when HitSubMissile1 (+0x24) ≥ 0: FUN_0056ede0(skill, level, class,
   x, y), one missile of that class made by FUN_0059fa30 flags 1 at the spot.
 
@@ -497,8 +736,23 @@ the emulator.
 - **`FUN_005ae400`** (ECX game, EDX missile): with a valid row whose +0x18
   (a short) is >= 0, evaluates the row's calc `FUN_0064b7c0` (missile, owner
   `FUN_00552fd0`, row +0x80, row index, level `FUN_0064a210`) and passes it
-  to `FUN_005a9720(row +0x18, 0, result)`, then `FUN_005ae1f0`. Neither the
-  call graph nor the data refs show who uses it: not placed in a table here.
+  to `FUN_005a9720(row +0x18, 0, result)`, then `FUN_005ae1f0`. It is missile
+  do 2 (table 0x73c768 + 2 x 4 = 0x73c770 holds 0x5ae400; read in tools/emu):
+  poisonjav, viper_poisjav and the two trap poison balls. `FUN_005a9720` (ECX
+  game, EDX missile, stack sub row, frames, calc) runs only on a frame the
+  path entered a new subtile (`FUN_006505c0`, path +0x34 & 8) and makes the
+  sub there by `FUN_0059fa30`: flags 5 (start subtile, velocity 0), 0x8000
+  with the frames over 0 (none here), 8 with the calc over 0; owner the
+  missile's (`FUN_00552fd0`), skill and level the missile's (`FUN_0064a280`,
+  `FUN_0064a210`). Its [0xd] takes the calc (0x5a9770) and then level x 2 - 2
+  (0x5a97fd), so with flag 8 and the sub's SubLoop its range runs on by
+  (SubStop - SubStart) x (level x 2 - 2). poisonjav's SrvCalc1 is 0: its
+  clouds last their Range, 60; viper_poisjav's is 3. A SrcDamage-0 sub with
+  SrcMissDmg (+0x12e: viper_poisjavcloud's 128) takes its parent's stats 21 /
+  22 x SrcMissDmg / 128 and its 25, 18 / 17, 121 / 122 (`FUN_0064b860`,
+  0x64bd07), not its poison or enchants. d2d: `Fight::missile_tick` (the
+  player's), `missiles_update` (a monster's, `Missile::trail_loops`);
+  `tests/game/test_poison_javelin_trail.cpp`, `tests/game/test_viper_trail.cpp`.
 - `FUN_00641cb0` (missile_touches) and `FUN_005ae1f0` read the same as
   d2d (`rules::missile_touches`, `standing_struck`) for missile sizes 1-3.
   Outside 1-3 `FUN_00641cb0` returns 0 (strikes no unit), while
@@ -512,6 +766,49 @@ d2d: `FUN_00648f40`, `FUN_006486c0`, `FUN_0064a640`, `FUN_005ae400`,
 list). `FUN_005ae520`: ported without the 0x40 stamp (collision.md "By shape"
 says `FUN_0064ea00` isn't ported) and without the frame stepping, which only
 changes the picture.
+
+## A missile on its owner's spot — FUN_005a99e0 (EBX the missile)
+
+Missile do 20 (`FUN_005af540`, `0x73c768 + 20 * 4 = 0x73c7b8`) and do 30
+(`FUN_005b0010`, `0x73c7e0`) call it (`0x5af55c`, `0x5b00f3`) once the
+missile's owner is found and `FUN_005541b0` returns 0 for it (a player or
+monster with +0xc6 bit 0 clear, not in mode 0 nor 0x11 / 0xc). Missiles.txt 1.14d has one row of each,
+`blade creeper` (do 20) and `rabiesplague` (do 30), as printed on 2026-11-24 by
+`build/tools/mpq-cat/mpq-cat <MPQ folder> 'data\global\excel\Missiles.txt' | awk -F'\t' 'NR==1{for(i=1;i<=NF;i++)if($i=="pSrvDoFunc")c=i} $c==20||$c==30{print $c, $1}'`.
+
+- EBX the missile; ECX (the game) passes through to the owner lookup
+  `FUN_00552fd0` (EDX = the missile, `0x5a99e5`: flags_ex +0xc8 bit 0x400,
+  then the unit of type +0x94, id +0x98). No stack arguments, plain `RET`.
+- Nothing without an owner or a missile path (+0x2c) (`0x5a99f6`,
+  `0x5a99fa`).
+- The owner's subtile: types 2, 4 and 5 (signed compares, `0x5a99fe` to
+  `0x5a9a0c`, as `FUN_00620bb0`'s) read the static path at its +0x2c, x
+  +0xc and y +0x10; the others the dynamic path's x (`FUN_006488c0`, +2)
+  and y (`FUN_00648900`, +6), 0 and 0 when it has none.
+- Its room: `FUN_00620bb0(owner)` (the static path's +0, else the dynamic
+  path's +0x1c through `FUN_00648a80`, 0 without a path).
+- `FUN_00650be0(missile path, missile, room, x, y)` (`RET 0x14`; the
+  missile argument isn't read): `FUN_00650910` (EAX the path, room,
+  x | y << 16, each cut to 16 bits) moves the missile's path there, and when
+  it returns non-zero the path's point count +0x28 becomes 0 (`0x650c0f`).
+
+Do 20 then sets the missile's frames left to 10 (`FUN_0064a330(missile,
+10)`, `0x5af564`) and strikes as do 1 (`FUN_005ae1f0`, `0x5af56d`), and
+returns 1; with no owner, or a dead one, `FUN_005adf10(0, 1)` and 2. So the
+blade creeper missile is put on its owner each time do 20 runs, and lasts
+as long as the owner does. That owner is Blade Sentinel's bladecreeper:
+its think makes the blade and records itself on it (`FUN_005ea540`,
+0x5ea66b `FUN_00621ce0`; pet-ai.md). Do 30's rest is not traced here.
+
+Checked: `tools/emu/missile_ride.py` runs `FUN_005a99e0` with the path
+readers, `FUN_00620bb0` and `FUN_00650be0` for real on owners of unit
+types 0 to 7 and -1. Run on 2026-11-24 as `cd tools/emu && uv run python
+missile_ride.py --exe <game.exe> --mutation-check`: `ok: 3000 FUN_005a99e0
+cases`, then 7 `caught` lines (model defects). Hooked,
+not claimed: the owner lookup `FUN_00552fd0` and the move `FUN_00650910`.
+d2d's do 20 (`missiles.cpp`, `Missile::rider`) puts the blade on its
+bladecreeper's subtile each frame, 10 frames left, and ends it once the
+pet is dead.
 
 ## d2d
 
@@ -540,7 +837,37 @@ changes the picture.
   tests/game/test_game_rules.cpp checks the 8 and 16 rows and eight fired bolts.
 - tests/monsters/test_monsters.cpp `missile_flights`: 18 of game.exe's flights
   replayed (frame, end, position, a hash of every frame).
-- Not yet: stat 87's velocity %, Size 2/3 missiles, flag 0x400's distance
+- No height: a missile row's Xoffset / Yoffset / Zoffset (+0xa2 / +0xa4 /
+  +0xa6, the loader's field table) are read only by the client's draw
+  (FUN_004dc7b0: x + Xoffset, y + Yoffset + Zoffset for unit type 3), so
+  `missiles_update` keeps none. Four 1.14d rows set one: bonespirit and
+  monbonespirit (Zoffset -30), skmageltng (Yoffset -10), succubusmiss
+  (Yoffset -15); d2d's draw (world_view.cpp) doesn't shift them yet.
+- Size: a missile's path has flag 0x40000, so its wall test (FUN_0064ff90 ->
+  FUN_0064ed20) reads FUN_0064d9b0 by the path's +0x44, the row's Size: 0 / 1
+  the subtile, 2 the plus, 3 a rect (FUN_0064d4a0). `rules::missile_wall_cells`;
+  `tools/emu/missiles.py --act3` flies Size 2's rows (mummy1..4, mummyex, the
+  wisps' bolts) with no difference in 3,000 flights.
+- Size 3's rect: FUN_0064d4a0 builds {x - 1, y - 1, x + 1, y + 1} (inclusive)
+  and FUN_0064ceb0 asks FUN_00463740, from the path's room (+0x1c), for the
+  room holding its top-left; none, or no collision map (FUN_0061a010), is
+  0x27. FUN_0064cdf0 clips the rect at that room's right and bottom edges
+  (its map's +0 / +4 / +8 / +0xc): the part right of the edge keeps all the
+  rect's rows, the part below keeps the clipped columns, and each goes round
+  FUN_0064ceb0 again from that room, so its near list, not the path room's,
+  finds the next. FUN_0064cc30 ORs each cell & the mask (path +0x50,
+  DAT_0073c724[CollideType]: 0x184 for 3). `rules::missile_rect_off`.
+- A step's end: FUN_00650840 hands FUN_0064fb90 the step's end, or the
+  last free point a wall stopped it on (FUN_00650150); with flag 0x40000
+  FUN_0064fb90 takes it only when FUN_00463740 finds its subtile from the
+  path's room, else zeroes +0x28 and FUN_006507b0 ends the flight where it
+  was, on its subtile's centre. A point's or a plus's wall test already
+  asked the subtile's room; a Size 3 rect can pass where its centre isn't
+  in the near list. `MissileFlight::step`'s `placed`.
+  `tools/emu/missiles.py 600 1 --size3` (baal inferno, the one Size 3 row
+  that flies on srvdofunc 1; the others have no Vel or their own srvdofunc):
+  `ok`, and 1,000 flights each on seeds 2 and 3; it was 31 of 600 before.
+- Not yet: stat 87's velocity %, flag 0x400's distance
   (FUN_006417f0), standing missiles
   (srvdofunc 1 never strikes at velocity 0; d2d's keep a 0.4-cell test),
   rooms not yet up (game.exe skips them).
@@ -548,7 +875,7 @@ changes the picture.
 ## One unit a frame, and the last unit skipped — FUN_005ae1f0, FUN_005a8730
 
 A missile of a srvdofunc 1 row (its handler at 0x73c768 entry 1 is FUN_005ae1f0)
-with LastCollide and neither NextHit nor Pierce is handed ONE unit a frame:
+with LastCollide and not NextHit is handed ONE unit a frame:
 FUN_005ae1f0 stops at the first unit FUN_00641cb0 finds in the subtiles the
 frame entered that FUN_005a8730 passes (every unit but the one the missile
 struck last, FUN_0064a470), and FUN_005adf10 makes that unit the last one
@@ -556,11 +883,21 @@ struck last, FUN_0064a470), and FUN_005adf10 makes that unit the last one
 at most, and a monster the missile left for another may be struck again. The
 player skills with such a row are Lightning, Lightning Fury, Inferno, Bone Spear
 and Arctic Blast. `Fight::skill_missile_hits` keeps `last_hit` for these rows as
-it does for NextHit rows (no `struck` list). The Pierce rows (arrows, javelins,
-Blessed Hammer) and the srvdofunc 3 rows (Blizzard shards, Poison Explosion and
-the javelin clouds, which stand at velocity 0) keep their `struck` list: the
-first need ToHit and the hit and damage functions in the oracle, the second take
-FUN_005ae480's standing path (FUN_0064cb90), not run. tools/emu/light_pierce.py
+it does for NextHit rows (no `struck` list). The srvdofunc 3 rows (the standing
+clouds: Blizzard's shards, Poison Explosion's, the javelin clouds, the Mummy's
+corpsepoisoncloud, monbliz) take the same rule: FUN_005ae480 marks the cloud's
+subtile (FUN_0064cb90, 0x40) and runs FUN_005ae1f0, so a cloud strikes one unit
+a frame, never the one it struck last, and with CollideKill 0 every hit
+function returns 2 and it stands on: two units in it take turns, one alone is
+struck once. V (`tools/emu/standing_rehit.py`: two size-1 monsters in
+poisonjavcloud, blizzard1 and poisonexplosioncloud strike B A B A ... for 8
+frames; corpsepoisoncloud's Size 1 reaches only A, once). `missiles_update`
+does the same for a monster's cloud, keyed by `Foe::id`, and keeps a monster
+missile only while its row lacks CollideKill (test_standing_missile). The
+Pierce rows (arrows, javelins, Blessed Hammer) take the same rule: `FUN_005a8730`
+doesn't test the Pierce flag, and every one of the 60 Pierce rows in game.exe's
+table has LastCollide (57 of them srvdo 1 or 3), so a piercing arrow passes only
+the unit it struck last, not every unit it struck. tools/emu/light_pierce.py
 and test_light_pierce check 1,192 casts a seed. Which unit of a frame goes first
 is d2d's monster order here; game.exe walks the subtiles in path order (not read).
 
@@ -614,15 +951,41 @@ charges at the bow (`seed_pierce`) and spends them the same way
 (`plain_missile_hits`), passing the unit it struck last (LastCollide) and,
 as the skill path does, any unit on its `struck` list.
 
+## Pierce charges, client copy — FUN_004cd420 (EAX the owner, the missile on the stack)
+
+Cited. The client's copy of the seed above, tail-called by `FUN_004cd540` at
+0x4cda63 with the missile it just built (ESI) and that missile's owner
+(`[EDI+4]`), which the caller has just passed to `FUN_00621ce0`. The owner gate
+holds as in FUN_0059f940 (null, type 0 or 1; any other type returns), the row
+comes from `FUN_0064a3e0` (a type 3 missile's `+4`, 0 for any other type, so a
+non-missile lands on row 0) against the same tables header, and the same Pierce
+byte is tested (byte +4 & the mask at 0x6ce270, 4). When both Pierce stats are zero the routine returns at once, before the
+remote-player case, leaving the missile stat at 0 with no draw. The chance is
+skill_pierce plus item_pierce, and one case differs: an owner that is a player and *not* the
+client's own (`FUN_00463dd0`, client_player) takes a flat chance of 100 and a
+seed of 0, so another player's volley is drawn from a fixed state. The rest
+seed {the owner's stat 0x148, 666} and draw `% 100` while the draw is under the
+chance (signed compare), at most 4 times, then set the missile's stat 0x148 to
+the count. An index at or past the row count leaves the row at 0 and the flag
+test reads address 4; the one call site cannot reach that.
+
+Re-check: `cd tools/emu && .venv/bin/python pierce_charges_command.py --exe
+/path/to/game.exe --mutation-check` (19 mutants caught).
+
 `FUN_00597e20(game, monster, client)` sends one client a monster's mode
 change (`FUN_00598220` calls it for each client while unit +0xc4 bit 0 is
 set; `FUN_00571f90` when a client is given the unit). Its default branch,
 for mode 1 (NU), sends the stop (`FUN_0053bb70`) and adds 1 to the
 monster's stat 0x148. So a merc's pierce_idx goes up by one for each
-client told of each turn to NU. d2d: `merc_pierce_idx`, one a player
-near it at each turn to NU. ponytail: a client given the unit anew while
-it stands in NU isn't counted, and `pierce_idx` counts d2d's commands,
-not game.exe's packets.
+client told of each turn to NU. Giving a client a monster
+(`FUN_00571f90`, case 1, unless `FUN_005541b0` and its corpse is used,
+`FUN_0063a320`) sets its stat 0x148 to its x + y (`FUN_00620870`, & 0xffff;
+`FUN_00627260`) before the queue goes out (`FUN_00571cd0`). d2d:
+`merc_pierce_idx`, one a player near it at each turn to NU, and its subtile
+x + y when it joins its owner (`Fight::merc_joins`, tests/game/test_merc_pierce.cpp).
+ponytail: another client's give isn't modelled, whether the give's own
+NU send adds 1 isn't traced, and `pierce_idx` counts d2d's commands, not
+game.exe's packets.
 
 ## Server hit function 20 helper — FUN_005ab2a0 (area callback)
 
@@ -744,7 +1107,7 @@ Returns **0** when the filter passed, else 1.
 
 Re-check: `python3 tools/ghidra/fn.py 005ab500`.
 
-d2d: reads the same in part, cited from the decompile, no oracle run. `Fight::skill_missile_hits` hit_func 21 (fight/missiles.cpp:629)
+d2d: reads the same in part, cited from the decompile, no oracle run. `Fight::skill_missile_hits` hit_func 21 (fight/missiles.cpp:641)
 puts the auratargetstate for auralen frames (at least 1) on the monster
 and no damage (returns 0; game.exe's decompile also returns 0 on the filter-passed path, cited, no oracle run). Whether d2d's state carries the
 aurastats of `FUN_005c6cc0` was not checked, and game.exe's decompile shows
@@ -761,14 +1124,21 @@ start unit's subtile (as in `FUN_005ab2a0`), [7] / [8] the offset from the
 tables `0x6e2618` / `0x6e25f8`, [10] the row's field `+0x38` << 7 as the
 velocity, skill and level in [0xb] / [0xc] and the level - 1 in [0xd]. The
 offset index steps `param_7 * 4` bytes over 0x20, so a step of 1 makes 8
-(the 8 table entries), 2 makes 4. The return paths I read in the decompile return 1. The order of the register and stack arguments is
-not settled from the decompile, so the skill / level / step roles are the
-most likely reading, not proven.
+(the 8 table entries), 2 makes 4. The return paths I read in the decompile return 1. The stack order is
+(start unit, row, skill, level, step): `tools/emu/missmode.py` (case
+`5ab700`) runs it with each and checks every `FUN_0059fa30` block. The
+tables (read from the image): x `0x6e2618` = 0, 2, 2, 2, 0, −2, −2, −2;
+y `0x6e25f8` = 2, 2, 0, −2, −2, −2, 0, 2: the eight ways two subtiles out,
+from straight down clockwise on screen.
 
 Re-check: `python3 tools/ghidra/fn.py 005ab700`,
-`python3 tools/ghidra/fn.py 0059fa30`.
+`python3 tools/ghidra/fn.py 0059fa30`,
+`cd tools/emu && uv run python missmode.py`.
 
-d2d: not ported (no mention of the tables or of 0x6e2618).
+d2d: `rules::eight_ways` (`components/rules/combat/missile_hits.cpp`), sent
+by `missiles_update`'s `eight_ring` (`components/game/missile_flight.hpp`):
+the sub at Param1 << 7 x 75 / 100, its Range on by (SubStop − SubStart) x
+(level − 1) for a SubLoop sub (flag 8). `tests/game/test_catapult_hits.cpp`.
 
 ## Server hit function 25 — FUN_005ab820
 
@@ -782,7 +1152,15 @@ eight, step 1 = 8 missiles, 2 = 4) with the missile's skill and level
 
 Re-check: `python3 tools/ghidra/fn.py 005ab820`.
 
-d2d: not ported. `Fight::burst` has no case 25.
+Its one row is pantherpotgreen (Missiles.txt row 239: HitSubMissile1
+rancidgascloud, sHitPar1 1), the Night Slinger's (slinger6) MissA1: eight
+gas clouds where the pot strikes a unit or comes down.
+
+d2d: `missiles_update` (`components/game/missile_flight.hpp`): `eight_ring`
+from the struck foe's subtile before the hit's damage, or at its flight's end
+(`hit_spawn`) from the pot's own; nothing without an owner. `Fight::burst`
+(a player's missiles) has no case 25: no player skill's row uses it.
+`tests/game/test_catapult_hits.cpp`.
 
 ## Server hit function 26 — FUN_005ab8d0 (Grim Ward's start)
 
@@ -823,7 +1201,9 @@ decompile (hidden register arguments).
 
 Re-check: `python3 tools/ghidra/fn.py 005aba10`.
 
-d2d: not ported. `Fight::burst` / `strike` have no case 28.
+d2d: not ported. `Fight::burst` / `strike` have no case 28. Its one row,
+`grimwardscare` (259), is named by no table cell, and Grim Ward's totem casts
+its curse another way (`FUN_005aef70`): stubs.md, suspected unreachable.
 
 ## Server hit function 29 — FUN_005abb00 (Frozen Orb's burst)
 
@@ -954,7 +1334,7 @@ not settled. Which Missiles.txt row uses hit function 5 was not checked.
 Re-check: `python3 tools/ghidra/fn.py 005abc40`, and compare with
 `python3 tools/ghidra/fn.py 005abb00`.
 
-d2d: not ported. `Fight::burst` has no case 5 (fight/missiles.cpp:799).
+d2d: not ported. `Fight::burst` has no case 5 (fight/missiles.cpp:820).
 
 ## Client missile spawn: FUN_0046b680
 
@@ -1138,7 +1518,7 @@ Re-check: `python3 tools/ghidra/fn.py 005a8910`,
 d2d: **not ported** for the bonus term (a gap, not shown to disagree: whether a
 missile unit carries the mastery stats, or the skill calc already adds them, is
 not settled here). The min / max / zero rules read the same as `missile_blow`
-(components/rules/combat.hpp:694), cited from the decompile, no oracle run.
+(components/rules/combat/combat.hpp:388), cited from the decompile, no oracle run.
 
 ## Monster class test: demon — FUN_0063e940
 
@@ -1153,8 +1533,8 @@ decompile, below).
 Re-check: `python3 tools/ghidra/fn.py 0063e940`,
 `python3 tools/ghidra/calls.py 0063e940`.
 
-d2d: reads the same, cited from the decompile, no oracle run. `Target::demon` (components/rules/combat.hpp:531, "MonStats
-demon") is the same bit; components/game/fight/missiles.cpp:626 uses it for the
+d2d: reads the same, cited from the decompile, no oracle run. `Target::demon` (components/rules/combat/combat.hpp:341, "MonStats
+demon") is the same bit; components/game/fight/missiles.cpp:638 uses it for the
 dParam2 bonus.
 
 ## Monster class test: undead — FUN_0063e990
@@ -1168,10 +1548,10 @@ FUN_0056b3e0, FUN_0057b660; FUN_005a8c70 also calls it.
 Re-check: `python3 tools/ghidra/fn.py 0063e990`,
 `python3 tools/ghidra/calls.py 0063e990`.
 
-d2d: reads the same, cited from the decompile, no oracle run. `Target::undead` (components/rules/combat.hpp:530) and
-`kUndead` (components/rules/aura_filter.hpp:17) are the same two bits; the
-dParam1 bonus (components/game/fight/missiles.cpp:626) and the AI check at
-components/game/ai.cpp:1041 use it.
+d2d: reads the same, cited from the decompile, no oracle run. `Target::undead` (components/rules/combat/combat.hpp:340) and
+`kUndead` (components/rules/combat/aura_filter.hpp:17) are the same two bits; the
+dParam1 bonus (components/game/fight/missiles.cpp:638) and the AI check at
+components/game/ai.cpp:1043 use it.
 
 ## The record fill — FUN_005a8c70 (ECX game, EDX the missile, stack unit, record)
 
@@ -1208,7 +1588,7 @@ Re-check: `python3 tools/ghidra/fn.py 005a8c70`,
 `python3 tools/ghidra/calls.py 005a8c70`.
 
 d2d: **not ported** for the physical case. `rules::missile_blow`
-(components/rules/combat.hpp:677) rolls the physical from `phys_lo` / `phys_hi`
+(components/rules/combat/combat.hpp:371) rolls the physical from `phys_lo` / `phys_hi`
 and applies neither the 0x19 / 0x79 / 0x7a percent nor the 0x8d doubling; the
 undead / demon bonus d2d has is the Blessed Hammer slot's (FUN_005ad2f0). Whether a
 missile unit carries those stats (they would have to be copied from the
@@ -1242,8 +1622,60 @@ struck unit, and does no damage itself.
 Re-check: `python3 tools/ghidra/fn.py 005abd70`,
 `python3 tools/ghidra/calls.py 005abd70`.
 
-d2d: **not ported**; no d2d code names it (`git grep -n 005abd70` finds only this
-note).
+It is slot 31 of the table (missmode.py reads it there): Missiles.txt row 277
+`firehead`, the srvmissile of VampireMissile, the Vampires' Skill4.
+
+d2d: ported for a monster's missile ("Server hit functions on a monster's missile" below).
+
+## Server hit functions on a monster's missile
+
+`tools/emu/monster_hits.py` runs game.exe's own (the real tables loaded) and writes
+`tests/monster_missile_hits_cases.inc`; `test_missile_hit_rules` holds
+`rules/combat/missile_hits.cpp` to it, `test_monster_missile_hits` the flight
+(`missile_flight.hpp`). `FUN_005adf10` runs the row's hit function after the owner's
+to-hit (rows with ToHit; none of these) and before the damage's roll (`FUN_005a89a0`,
+only when the return has bit 2): 0 passes the unit by, 1 ends with no damage, 2 deals it
+and flies on, 3 deals it and ends. With no unit (`FUN_005adf10(0, 1)`, the flight's end)
+the function runs too.
+
+- **Hit 1** (`FUN_005a9a70`: fireball, vampirefireball, desertfireball, impfireball,
+  sucfireball, catapult cold ball, explodingarrowexp2, freezingarrowexp3). Radius
+  sHitPar1 when over 0 (no skill read, 0x5a9ad6), else the missile's skill's calc1 at
+  least 1; no skill, no walk. One record: `FUN_005a8c70` rolls the missile's own
+  EType stat pair (fire 0x30 / 0x149, ...) on its seed; HitFlags (+0xa8, the
+  loader's `FUN_00661b20` type 8) OR into its first dword, ResultFlags (+0xac, type 3)
+  into its word +4. `FUN_0056bad0` (ECX game, EDX the owner; x, y, radius, record, 0)
+  walks the owner's foes (0x8583), and each takes the sink `FUN_0056ba90` ->
+  `FUN_0056b9c0`: a 0 word returns at once; else `FUN_0057dfb0(unit, 1, 0)` (the
+  defender's rolls, can-block 0), any result clearing flag 1; with flag 1 left, get-hit
+  4 unless state 0x36, `FUN_0057c6c0` deals it; `FUN_0057cee0` either way. Returns 1, so
+  the struck unit gets no blow of its own. ResultFlags 0 lands nothing (bugs.md 157).
+- **Hit 31** (`FUN_005abd70`, firehead): above; the roll comes before the damage's on
+  the same seed.
+- **Hit 43** (`FUN_005ac350`, healing vortex: Missiles.txt row 425, fired only by the
+  overseers' Skill2 Healing Vortex, Skills.txt row 291). The row has CollideFriend,
+  so it strikes whatever unit it meets, a minion or a player. Low and high are
+  `FUN_00647bc0` / `FUN_00647d00` of the missile's skill and level with its owner
+  (0x5ac3ee, 0x5ac407): MinDam 10 and MaxDam 20 plus 5 a level each, << HitShift 8,
+  with no SrcDam, DmgSymPerCalc or kick flag to bring the owner in. The draw
+  rand(high − low) on the missile's seed (+0x20, 0x5ac413) comes before the life is
+  read (0x5ac424), so a unit at full life still steps the seed. The row's
+  ProgOverlay (healing) goes on as a one-shot (`FUN_00621e40`, 0x5ac44d) when life
+  and max differ (0x5ac433). Life + low + draw, capped at the max (0x5ac454), is
+  written (`FUN_00627260`, 0x5ac463). It returns CollideKill (0x5ac46d): row 425's 1
+  ends it with no damage. With no unit, or a skill out of the table, it heals nothing
+  and returns 1 (0x5ac39c, 0x5ac3d2). `tools/emu/missmode.py` 5ac350 runs game.exe's.
+- **Hit 55** (`FUN_005acb60`, baal inferno): a player (type 0) only. sHitPar1 1..100
+  (clamped) of stat 8 through `FUN_00483360`, at least 1, all of it when that's as much
+  or more, written with `FUN_00627260` (no floor); returns 2. Not a player: 2 with no
+  drain. A player with no mana, or sHitPar1 under 1: 1 (bugs.md 158).
+
+d2d: hits 1, 31 and 55 (missile_flight.hpp `area_hit`, `leech`, hit 55's drain into
+`Foe::mana_drop`); hit 59's ring and 58's bolt were already there (`hit_spawn`). Hit
+43's heal (`rules::vortex_heal`, the range set from `rules::skill_phys` as the missile
+is made, written by `Fight::vortex_heals` on the player, merc, pet or monster it
+struck; `test_healing_vortex`). Before it the vortex struck as a plain blow and hurt
+the minions it was sent to heal. Not yet: the other slots monster rows use (todo.md).
 
 ## Other `UNIT/Missile.cpp` routines: creation and callback helpers (static trace)
 
@@ -1263,14 +1695,14 @@ Recheck:
 | Address | Observed operation |
 | --- | --- |
 | `FUN_004cc800` | Rejects a null room and a radius smaller than the squared x/y offset, then tests the candidate rectangle against collision using `FUN_0064e260`. |
-| `FUN_004cc870` | Initializes a spawned missile's vertical position from a seed roll and row field `+0x5c`, copies the source missile's animation, sets its animation mode to 0, and chooses a random starting frame. |
+| `FUN_004cc870` | Client do 8's callback (ECX the child, EDX the parent): motion z = rand(child row `+0x5c` CltParam2) − CltParam2 / 2 from the parent's seed (`+0x20`), 0 when CltParam2 < 1 (`FUN_004da1d0(child, 0, 0, z)`); the parent's direction (`FUN_006487f0` → `FUN_006488a0`); `FUN_00649030(path, 0)`; `+0x44` = rand(AnimLen `+0x178`) << 8 from the child's seed. d2d: `game::SparkTrail` (client_sparks.hpp). |
 | `FUN_004cca00` | Computes missile range from row shorts `+0x96/+0x98` and the missile's frame; redirects its path either toward a supplied target or to a target point encoded in missile data, with a 25-cell route limit. |
 | `FUN_004ccb50` | A conditional callback: returns early for invalid row/state, otherwise uses the missile's target to derive a point, runs `FUN_004c5eb0`, and passes that result to `004cca00`; return is 0 only after this action. |
 | `FUN_004ccbe0` | Returns a Boolean eligibility result from the owner, room activity, missile flags, path/target state, and an optional caller-supplied target id. Several early exits return true, so this is not a simple “valid target” predicate. |
 | `FUN_004ccd20` | Creates a record of type 3 for row short `+0x24`, current owner and missile coordinates, sets callback `LAB_004cccc0`, then invokes `FUN_004c71f0`; when the computed quantity is below 1 it obtains an additional value from the skill row. |
 | `FUN_004cce40` | Creates a type-3 record from row short `+0x2c` and skill data, optionally selecting callback `FUN_004e2ed0` when row field `+0x70` is nonzero, then calls `FUN_004c71f0`. |
 | `FUN_004ccf40` | Filters a candidate unit using unit flag bits 2 and 3, an optional state-`0x56` exclusion, the missile's range predicate `FUN_0064a470`, and a final state/owner check. |
-| `FUN_004cd170` | Releases the missile stream, missile data, motion and graphics records; conditionally detaches additional state, releases the path, and clears the path pointer. |
+| `FUN_004cd170` (`missile_record_release`) | Releases the missile stream (`misstream_free`), missile data (`missile_data_free`), motion (`motion_free`) and graphics record (`gfx_record_free`); with the client act pointer `DAT_0x7a0634` set it runs `FUN_00649f50` (path stamp lift) and `FUN_0064c370`, then frees the `+0x2c` path record through the Path.cpp pool wrapper `FUN_00648460` and clears the pointer, returning what the wrapper answered. Type-3 arm of the disposal dispatcher `FUN_00465870` (call at 0x465958). **Verified**: `tools/emu/missile_record_release.py --mutation-check`. |
 | `FUN_004cdd10` | General missile constructor wrapper. It rejects null source units and missing parameters, normalizes the source unit for types other than 0/1, fills a `0x5c`-byte creation record (including source, missile id, coordinates, skill, and flags), then calls `FUN_004cd540`. |
 | `FUN_004ce050` | On a path with flag 8, builds a type-5 creation record at the path endpoint, carrying the missile id, target id and owner; positive row parameters set record flag `0x8000` / flag 8. |
 | `FUN_004ce320` | On a positive frame period, spawns only when elapsed frames are divisible by that period; chooses two seeded offsets inside the row radius, requires a collision-free room position, and creates the row's missile there. |
@@ -1286,10 +1718,10 @@ Recheck:
 
 | Address | Observed operation |
 | --- | --- |
-| `FUN_004cf9b0` | Builds a type-`0x4001` creation record from the owner, skill, missile id, and current path position. It emits each configured row group at successive offsets from two static delta tables, then emits optional row `+0x2e` and `+0x30/+0x32` groups. |
+| `FUN_004cf9b0` | Client hit 18 (meteorcenter, vampiremeteorcenter, royalstrikemeteorcenter; table `0x72a508`), from the centre's subtile, its skill (`FUN_0064a280`) and level (`FUN_0064a210`): cHitPar1 (`+0x6c`) CltHitSubMissile1s (`+0x2c`) at the cross `0x6db0ec` / `0x6db0d8` [i % 5] (flags `0x4001`: `FUN_004cd540` gives a 0x4000 one no light); one CltHitSubMissile2 (`+0x2e`) on it, flags `0x8001` (0x8000: its Range the record's `+0x4c`, here Param3 + (level − 1) × Param4, skill `+0x150` / `+0x154`, 0 below level 1) and light radius 12 (`FUN_004742d0`, EDX 0xc at `0x4cfb93`); cHitPar2 (`+0x70`) CltHitSubMissile3s (`+0x30`) at `0x6db090` / `0x6db048` [i % 18], then cHitPar3 (`+0x74`) CltHitSubMissile4s (`+0x32`) on down those tables, both flags `0xc001` with that Range. d2d: `missiles_update`'s `meteor_hit`, `meteor_centre`, `test_meteor_client`. |
 | `FUN_004d0380` | Creates the row's primary missile at the owner's position; quantity comes from the row or skill calc, with a floor of 5 when the row quantity is zero. It copies the owner's animation and palette to the created unit. |
 | `FUN_004d06f0` | Creates the row's primary missile and optional `FUN_004cef50` group, then calls `FUN_00470390` with event code 2 once or twice depending on its input flag and row short `+0x36`. |
-| `FUN_004d07e0` | Uses the missile seed for a bounded sequence of random offsets around its current path position and creates a type-`0x102` record for each. The count is the missile's current data value; each child receives a seeded data value. |
+| `FUN_004d07e0` | Client hit 33 (mephistoflyingrocksbig, table `0x72a508`): its data `+0x28` (`FUN_0064a730`, the rand(5) do 26 gave it) CltHitSubMissile1s (word `+0x2c`), flags `0x102`, each drawing on its seed (`+0x20`) rand(5) + 1 for record `+0x30`, then x and y rand(2n + 1) − n (both 0: x rand(n) + 1), n = max(cHitPar1 `+0x6c`, 3). d2d: `missiles_update`'s `rock_shards`, `test_mephisto_death`. |
 | `FUN_004d0a80` | Computes a skill-scaled quantity from row fields / skill calc, calls `FUN_004c7700` with that quantity and its quarter, then optionally creates the row's secondary missile at a seeded offset. |
 | `FUN_004d0b90` | Generates a random set of candidate positions within a square around the missile, rejects positions whose collision query is at most 3, creates a type-`0x524` record at accepted points, and then creates children from a fixed 18-offset array when the second count is nonnegative. |
 | `FUN_004d0e00` | Optionally requires a target of unit type 1 and a successful helper check. If row short `+0x2c` is enabled, creates a missile toward the current owner/skill point; then delegates its row quantities and missile ids to `004d0b90`. |
@@ -1322,11 +1754,12 @@ Recheck:
 | `FUN_004d3070` | Removes the missile if its owner is absent; for owner types below 2, an auxiliary predicate can dispatch the generic no-hit handler. Otherwise it applies the unit/missile update and advances the frame. |
 | `FUN_004d3630` | For a valid row and path flag 8, builds a type-`0x21` missile record using row `+0x1e`, target and skill. Optional row fields select the spawned unit id and flags; the new unit inherits precise x/y. Every path then calls the client missile step. |
 | `FUN_004d37f0` | If the room is active and the missile's row flags permit, periodically resolves a nearby candidate with `FUN_006416d0`, applies a movement route when the candidate passes range/state gates, and advances the ordinary missile step. Invalid room/row removes the missile. |
-| `FUN_004d38d0` | When the row timer byte at `+0x135` has elapsed and the missile has path flag 8, creates a type-1 missile toward the current unit/target coordinates, then runs the ordinary missile step. |
+| `FUN_004d38d0` | Client do 8, the lightning rows' (lightningbolt, chainlightning, the sentries', wisps', mephlight; table `0x72a398` + 4 × 8). From age (`FUN_0064a3b0`) InitSteps (`+0x135`) on, with path flag 8 (`FUN_006505c0`: the last step entered a new subtile; the step `FUN_00650150` sets it at `0x65029e` when it crossed one, the move `FUN_00650840` clears it first at `0x650855`, so nothing is laid before the first step), each client frame `FUN_004cd540` makes CltParam1 (`+0x58`, at least 1) type-1 missiles of row CltSubMissile1 (`+0x1e`, lightninghit) at the missile's own x/y (`FUN_0045adf0` / `FUN_0045ae20`), its skill and level, set up by `FUN_004cc870`; then the ordinary step (`FUN_004d30c0`). The column names and offsets are game.exe's Missiles.txt table (`FUN_00661b20`). lightningbolt's CelFile is null: the trail is what shows. d2d: `game::SparkTrail`, `tests/game/test_lightning_sparks.cpp`. |
+| `FUN_004d39c0` | Client do 9 (meteorcenter and its kin): with no skill (`FUN_0064a280`) the missile goes (`FUN_004cd390`). n = calc1 (`+0x138`, `FUN_00646ca0`) held to 1..60; with a light record (`+0x64`) under n (`FUN_00474350`), the radius up one (`FUN_004742d0`) on an age + 1 that 60 / n divides. At age 0 its CltSubMissile1 and, when set, CltSubMissile2 (flags 1, where it stands), each launched at (−CltParam3 × CltParam1, 0, CltParam2 × CltParam1) with velocity (CltParam3, 0, −CltParam2) (`FUN_004da1d0`, `FUN_004da200`; each at least 1): the client's unit tick steps it (`FUN_00480810`) and it lands as CltParam1 frames run out. At age CltParam1 − 2 the sound on it stops (`FUN_004ba790`) and its ProgSound (`+0x34`) plays (`FUN_004b9a00`). Then the step `FUN_004d30c0`. d2d: `missiles_update`'s do 9, `fight/tick.cpp`'s ProgSound, `test_meteor_client`. |
 | `FUN_004d3c40` | Selects a row id, optionally adding a seed-bounded value between row shorts `+0x1e` and `+0x20`; derives a spawn period from row speed/lifetime, emits the periodic child through `004ce320`, applies `004ce420` when successful, then advances the missile step. |
 | `FUN_004d3d30` | Reads row speed/lifetime. At frame 0 it initializes a vertical motion profile with `FUN_00476a80`; each tick advances the ordinary missile step. Invalid row values remove it. |
 | `FUN_004d3e00` | For each positive row threshold at `+0x1e`, `+0x20`, or `+0x22`, checks the corresponding frame at `+0x58`, `+0x5c`, or `+0x60`. At a matching frame it obtains the current path coordinates and calls `FUN_004639d0` and `FUN_004cdb40` with those coordinates, owner and skill; then it advances the ordinary missile step. The created record's semantic id is not identified here. |
-| `FUN_004d3f10` | Computes a seeded row id and skill-calc quantities; when both calculations are positive, creates the periodic child via `004ce320`, applies vertical motion via `004ce420`, and advances. Otherwise it removes the missile. |
+| `FUN_004d3f10` | Client do 13, blizzardcenter's (table `0x72a398` + 4 × 13); the client casts its own centre (Skills.txt Blizzard cltdofunc 28, cltmissilea blizzardcenter), and the server's shards (SubMissile1 blizzard1, no ClientSend) never reach it, so these are all a client sees of the skill. Each frame the row CltSubMissile1 (`+0x1e`), plus rand(CltSubMissile2 − CltSubMissile1 + 1) on the centre's seed (`+0x20`, `0x4d3f76`) when `+0x20` is past it: blizzard1..4. Then with calc1 (`+0x138`, `FUN_00646ca0`) over 0 and calc2 (`+0x13c`) not 0, `FUN_004ce320` (EDX calc1, stack calc2 and the row): calc2 over 0 and the age (`FUN_0064a3b0`) a multiple of it, the seed set to {subtile x + age, 666} (`FUN_00650e40`), x = cell x + (r − 1) − rand(2(r − 1)), then y the same (`0x4ce3c4` / `0x4ce3d3`): −(r − 2)..(r − 1), the server's `FUN_005a9820` offsets mirrored. A subtile blocked to mask 4 (`FUN_0064cb30`) gets none; else `FUN_004cd540` flags 0x2003 there, facing rand(64) on the shard's own client seed (flag 0x2000, `0x4cd9a5`). `FUN_004ce420` gives it z max(CltParam1, CltParam2) and velocity −CltParam2 (`FUN_004da1d0` / `FUN_004da200`), and 120 / 5 = 24 frames of Range. The client's unit tick `FUN_00480810` runs the motion step `FUN_004da350` on a unit before its do (missiles included: case 3 `FUN_004d2c70`; not one with `+0xc4` bit 23 other than the local player), so the shard falls CltParam2 a frame and lands as its Range ends; the draw takes the drawn z the step writes (`FUN_004da0f0` in `FUN_00471620`). d2d: `client_shard`'s motion, `tools/emu/motion_draw.py`. At the end of its frames `FUN_004d30c0` calls `FUN_004d2d70` with no unit and stack 0 (`0x4d33a7`), which runs the client hit (19) and HitSound only for AlwaysExplode (`+0x18c`); blizzard1..4 have none. Invalid row or skill data removes the missile (`FUN_004cd390`). d2d: `rules::client_shard_drop`, `Fight::missile_tick`'s `client_shard`; `tools/emu/client_blizzard.py` runs it (`tests/game/test_client_blizzard.cpp`). |
 | `FUN_004d4040` | Periodically checks the target and range, moves the missile path one signed row `+0x68` step toward the target on each axis, and asks the movement system to recalculate the route before the ordinary missile step. |
 | `FUN_004d4180` | Continues a moving missile while its row-derived lifetime condition holds. It steers toward a valid target on a configured interval; can also spawn a type-5 child on another interval, then performs the standard step. |
 | `FUN_004d43a0` | On an active path, emits a type-`0x21` record for row id `+0x1e`; a seed check selects whether its flags include `0x4000`. Then advances the ordinary missile step. |
@@ -1355,7 +1788,7 @@ Recheck:
 | `FUN_004d59e0` | At a skill-scaled interval, chooses a seeded collision-valid point near the owner, creates the row's primary missile there, and calls `d2d_unit_set_dead_flag` if creation succeeds; optionally creates a second row missile. The decompiler does not expose which object that no-argument helper mutates. |
 | `FUN_004d5ba0` | Calls `FUN_004ced20` on row-period intervals and then performs the ordinary missile step. |
 | `FUN_004d5c10` | Uses two skill calculations to choose count and period; between configured frame limits it makes a seeded child-spawn call to `FUN_004cdc30`, passing the owner, skill and row id, then advances the ordinary step. |
-| `FUN_004d5dd0` | At configured frames creates a type-`0x2001` row missile, then creates the row count of seeded nearby children. At a second configured frame it sets owner flag `0x40000`, creates another missile, and may play a sound. |
+| `FUN_004d5dd0` | Client do 51 (the recycler delays). At age (`FUN_0064a3b0`) CltParam1 (`+0x58`): a 0x2001 of CltSubMissile1 (`+0x1e`, recycler vine) at its spot, then CltParam3 (`+0x60`) more at spot − CltParam4 (`+0x64`) + rand(2 CltParam4 + 1), x then y, on its seed (`+0x20`). At age CltParam2 (`+0x5c`), with its unit (`FUN_004639d0`): that unit's `+0xc8` gains 0x40000 (the corpse hidden), a 0x2000 of CltSubMissile2 (`+0x20`, recycler explosion), and its ProgSound (`+0x34`) on that one when over 0. `tools/emu/recycler_delay.py` (2 000 cases, 5 mutations); d2d: `missiles_update`'s do 51, `Monster::corpse_hide_at`, `test_recycler_vines`. |
 | `FUN_004d5f80` | If path flag 8 is set, creates two type-2 records from missile data and the negated x/y vector, then advances the missile step. |
 | `FUN_004d6080` | Creates a row missile when path flag 8 is set, then calls `FUN_004d37f0` to perform target movement / ordinary missile update. |
 | `FUN_004d6130` | Counts enabled missile ids from three adjacent row fields, selects one with the missile seed, and at/after row threshold `+0x58` creates that child on a cadence stored beside its id; with no enabled ids it calls the generic end handler. |
@@ -1380,7 +1813,41 @@ Recheck:
 | `FUN_004d7400` | Uses a frame-indexed table to emit two kinds of children: id `0x2a` at a seeded offset on one period, and id `0x16c` on another period with height, speed, range and flag `0x80` initialized. |
 | `FUN_004d7710` | Spawns two `004d2190` effects each frame, periodically calls `004d2400`, and at frame `0x19` creates two effects at `+2,+2` from the current path coordinate; then advances the ordinary step. |
 | `FUN_004d7880` | Computes a path endpoint from the current path coordinate, missile height and target-y data, asks the pathing helper to redirect to that endpoint, and advances the standard step. |
-| `FUN_004d7930` | Selects a frame-period row from a static table. On its cadence it creates id `0x272` at seeded offsets and stores its parent id; it also sets missile data based on whether frame is below `0xd2`, emits effects at selected frames `0x145`, `0x177`, `0x1a9`, or `0x1c2`, and may find a room unit of class `0x209` for an additional `004d2520` spawn. |
+| `FUN_004d7930` | Frame callback of the table word `0x72a498`. Without an answer from `FUN_004639d0` it runs the standard step; otherwise the frame of `FUN_0064a380` picks the first of four rows at `0x6db908` (threshold, divisor, flag) below it, or `(0, 64, 0)` at `0x6db938`. A frame dividing by that divisor with the flag set walks the seed pair at `+0x20` (low × `0x6ac690c5` + high) three times, zeroes a `0x5c` scratch and spawns id `0x272` through `FUN_004cd540` at two offsets of `(seed % 40) − 20`, storing the missile id at `+0xc` into the child's data `0x28`. The missile's own data `0x28` becomes 2 below frame `0xd2` and 1 at or above; frames `0x145`, `0x177`, `0x1a9` and `0x1c2` spawn ids `0x27a`, `0x279`, `0x278` and `0x277` through `FUN_004cdb40` at the path x and y (types 2, 4 and 5 read the path words directly; the other types call the getters `006488c0` and `00648900` when the missile has a path and take 0 for both coordinates when it has none, as for the type-3 case at frame `0x1c2`), frame `0x1c2` adding one to both. With a target, `FUN_00620bb0` and `FUN_0065a620` look up a class `0x209` room unit and `FUN_004d2520` spawns at `(seed % 10) − 5` plus that unit's path x. `tools/emu/missile_period_spawn.py` (run 2026-12-14: `cd tools/emu && .venv/bin/python missile_period_spawn.py --exe <game.exe> --mutation-check` → 35 mutations caught). |
 | `FUN_004d7fc0` | Keeps the missile only while its z lies between negative missile height and target-y; otherwise calls the missile remove helper. |
 | `FUN_004d8000` | During the first `0x6e` frames emits type-1 id-`0x255` children at the current point plus `(2,2)`, with count 8 before frame `0x32`, 5 through frame `0x4f`, and 1 thereafter. At frame 5 it calls `FUN_00476a80(4000,3000)`; every seventh frame calls `004d2990` for two additional effects. |
-| `FUN_004d8400` | On every other frame, computes a point by combining path coordinates, missile height and target-y, redirects the route to it, then advances the standard step. |
+| `FUN_004d8400` | Client do 60 (Hurricane's debris). On an even frame of its age (`FUN_0064a3b0`), re-aims its path (`FUN_00648ad0`, `FUN_00649970`) at its subtile plus (y − data `+0x2c`, data `+0x28` − x): a quarter turn round the centre `FUN_004f1a30` stored, so it circles; then the standard step (`FUN_004d30c0`). d2d: `missiles_update`'s `circle` (missile_flight.hpp), `test_hurricane_debris`. |
+
+## Redemption aura pulse — FUN_005d0e90 / FUN_005d0d70 / FUN_006456d0
+
+- **`FUN_005d0e90`** (`srvdofunc` 82): applies the `redemption` aura state on the caster (`FUN_0056b740`), then checks `FUN_0061ab00(FUN_00620bb0(caster))` (`0x5d0fd2..0x5d0fe0`): in town it returns 1 without walking or stepping `caster->seed`. Out of town it evaluates `aurarangecalc` (`+0x64`) and calls `FUN_0056b7e0` with `skill->aurafilter` (`+0x50`, Redemption = `4354 = 0x1102`: `kCorpses | kNotInTown | kMonsters`; `0` defaults to `0x583`), callback `FUN_005d0d70`, and **`check_no_aura = 1`** (`0x5d1004`), so monsters with MonStats `noAura` (`FUN_00457490(class, 0x1b)`) and any walk with `radius <= 0` (`0x56b80d`) are skipped before the callback runs.
+- **`FUN_005d0d70`** -> **`FUN_006456d0`**: checks `type == 1`, `mode == 0xC` (`DD`), `FUN_0063a770 == 0` (not already redeemed/used/shattered), and `FUN_004638a0(class, 7) != 0` (MonStats2 `corpseSel`). Only corpses passing all checks roll `FUN_0045c390(caster->seed, 100) < calc1`; on success restores `calc2 << 8` life and `calc3 << 8` mana (clamped to max), sets state `0x63` (`redeemed`), and clears unit flags `0x6`.
+
+Oracle: `tools/emu/redemption.py` (`PASS 12/12`, `MUTATION PASS 5/5`, frozen into `tests/redemption_cases.inc`).
+d2d: `Fight::aura_pulse` (`components/game/fight/missiles.cpp`), verified by `tests/game/test_redemption_pulse.cpp` and `tests/game/test_redemption.cpp`.
+
+## Enemy aura & Holy Freeze pulse — FUN_005cf3a0 / FUN_005cf2a0 / FUN_005d0920 / FUN_005d07c0
+
+- **`FUN_005cf3a0`** (`srvdofunc` 66: Holy Fire, Holy Shock, Sanctuary) and **`FUN_005d0920`** (`srvdofunc` 81: Holy Freeze): after updating the caster's aura state (`FUN_0056b740`), both check `FUN_0061ab00(FUN_00620bb0(caster))` (`0x5cf4fa..0x5cf508`, `0x5d0a80..0x5d0a8e`). In town they return `1` immediately before `FUN_0056e0c0` rolls `caster->seed`, before `FUN_0056b7e0` walks, and before touching `nomanaregen` (`0x55`) or mana cost.
+- **`FUN_005d07c0`** (Holy Freeze callback): reads `MonStats.coldeffect[game->difficulty]` (`+0x168 + diff`) as a signed byte (`0x5d0811..0x5d081d`) and returns `0` immediately when `>= 0` (no slow, no pulse damage, and no shatter roll — `monster->seed` stays untouched). On chillable targets (`coldeffect < 0`) it applies the copied damage record through `FUN_0057c6c0` / `FUN_0057cee0` and then rolls `monster->seed.next() % 100 < 20` to set or clear state `0x6b` (`shatter`).
+- Both callbacks route damage through `FUN_0057c6c0` (hostility check `0x57c6d5` rejects non-enemies even when `aurafilter == 0 -> 0x583`).
+
+Oracle: `tools/emu/enemy_aura_pulse.py` (`PASS 12/12`, `MUTATION PASS 5/5`, frozen into `tests/enemy_aura_pulse_cases.inc`).
+d2d: `Fight::enemy_pulse` / `Fight::aura_pulse` (`components/game/fight/missiles.cpp`), verified by `tests/game/test_enemy_aura_pulse.cpp` and `tests/game/test_aura_pulse_radius.cpp`.
+
+## Fist of the Heavens hit — FUN_005add20 / FUN_005adcd0 / FUN_005ab630
+
+Server do 80 attaches the overlay to the selected unit. For a hostile
+player the delay missile stores type 0 and the player ID. Hit 22 resolves
+that ID again for lightning damage even if the player moved. The bolt
+search stays at the original impact position. Hostile players in range
+qualify, and the undead restriction applies to monsters. See
+`tools/emu/foh_player.py` and `tests/game/test_foh_overlay.cpp`.
+
+- **`FUN_005add20`** (server hit slot `22`, `fistoftheheavensdelay`): returns `1` immediately with no damage and no sub-missiles when `HitSubMissile1 < 0` (`0x5add6b`), when `FUN_00552fd0` finds no owner (`0x5add79`), or when `FUN_00552f60` finds no target unit for the missile's stored target `(type, id)` (`0x5addd2..0x5adde9`).
+- Applies lightning damage **only** to that single target unit via `FUN_005a89a0` + `FUN_005adcd0` (`0x5ade6c..0x5ade8d`) — not an area blast.
+- Evaluates `radius = sHitPar1 > 0 ? sHitPar1 : max(aurarange, 1)` (`0x5ade0d..0x5ade3b`) and `max_bolts = sHitPar2 > 0 ? sHitPar2 : max(calc4, 1)` (`0x5ade3b..0x5ade6c`; 1.14d FoH `calc4 = ln12 = 6 + (lvl - 1)`), then calls `FUN_0056b7e0(game, owner, missile_x, missile_y, radius, filter, FUN_005ab630, &ctx, check_no_aura=0)` (`0x5ade92..0x5adeea`) centered on the **missile's** subtile (`0x5addf9..0x5ade0a`) with `filter = skill->aurafilter != 0 ? skill->aurafilter : 0xa683` (1.14d FoH: `42375 = 0xa587` = `kPlayers | kMonsters | kUndead | kUnitFlag4 | kNotInTown | kUnitFlag8 | kSkipTownRooms | kEnemies`, no `kClearLine`).
+- **`FUN_005ab630`** stops once `count >= max_bolts` (`0x5ab63d..0x5ab654`) and spawns `HitSubMissile1` (`fistoftheheavensbolt`) with `flags = 0x20` from the missile aimed at each walked unit.
+
+Oracle: `tools/emu/fist_of_heavens.py` (`PASS 15/15`, `MUTATION PASS 10/10`, frozen into `tests/fist_of_heavens_cases.inc`).
+d2d: `Fight::burst` case 22 (`components/game/fight/missiles.cpp`), verified by `tests/game/test_fist_of_heavens.cpp`.

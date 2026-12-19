@@ -11,7 +11,7 @@
 #include "handheld_hud.hpp"
 #include <gamedata/gamedata.hpp>
 #include "handheld_prof.hpp"
-#include "tile_blit.hpp"
+#include "render/tile_blit.hpp"
 
 #include <log.hpp>
 

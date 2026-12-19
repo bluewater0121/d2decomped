@@ -58,6 +58,21 @@ including an out-of-range and a negative value (42 getter calls). The
 invalid-index path is read from the instructions, not run by this oracle.
 The corresponding d2d bounds are `rules::falloff_range` in `sound_mix.hpp`.
 
+### Row and field getters (`FUN_00481860`, `FUN_00481890`)
+
+`d2d_sound_row` (0x481860) returns the record pointer
+`DAT_007bc9a0 + id * 0x8e`, or 0 when `id < 0`, `id >= DAT_007bc9a4` or the
+table is absent. Its sibling `FUN_00481890` runs the same bounds checks and
+returns the dword at record +0x60 — the group's first row from the loader
+fields above. Its out-of-range path zeroes ECX and reads absolute address
+0x60, so an invalid index or absent table leads to a null dereference rather
+than a 0 result; only the pointer getter returns 0 for those cases.
+`tools/emu/sound_group_first_row.py` maps the low page and plants a sentinel
+dword at 0x60 so that read runs on synthetic rows in both branches, including
+negative indices through the signed jump. The port keeps each group's first
+row at record +0x60 as the loader sets it (`gamedata_load.cpp`), so this
+getter's valid-index value matches a field the port already stores.
+
 ### Group reference counts (`FUN_004822b0`, `FUN_00482370`)
 
 `FUN_004822b0` takes the sound id in ECX and an adjustment in EDX. For a
@@ -188,6 +203,19 @@ it every pass of its message loop, whose `Sleep(10)` is skipped while
 the window is active, so the menu's duck (20 steps of 5) runs out in 20
 passes, a few ms on a fast machine.
 
+`FUN_00482b40` (`sound_load_sweep`) is the tick's load pass: at most once
+per 25 ticks (tick 0 skips the interval check), it walks the Sounds.txt
+rows 1 through 2933 (stride 0x8e off `DAT_007bc9a0`), starts a load with
+`FUN_00482970(id, 1)` for a state-0 row (+0x86) with a size (+0x8a) or a
+cached sample (+0x4c) while the pending count `DAT_007bc9c8` is under 15
+and 250 ticks passed since the last eviction `DAT_007bc9c4` (both limits
+apply only when the tick is nonzero: at tick 0 the oracle's branch skips
+both), and runs the
+completion step `FUN_00481720` for a state-1 row whose async request
+(row +0x82) reports done through `FUN_0040a7f0`; the tick it ran at lands
+in `DAT_007bc9c0`. `tools/emu/sound_load_sweep.py` verifies that pass
+against the disassembly.
+
 Both are applied in `FUN_004dfc20`, on the instance's 0..255 volume
 (+0x1c), in this order, each a whole percent with the product truncated
 (`* 0x51eb851f, sar 5`): Music Vol rows x music / 100 (0x4dfc84), every
@@ -216,6 +244,45 @@ unit it plays on (`unit_key` in game/cues.hpp: the hero, a monster, an
 object or a missile). Compound joins the playing instance and adds the
 unit to its list (`Channel::merged`).
 
+## 3D sound: the mixer, the slots and the bias
+
+"Sound Mixer" (`DAT_008817ac`, registry, kept when under 3; `FUN_00514b60`)
+is 0 2D, 1 3D, 2 3D with EAX. The game menu's 3D Sound row (0x4e00d0) asks
+for 1 from 0, else 0; its EAX row (0x4e0140) 2 from 1, else 1. Each goes
+through `FUN_004e0000`, which refuses 1 without a 3D provider (0x88176c) and
+2 without EAX (0x881770), then frees the slots and makes them again
+(`FUN_004dfaa0`): 16 slots, the first 4 of kind 1 (stereo), the rest of kind
+0, 2 or 6 by the mixer. `FUN_004e01b0` puts a row whose Stereo (+0x50) is set
+in a kind-1 slot, any other in the mixer's kind (0x4e025d..0x4e0285).
+
+In `FUN_004dfc20`, after the ducks, with the sound on and the mixer 1 or 2
+(`FUN_004df980`), the Positional Bias (`DAT_008817b8`, 0..100, 50 by default;
+the 3D Bias slider, 0x47ce70: `FUN_0047cd00` over 0..100) gives
+step = (2 bias - 100) / 3. A step above 0 scales every slot by
+(255 - step x 255 / 50) / 255; one below 0 scales the 3D slots (kind & 2) by
+(step x 255 / 50 + 255) / 255, each in C's truncating integer steps
+(0x4dfd39..0x4dfe06; `tools/emu/sound_bias.py`). The near / far fade (from
+0x4dfeb5) then runs on every slot; only a kind-0 slot takes `FUN_00516830`'s
+distance level and `FUN_00515890`'s pan. A kind-2 slot gets
+`d2d_sample_set_position` (`FUN_00515950`: the 3D buffer's SetPosition, vtable
++0x4c) at the instance's x, y, z x 0.003125, 320 client pixels a unit. The
+sample's 3D buffer is the IDirectSound3DBuffer (IID 279AFA86-4981-11CE-A521-
+0020AF0BE560 at 0x6de3d0) that `FUN_005153c0`'s QueryInterface keeps at sample
++0xc; `FUN_00516140`, as a sample starts, calls its SetMaxDistance (+0x40)
+with 100.0 (0x6deb10) and SetMinDistance (+0x44) with 2.0 (0x6deb0c), apply
+0 (immediate). Nothing calls its SetMode (the 0x48 / 0x50 calls in the module
+are the plain buffer's Stop and Restore), and nothing asks the primary buffer
+(0x881748: SetFormat, GetCaps, Play, Release only) for an
+IDirectSound3DListener, so the listener keeps DirectSound's own: the origin,
+facing +z, up +y, rolloff 1. The 3D Bias row takes input only with a 3D mixer
+on (0x47ce50: `FUN_004df980`). Re-check: `tools/ghidra/fn.py 00516140`, the
+IID and both floats read with tools/emu (`emu.Emu().read`).
+
+d2d: OpenAL is the provider, without EAX: `Audio::sound_mixer` 0 or 1 and
+`positional_bias` (d2d.cfg `sound_mixer`, `positional_bias`); a 3D slot is
+one mono source at that position with OpenAL's inverse-distance-clamped model
+at reference 2, max 100 and rolloff 1, as the buffer and listener above.
+
 ## Level music and ambience
 
 Levels.txt `SoundEnv` → SoundEnviron.txt row (`Index`):
@@ -233,6 +300,13 @@ mode is on (`DAT_00881798`, set by `FUN_005148f0` from the frontend
 screens) and nothing is playing, `FUN_00514990` plays a random
 not-yet-played track of an 8-track list. Once all 8 have played,
 `FUN_00514860` clears the played flags.
+
+`FUN_005148f0(1)` with the playlist off clears the flags too and sets
+`DAT_0088179c`. The next pick then takes track 0 (`0x514a21`: `ESI` 0
+into `FUN_00514710`), not a random one, and clears `DAT_0088179c`. So
+each time the menus come up, at launch or back from a game, they start on
+introedit (LoD) / common\options (classic). d2d:
+`frontend_track` (apps/d2d/frontend/title_rules.hpp).
 
 The list depends on the launch config's expansion flag (`FUN_00514530`
 → `DAT_00881790`):
@@ -259,7 +333,7 @@ See npc-talk.md: string → sound table at `0x72b0e0` (`FUN_004e0650`).
 SoundEnviron.txt's record is 0x58 bytes (`FUN_00481920`): +0 Song, +4 / +8
 Day / Night Ambience, +0xc / +0x10 Day / Night Event, +0x14 Event Delay,
 +0x18 Indoors. Day is time-of-day phases 1..3 (`FUN_0061c220` returns the
-phase index), 0° to 180°; else night. d2d plays both (town.hpp).
+phase index), 0° to 180°; else night. d2d plays both (session.hpp).
 
 In sound ticks (25 Hz), with the client's rng (`FUN_004e40a0`;
 `spread(n)` = rand(2n+1) − n, `range(lo, hi)` = rand(hi−lo+1) + lo):
@@ -280,7 +354,7 @@ Sounds.txt Block past the play position: [0, Block 1) → Block 1, [1, 2) →
 22050 Hz, blocks 3457024 and 6755328 = 157 s and 306 s). The song starts
 there next time (`FUN_004b9a00`'s offset).
 
-d2d: town.hpp plays the events (pan = x / 750), audio.hpp keeps
+d2d: session.hpp plays the events (pan = x / 750), audio.hpp keeps
 `song_resume` and seeks with AL_SAMPLE_OFFSET.
 
 Screen shake uses its own unplaced quake loop and instance-volume envelope;

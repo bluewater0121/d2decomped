@@ -3,7 +3,14 @@
 // Store rules over hand-made tables: prices, buy/sell gold, placement, stock.
 #include <d2s.hpp>
 #include <d2s_items.hpp>
+#include <drink.hpp>
+#include <hire.hpp>
+#include <item_gen.hpp>
+#include <item_price.hpp>
+#include <points.hpp>
 #include <rules.hpp>
+#include <vendor.hpp>
+#include <wear.hpp>
 
 #include <algorithm>
 #include <array>
@@ -403,6 +410,22 @@ int main() try {
         held = item("jav"); held->quantity = 5; held->quality = 3;
         assert(equip(cursor_tables, thrower, held, 4, sorc) && held && held->quality == 2);   // superior isn't normal: swapped, not stacked
     }
+    {   // FUN_006233a0: an item put on first keeps the weapon wielded then (the player's +0x90).
+        std::vector<Item> hands;
+        int kept = 0;
+        held = item("ssd"); held->id = 7;
+        assert(equip(cursor_tables, hands, held, 4, sorc, -1, 0, 0, &kept) && kept == 0);               // code 1, none wielded: as it was
+        held = item("jav"); held->id = 8; held->quantity = 10; held->durability = 20; held->max_durability = 20;
+        assert(equip(cursor_tables, hands, held, 4, sorc, -1, 0, 0, &kept) && kept == 7 && held->id == 7);   // code 5 (FUN_00560f00): the sword
+        held = item("jav"); held->id = 9; held->quantity = 5; held->durability = 20; held->max_durability = 20;
+        kept = 0;
+        assert(equip(cursor_tables, hands, held, 4, sorc, -1, 0, 0, &kept) && !held && kept == 0);       // code 6, a stack joined: nothing kept
+        held = item("buc"); held->id = 10;
+        assert(equip(cursor_tables, hands, held, 5, sorc, -1, 0, 0, &kept) && kept == 8);                // code 1 (FUN_005606b0): the javelins
+        held = item("2ax"); held->id = 11;
+        kept = 0;
+        assert(!equip(cursor_tables, hands, held, 4, sorc, -1, 0, 0, &kept) && kept == 0);               // code 7 with no room: refused, nothing kept
+    }
     {   // The wielded weapon (inventory +0x1c, weapon-switch.md): one goes in
         // (FUN_0063d1d0) when none is wielded; one comes off (FUN_0063d2b0)
         // and the other hand's usable item takes it.
@@ -441,8 +464,13 @@ int main() try {
         std::vector<Item> loaded = { item("ssd"), item("jav") };
         loaded[0].location = loaded[1].location = d2d::d2s::item_location::kEquipped;
         loaded[0].slot = 5; loaded[1].slot = 4;
-        wield_settle(cursor_tables, loaded);
+        assert(wield_settle(cursor_tables, loaded) == 0);   // the javelin went in with the sword wielded (FUN_005606b0 -> FUN_006233a0)
         assert(wielded_weapon(cursor_tables, loaded) == &loaded[0] && !loaded[1].wielded);
+        loaded[0].slot = 12;                                // the switch's (0xb / 0xc): not wielded, keeps nothing
+        assert(wield_settle(cursor_tables, loaded) == -1 && wielded_weapon(cursor_tables, loaded) == &loaded[1]);
+        loaded[0].slot = 5;
+        std::swap(loaded[0], loaded[1]);                    // the javelin first: kept when the sword goes in
+        assert(wield_settle(cursor_tables, loaded) == 0 && wielded_weapon(cursor_tables, loaded) == &loaded[0]);
         // A shield takes the mark from a sword coming off (FUN_0063d2b0: any
         // usable item), but isn't a wielded weapon (FUN_0063bef0: weap only).
         std::vector<Item> guard;
@@ -656,6 +684,7 @@ int main() try {
     assert(is_healer(148) && is_healer(176) && !is_healer(154));          // Akara and Atma yes, Charsi no
 
     // Skills: character level, prerequisites, max level, points.
+    constexpr std::array<int, 4> kNoReq{};
     Tables skill_tables;
     skill_tables.class_skills[0] = { { .name = "a", .req_level = 1 }, { .name = "b", .req_level = 6, .req = { 0, -1, -1 } },
                           { .name = "c", .req_level = 1, .max_level = 1 } };
@@ -663,13 +692,24 @@ int main() try {
     d2d::d2s::Stats skill_stats;
     skill_stats.values[d2d::d2s::kLevel] = 6;
     skill_stats.values[d2d::d2s::kSkillPts] = 3;
-    assert(!can_learn(skill_tables, 0, 1, levels, 6));                                     // needs skill 0 first
-    assert(learn_skill(skill_tables, 0, 0, levels, skill_stats) && levels[0] == 1 && skill_stats.get(d2d::d2s::kSkillPts) == 2);
-    assert(!can_learn(skill_tables, 0, 1, levels, 5) && can_learn(skill_tables, 0, 1, levels, 6));       // level 6 needed
-    assert(learn_skill(skill_tables, 0, 2, levels, skill_stats) && !learn_skill(skill_tables, 0, 2, levels, skill_stats));  // max level 1
-    assert(learn_skill(skill_tables, 0, 1, levels, skill_stats) && skill_stats.get(d2d::d2s::kSkillPts) == 0);
-    assert(!learn_skill(skill_tables, 0, 0, levels, skill_stats));                                  // out of points
-    assert(!can_learn(skill_tables, 7, 0, levels, 99) && !can_learn(skill_tables, 0, 29, levels, 99));   // no such class / skill
+    assert(!can_learn(skill_tables, 0, 1, levels, 6, kNoReq));                                     // needs skill 0 first
+    assert(learn_skill(skill_tables, 0, 0, levels, skill_stats, kNoReq) && levels[0] == 1 && skill_stats.get(d2d::d2s::kSkillPts) == 2);
+    assert(!can_learn(skill_tables, 0, 1, levels, 5, kNoReq) && can_learn(skill_tables, 0, 1, levels, 6, kNoReq));       // level 6 needed
+    assert(learn_skill(skill_tables, 0, 2, levels, skill_stats, kNoReq) && !learn_skill(skill_tables, 0, 2, levels, skill_stats, kNoReq));  // max level 1
+    assert(learn_skill(skill_tables, 0, 1, levels, skill_stats, kNoReq) && skill_stats.get(d2d::d2s::kSkillPts) == 0);
+    assert(!learn_skill(skill_tables, 0, 0, levels, skill_stats, kNoReq));                                  // out of points
+    assert(!can_learn(skill_tables, 7, 0, levels, 99, kNoReq) && !can_learn(skill_tables, 0, 29, levels, 99, kNoReq));   // no such class / skill
+    // FUN_00644920: a row without InGame never; strength, energy, dexterity, vitality (stats 0..3, whole) at
+    // reqstr / reqint / reqdex / reqvit.
+    skill_tables.class_skills[1] = { { .name = "d", .in_game = false }, { .name = "e", .req_stat = { 30, 20, 25, 40 } } };
+    std::array<std::uint8_t, 30> fresh{};
+    assert(!can_learn(skill_tables, 1, 0, fresh, 99, kNoReq));
+    assert(can_learn(skill_tables, 1, 1, fresh, 1, { 30, 20, 25, 40 }));
+    for (std::size_t stat = 0; stat < 4; ++stat) {
+        std::array<int, 4> short_one{ 30, 20, 25, 40 };
+        --short_one[stat];
+        assert(!can_learn(skill_tables, 1, 1, fresh, 1, short_one));
+    }
 
     // Item generation.
     Tables gamble_tables = std::move(cursor_tables);                                                          // the cursor tables' types
@@ -694,6 +734,8 @@ int main() try {
                          .itypes = { "helm" }, .mods = { { "res-all", "", 10, 10 } } } };
     gamble_tables.uniques = { { .code = "cap", .level = 1, .mods = { { "skilltab", "4", 2, 2 }, { "hit-skill", "Frost Nova", 10, 3 } } } };
     gamble_tables.rare_prefixes = 10; gamble_tables.rare_suffixes = 10;
+    gamble_tables.rare_prefix_names = { { .itypes = { "helm" } } };   // a rare's names (FUN_005c1ab0)
+    gamble_tables.rare_suffix_names = { { .itypes = { "helm" } } };
     Rng roll{ 7 };
 
     assert(affix_level(10, 1, 0) == 10 && affix_level(99, 60, 0) == 99 && affix_level(80, 60, 0) == 61);
@@ -713,12 +755,30 @@ int main() try {
     const auto rare = generate_item(gamble_tables, "cap", 10, 6, roll);
     int pre = 0, suf = 0;
     for (int j = 0; j < 6; ++j) (j % 2 ? suf : pre) += rare.affixes[std::size_t(j)] != 0;
-    assert(rare.quality == 6 && pre == 1 && suf == 1 && rare.rare1 >= 156 && rare.rare2 >= 1);   // one per group
+    assert(rare.quality == 6 && pre == 1 && suf == 1 && rare.rare1 == 2 && rare.rare2 == 1);   // one per group
     const auto uni = generate_item(gamble_tables, "cap", 10, 7, roll);
     assert(uni.quality == 7 && uni.unique_id == 0 && uni.props.size() == 2);
     assert(uni.props[0].stat == 188 && uni.props[0].param == (1 << 3 | 1) && uni.props[0].value == 2);   // sorc tab 1
     assert(uni.props[1].stat == 198 && uni.props[1].param == (3 | 44 << 6) && uni.props[1].value == 10);
-    assert(generate_item(gamble_tables, "cap", 10, 5, roll).quality == 6);              // no set cap: rare instead
+    assert(generate_item(gamble_tables, "cap", 10, 5, roll).quality == 4);              // no set cap: remade magic (FUN_00557380)
+    {   // A forced row (struct +0x40, row + 1) that fits wins with no draw (FUN_005566b0); one that doesn't fit rolls.
+        Tables two = gamble_tables;
+        two.uniques.push_back({ .code = "cap", .level = 1, .rarity = 1000 });
+        two.uniques.push_back({ .code = "rin", .level = 1 });
+        Rng forced{ 9 }, still{ 9 };
+        const auto made = generate_item(two, "cap", 10, 7, forced, nullptr, nullptr, false, 0, 1);
+        const auto same = generate_item(two, "cap", 10, 7, still, nullptr, nullptr, false, 0, 1);
+        assert(made.unique_id == 0 && same.unique_id == 0 && forced.low == still.low);
+        Rng plain{ 9 }, picked{ 9 };
+        const auto unforced = generate_item(two, "cap", 10, 7, plain);
+        const auto off_code = generate_item(two, "cap", 10, 7, picked, nullptr, nullptr, false, 0, 3);   // row 2 is a ring's: no fit
+        assert(unforced.unique_id == off_code.unique_id && plain.low == picked.low);
+        Rng drawn{ 9 }, skipped{ 9 };
+        (void)generate_item(gamble_tables, "cap", 10, 7, drawn);              // its one cap row, rand(1) drawn
+        (void)skipped.next();
+        (void)generate_item(two, "cap", 10, 7, skipped, nullptr, nullptr, false, 0, 1);
+        assert(drawn.low == skipped.low);                                     // the same mods after one step less
+    }
     const auto rare_cap = generate_item(gamble_tables, "cap", 10, 6, roll);
     for (const auto& prop : rare_cap.props) if (prop.stat == 43) assert(prop.value == 10); // res-all: func 3 repeats the value
     {   // apply_mod: min == max draws nothing; charges (FUN_0065f6a0) at a level off ilvl and reqlevel
@@ -814,12 +874,12 @@ int main() try {
     // none at or over its owner's level or at 98.
     assert(merc_kill_exp(1000, 300, false, 10, 20) == 1000 + 300 * 86 / 256 * 2 && merc_kill_exp(1000, 300, true, 10, 20) == 1600);
     assert(merc_kill_exp(1000, 300, true, 20, 20) == 1000 && merc_kill_exp(1000, 300, true, 98, 99) == 1000 && merc_kill_exp(1000, 2, false, 10, 20) == 1000);
-    assert(!resurrect_merc(5, merc_header, wallet2));                                  // alive
+    assert(resurrect_merc(5, merc_header, wallet2) == Trade::refused);                // alive
     merc_header.merc_dead = true;
     wallet2.values[kGold] = 100; wallet2.values[kGoldBank] = 100;
-    assert(resurrect_merc(5, merc_header, wallet2) && !merc_header.merc_dead && wallet2.get(kGold) == 0 && wallet2.get(kGoldBank) == 20);
+    assert(resurrect_merc(5, merc_header, wallet2) == Trade::hireling && !merc_header.merc_dead && wallet2.get(kGold) == 0 && wallet2.get(kGoldBank) == 20);
     merc_header.merc_dead = true;
-    assert(!resurrect_merc(5, merc_header, wallet2) && merc_header.merc_dead);       // 20 < 180
+    assert(resurrect_merc(5, merc_header, wallet2) == Trade::no_gold && merc_header.merc_dead);   // 20 < 180
 
     // Identify (FUN_0062a530): inventory, cube and worn items; not the stash or the belt.
     std::vector<Item> unid = { stored("cap", 1, 0, 0), stored("cap", 5, 0, 0), item("cap"), stored("cap", 4, 0, 0), item("hp1") };

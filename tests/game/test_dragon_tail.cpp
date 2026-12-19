@@ -5,12 +5,14 @@
 // Fallen (no fire resistance in normal). Needs the game data.
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
 #include <d2s_items.hpp>
 #include <fight.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <level_ids.hpp>
 #include <rules.hpp>
 #include <world.hpp>
 
@@ -47,6 +49,9 @@ int main() try {
     character.panel = panel_stats(*data, character.header, character.items, character.stats);
     World world(&*data, -1, -1);
     world.enter(character);
+    // FUN_005d7180 -> FUN_0056bad0 uses default aurafilter 0x8583 (kNotInTown): test outdoors in Blood Moor.
+    world.level = data->level(d2d::rules::level_ids::kBloodMoor);
+    world.fight.enter(world.level);
     const auto row = data->skills.by_name.find("Dragon Tail");
     assert(row != data->skills.by_name.end());
     const auto& skill = *data->skills.get(row->second);

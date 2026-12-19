@@ -4,14 +4,16 @@
 // in an expansion game: FUN_005a4f20 on stat 0x64, table 0x6e21f4 =
 // 0, 0, 8, 16 .. 56, then n x 8 - 16, in 128ths of each value).
 
-#include <ai.hpp>
+#include <ai/units.hpp>
 #include <monsters.hpp>
 
 #include <cassert>
+#include <cstdio>
+#include <exception>
 
 using namespace d2d::game;
 
-int main() {
+int main() try {
     assert(d2d::rules::player_swing_128ths(1) == 0 && d2d::rules::player_swing_128ths(2) == 8 && d2d::rules::player_swing_128ths(8) == 56);
     assert(d2d::rules::player_swing_128ths(9) == 56 && d2d::rules::player_swing_128ths(10) == 64);
     Monster monster;
@@ -26,4 +28,7 @@ int main() {
     monster.difficulty = 2; monster.align = 2;
     assert(monster.swing_stats().a1_min == 100);                // a player's side: none
     return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "test_swing_players: %s\n", error.what());
+    return 1;
 }

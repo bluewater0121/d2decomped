@@ -3,8 +3,8 @@
 // test-includes: apps/d2d
 // Issue #144: panel assignments survive a reload; Use works in inventory
 // and shops through the right-click path (FUN_004917c0 / FUN_00487740).
-#include "gamepad_map.hpp"
-#include "skillpad.hpp"
+#include "input/gamepad_map.hpp"
+#include "skills/pad.hpp"
 
 #include <cassert>
 #include <cstddef>
@@ -17,8 +17,8 @@
  */
 int main() try {
     using namespace d2d::client;
-    const auto config = pad::skill_buttons_config({});
-    assert(pad::clashes(config.bindings, true).empty());
+    const pad::Config config;
+    assert(pad::clashes(config.bindings).empty());
     for (const auto context : { pad::Context::Panel, pad::Context::Shop }) {
         pad::Mapper mapper{ config };
         pad::Sample sample;

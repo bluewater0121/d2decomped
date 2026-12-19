@@ -6,7 +6,7 @@
 // FUN_005ada80), and the player's stats do not stand in for the merc's.
 // No game data: the row, the skill and the gear are typed in.
 
-#include <ai.hpp>
+#include <ai/units.hpp>
 #include <cues.hpp>
 #include <d2s_items.hpp>
 #include <fight.hpp>
@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <exception>
 #include <utility>
+#include <vector>
 
 using namespace d2d::game;
 
@@ -92,6 +93,27 @@ int main() try {
     assert(bare.pierce == 0);                                           // chance 0: FUN_0059f940 sets nothing
     bare.pierce = 2;
     assert(fight.skill_missile_hits(bare, 0, 7000) && bare.pierce == 2);   // the player's stats don't arm a merc's missile
+
+    // Given to the client (FUN_00571f90): stat 0x148 starts over at its subtile x + y.
+    hero.merc = Monster{};
+    hero.merc->unit.x = 3.1f;
+    hero.merc->unit.y = 4.5f;
+    fight.merc_joins();
+    assert(hero.merc_pierce_idx == 15 + 22 && hero.merc_given == std::vector<int>{ 0 });
+    // Another player coming near is given it too: x + y again; one still near isn't given twice.
+    Fight::Hero other;
+    other.id = 2;
+    other.player.x = 100.f; other.player.y = 100.f;
+    fight.heroes = { &hero, &other };
+    hero.merc_pierce_idx = 50;
+    fight.merc_gives();
+    assert(hero.merc_pierce_idx == 50);                                 // far off: not given
+    hero.merc->unit.x = 90.5f; hero.merc->unit.y = 95.5f;              // now near the other, far from the owner
+    fight.merc_gives();
+    assert(hero.merc_pierce_idx == 452 + 477 && std::ranges::contains(hero.merc_given, 2) && !std::ranges::contains(hero.merc_given, 0));
+    hero.merc_pierce_idx = 7;
+    fight.merc_gives();
+    assert(hero.merc_pierce_idx == 7);
 
     std::puts("OK: a merc's Pierce charges are its gear's and its stat 0x148");
     return 0;

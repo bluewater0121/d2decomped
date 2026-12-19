@@ -9,10 +9,47 @@ one touches no shared file. No fixtures, no
 framework — a `main()` that returns 0 on success, checking with plain
 `assert` (CMakeLists.txt keeps NDEBUG off for this directory, so asserts
 stay on in Release builds); nothing fancier is warranted yet.
-`main` is `int main() try { ... } catch (const std::exception& error)`
-(tests/.clang-tidy checks it). A `mon_think` test points the `ThinkIn`
-scratch with `ThinkScratch` (think_scratch.hpp), or a checker reads a
-null write in another AI.
+A `mon_think` test points the `ThinkIn` scratch with `ThinkScratch`
+(think_scratch.hpp), or a checker reads a null write in another AI.
+
+## Moves, a caught main, bounded input
+
+Coverity Scan reads the tests on main too, and most of what it finds in
+tests is one of these rules broken (`tools/coverity.py history` counts
+them). Zero copies is the aim:
+
+- **Build it where it lives, or move it there.** A fixture goes in built
+  in place, `auto& rotter = world.fight.monsters.emplace_back();` and then
+  its fields, or, filled as a local, by move on its last use:
+  `push_back(std::move(rotter))`, `std::vector<Missile> missiles{ std::move(shot) };`,
+  `data.builder = std::move(builder);`. Not a copy of a local that's never
+  read again (presubmit's `last-use-copy` warns on one). A reference from
+  `emplace_back` dangles once the container grows: add the next element
+  only when you're done with it, or keep its index.
+- **Big records by `const&`.** A helper or lambda takes `Swing`, `Fighter`,
+  `StatSum` or `MonStats` as `const&` (`const Swing& with = {}` works) and
+  copies it once, inside, only to change it (clang-tidy flags one only
+  read). A ternary names its type
+  (`const CalcEnv env = by_merc ? merc_calc_env() : calc_env();`), not `auto`.
+- **An assert only checks.** Call first, then assert the result:
+  `const bool sent = host->send_view(client, view); assert(sent);`
+  (clang-tidy's `bugprone-assert-side-effect`).
+- **`main` catches.** `int main() try { ... } catch (const std::exception& error)`,
+  even when nothing in the test seems to throw: what it calls may start
+  to. `tools/pr_guard.py` fails a test without it (clang-tidy's
+  `bugprone-exception-escape` can't see a throw from another file).
+- **Bounded input.** An oracle mode reads `argv` and case lines with
+  `case_input.hpp` (`d2d::test::arg_in`, `d2d::test::read_in`), each value
+  checked against its range before it sizes a loop or indexes anything.
+  Bound the value the loop runs to, not a difference of two values.
+- **Look a key up before using it.** A `find` is checked against `end()`,
+  an optional or a pointer before its `->`.
+
+A test of a rule rather than of the game's numbers builds its data with
+`test_data.hpp` (`d2d::test::TestData`: made-up MonStats, MonLvl, Levels,
+Skills and States rows, only the ones it reads), so CI, which has no game
+files, runs it (test_trap_level, test_horde_rise, test_curse_put). Load the
+real data only for a check that needs the real numbers.
 
 Tests that need real assets (D2 ISOs, extracted MPQs, game.exe) locate
 them at runtime; when they're absent the test prints a `SKIP:` line and
@@ -24,6 +61,14 @@ skips only part of its checks (test_d2s's real saves, test_mpq's
 installer) prints a `SKIP` line for that part and still passes.
 test_game and test_game_tables skip without d2data.mpq; the game's checks
 that need no data are in test_game_rules, which always runs.
+
+The oracle-mode tests (`d2d_oracle_tests` in CMakeLists.txt: test_armor_hit,
+test_boss_level and eleven more) print d2d's side for cases a
+`tools/emu` script writes, and skip when run alone. ctest runs each through
+`tools/emu/oracle_test.py`: the script's game.exe side, the test's d2d side
+on the same 2000 cases, then their compare. That needs the emu .venv
+(`cd tools/emu && uv sync`) and `bin/game.exe` beside the MPQs; without
+either it skips, as in CI. All thirteen take about a minute at `-j 6`.
 
 `test_iso9660` generates primary ISO 9660 and Joliet images with a known
 payload. It checks the real install disc too when present at the usual
@@ -88,6 +133,11 @@ character and actual save/reload to check initialization, excluded skills,
 cleared slots, preset toggling, legacy preservation and skill-tree close input.
 It also captures the open shortcut strip with controller input active.
 
+`test_save_file` covers `d2s::write_file_atomic` (components/d2s/save_file.hpp):
+a first save, a save over it (no temp file left), and a write that fails
+(file size limit) leaving the live file byte-identical. `test_save_full_disk` (needs the 1.14d data) lowers the file size
+limit and checks a save that can't be written whole keeps the old one.
+
 `test_retail_keyboard` compares the close rectangle against frozen retail
 output for every class/tab and checks 0x51 hotkey packet bytes.
 `keyboard_bindings_d2d` uses actual picker clicks and F-keys to check binding
@@ -97,7 +147,7 @@ Retail re-check commands and limits are in skill-tree.md and skills.md.
 
 Controller Identify review regressions: `pad_identify_classic_d2d` and
 `pad_identify_d2d` exercise real A pickup of Identify scrolls/tomes, both before
-and after unidentified targets are present. Skill Buttons also checks Use to
+and after unidentified targets are present. `pad_identify_d2d` also checks Use to
 activate Identify and A to confirm. These require local MPQs and the 1.14d patch;
 empty-tome availability is covered by `test_direct_controls`.
 

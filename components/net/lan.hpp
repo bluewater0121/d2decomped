@@ -25,7 +25,21 @@ namespace d2d::net::lan {
 using Bytes = std::vector<std::uint8_t>;
 
 // Bumped whenever a frame or payload changes shape: a host refuses other versions.
-inline constexpr std::uint32_t kProtocolVersion = 5;   // 2: Save, the goodbye that waits for it; 3: Resync; 4: Say, Message (stage 9); 5: a unit's place in 16.16
+// 2–10: save/ack, resync, chat, 16.16 positions, stand still, rising,
+// hand status, missile expiry, and monster walk/attack rates.
+// 11: the View carries Rescue on Mount Arreat's count.
+// 12: monster state includes its optional fixed-point attack pose.
+// 13: the View carries the player's path target (SP1).
+// 16: UseSkill carries opt-in touch/controller direct casting.
+// 17: the Party screen: its roster in the View, its clicks (C->S 0x5d / 0x5e), party lines.
+// 18: hostility cooldown notice (ev::Message::hostile_cooldown, S->C 0x5a 0x10).
+// 19: a unit carries its attack or cast rate (UnitState::rate_pct).
+// 20: Pickup's to-cursor byte; Stack (0x21) and ToCube (0x2a).
+// 21: the View's missiles carry their height (Shot::motion_z).
+// 22: a level change says whether it was a warp (ev::LevelChanged::warp).
+// 23: the View's missiles carry their motion record and light radius (Shot::motion, Shot::light), and the
+//     host's clock they're timed on (View::clock_ms).
+inline constexpr std::uint32_t kProtocolVersion = 23;
 inline constexpr std::uint16_t kDefaultPort = 6113;      // game.exe hosts on 4000; this is a different protocol
 inline constexpr std::size_t kMaxPayload = 8u << 20;     // a View or a save is far smaller
 inline constexpr int kMaxClients = 3;                    // the host plays too: four players

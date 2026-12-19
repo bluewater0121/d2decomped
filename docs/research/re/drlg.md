@@ -314,6 +314,9 @@ FUN_006772c0 adds no Vis links in act 5 (act index 4 skips them). The links
 come from FUN_006775c0's edge shares, in this order: (111, 112), then
 FUN_00677680 makes 111's and 112's neighbour nodes, then (110, 111),
 (109, 110). So 111's Vis is [112, 110], but 110 is never one of its nodes.
+d2d: `level_vis` gives the made act's list, `neighbours_pass` the one
+FUN_00677680 reads (`test_level_vis_links`; 111's list read through
+FUN_0066c040 on game.exe, map seed 0x1234).
 `drlg-dump <data> 1-2000 109 layout`: 2000/2000.
 
 ## Act 5's levels
@@ -593,6 +596,37 @@ sets the new room's +0x04 to `(cell +0x2c >> 16) & 0xf`
 nothing, the rest plain 8×8 rooms (FUN_0067d540 with +0x18, +0x2c,
 +0x40 and a LevelType word: 2 → 0x44103).
 
+**Room slot flags** (room2 +0x28 & 0xff0, read by the near list
+FUN_0066c370). The anchor's call hands FUN_00667ed0 its cell's +0x18
+value (`006751e0`), and FUN_00667970 ORs into it 0x10 << n for each slot
+n whose Vis (FUN_0066c040: the act's override list +0x90, else Levels.txt)
+is set and whose warp (FUN_0066af30) is −1 (`006679b0`..`006679d3`), then
+fills every cell of the preset's grid with that (FUN_0067c590, operator 0)
+before its warp walls add their own bits. So every room of a preset, in
+any level, holds its level's walk-across slots: each Blood Moor preset room
+0x30 (the camp, the Cold Plains), each Cold Plains one 0x70. A plain room
+gets its cell's +0x18 alone (FUN_0067d540's sixth argument, `0067521a`):
+a contact span's slot on the level's edge, 0x30000, the table values.
+Run on game.exe (`room_vis.py`, rooms as generated, before they come up):
+d2d's `Level::room_flags` agree on every room of levels 2, 3, 26, 27, 41,
+47 and 111 for map seeds 1-3.
+Preset towns take the same path: `FUN_00667ed0` splits a large DS1 into
+8-by-8 rooms, and each room receives the slot word `FUN_00667970` built for
+its cell.  The Rogue Encampment's Act 1 layout supplies walk slot 0, so the
+35 checked rooms have `+0x28 & 0xff0 == 0x10` in the townW1 and
+townE1 layouts.  `FUN_0066c220` also reads the level's Vis/Warp arrays to find
+the destination level and its reciprocal slot.  d2d keeps those arrays and
+the room words when `lay_camp_picks` reconstructs the split.  `camp_room_flags.py` compares the
+35 room words and recorded `FUN_0066c370` near lists for map seeds 1-3; its
+missing-table mutation is rejected.
+The near list (FUN_0066c370) walks every slot those flags hold, a walk
+across as a warp: FUN_0066c220 takes the slot's level's rooms holding a
+slot of theirs naming this level, and for a walk only those under 6 tiles
+away (FUN_0066be80); a close room without the bit isn't taken. d2d:
+`near_list` (`test_room_near_flags`; `near_rooms.py` against
+`test_room_near --near` on acts 1-5's outdoor levels, map seeds 0x1234
+and 77, every list the same).
+
 ### Act 2's desert (FUN_0067f980, LevelType 16, levels 41–46)
 
 FUN_00675360 picks the act's body (act 1 FUN_006807f0, 2 FUN_0067f980, 3
@@ -677,9 +711,14 @@ Max[5] +0x144. For each chosen row (FUN_006704e0 loads the DS1):
   Trials random spots (`rand(w−gw)+1`, `rand(h−gh)+1`); first that fits
   gets stamped.
 - CheckAll 1 (FUN_0066ff50): DS1 substitution type 1 stamps every group
-  at every inner spot that fits; type 2 looks for an exact match of the
-  group (FUN_0066fe00) and, `rand % 100 > Prob[theme]`, stamps variant
-  `rand(group.variants)`, which sits (gw+1)·(k+1) to the right.
+  at every inner spot (1 .. w − gw) that fits; type 2 looks at every spot
+  (0 .. w − gw) for an exact match of the group (FUN_0066fe00: the same
+  orientation in every cell, each floor with bit 2 and wall with bit 1 the
+  group has present with the same 0x3f0ff00 bits) and, `rand % 100 >
+  Prob[theme]`, stamps variant `rand(group.variants)`, read (gw+1)·(k+1) to
+  the right (FUN_0066fad0's source x; the objects still come from the group
+  itself). No LvlSub row in 1.14d sets CheckAll (stubs.md), so this never
+  runs on stock data; d2d ports it for data that does.
 - fits (FUN_0066fcf0): every group cell with a floor (or a wall) needs a
   plain grass floor under it and no wall.
 - stamp (FUN_0066fad0): floors SET | 0x80, walls and orientations SET
@@ -711,8 +750,8 @@ likewise, 2: x = 8⌊x/8⌋−5, 3: y likewise, 4: unchanged (level-relative).
    (−r,0), (0,r), (0,−r), (r,0) (0x6f2810 / 0x6f2800): the first in-grid
    cell free of 0x1b81 (FUN_00674200). Every D[i] = that cell's centre,
    dir 4. River levels (flag 0x10) take the bridge from FUN_0067fc20
-   instead: D.x = centre + 8, dir 0 when left of A[i], else dir 2. C[i]
-   = snap(D[i]).
+   (`outdoor_river_bridge`, frontier-ring.md) instead: D.x = centre + 8,
+   dir 0 when left of A[i], else dir 2. C[i] = snap(D[i]).
 3. per end (FUN_006817d0), cells s = B/8, g = C/8: adjacent (|dx|+|dy| ≤
    1) → the list [s, g]. Else **IDA\*** (FUN_00681630) on a 900-node
    pool: h = min + 2·max of |dx|, |dy|; bound 1.5h, +5 per pass while
@@ -812,8 +851,9 @@ at all → orientation 10, style 0, sequence 0; still none → fatal.
 - So edge tiles, and everything picked after them in the room, depend on
   which rooms are up first. The game brings rooms up as the player gets
   near; d2d builds in the level's room list order (newest first, i.e. the
-  reverse of the cell order they were made in), then lays the tiles again
-  in the player's order as he brings rooms up (`relevel`).
+  reverse of the cell order they were made in), then, as the player brings
+  rooms up (`relevel`), lays each room onto the rooms up then
+  (`drlg::RoomLayer`, `lay_up`). A room not up keeps that first lay.
 - Act1/Outdoors/Trees.ds1 (v12) declares 14 substitution groups and ends
   12 bytes into the 14th; FUN_00665950 reads past its buffer. In the
   emulator that's zeros (a 0×0 group that stamps nothing); on real
@@ -847,6 +887,26 @@ animated tile becomes its key's candidate with rarity 0, and the ones with
 rarity 1..n−1 (the frames; n the key's candidates) follow it onto the same
 list, flagged 8, at the same spot. The pick before it still rolled the
 room seed. d2d: `level_room_tiles` (`Preset::animate`).
+Each frame is a new entry past the end of the room's wall / floor / shadow
+array (the entry at index count, count + 1: FUN_0066dc50, FUN_0066def0,
+FUN_0066df40 with a null link, so the frame joins no share chain), made from
+the same word as its key (FUN_0067c570), so it has the key's draw group. The
+floor draw (FUN_004de730, then FUN_004de410 per entry: it skips flags & 0x408)
+walks each near room's array in index order, group (flags >> 14 & 7) 1 then
+2, so the shown frame draws in its own place, after the room's other tiles of
+its group, not in frame 0's. d2d: `animated_tile` (gamedata.cpp) draws the
+shown frame at its own pick (`lay_tiles` lists a room's tiles in array order).
+The tick is one client frame: FUN_0044c790 → FUN_0061aef0 → FUN_0066d410,
+the frame DAT_0070ef1c (0x28 ms). The floor pass (FUN_004de730) walks the
+near rooms of the player's room (FUN_004646a0) one by one, each room's whole floor array
+(FUN_00619660) in index order, group 1 then group 2. The group is the
+entry's flags >> 14 & 7, each layer that lists the tile OR'ing in its DS1
+layer (word bits 18..19) + 1 (FUN_0066db20), so a tile two layers share is 3
+and this pass skips it. d2d: `world_view` walks `near_rooms` of the player's
+spot the same way (`Level::room_tiles`, `Level::Pick::group`,
+`tests/game/test_floor_groups.cpp`), then draws the cells no near room
+listed cell by cell (a wide view reaches past them). Re-check:
+`python3 tools/ghidra/fn.py 004de730`.
 
 **FillBlanks** is the preset's own flag (LvlPrest FillBlanks, preset
 +0x1c): 34 rows have 0, Act 4's lava among them; their empty floors stay
@@ -895,7 +955,12 @@ upper bounds (an orient-3 cell also adds the extra orient-4 tile in d2d's
 `add(0, x, y, 4, ...)`, which is what the orient pass is for).
 Re-check: `python3 tools/ghidra/fn.py 0066ece0 0066edb0 0067c570`.
 Loaded DT1s are a list at 0x8adbb4 `{name[0x104], buf, lib, next}`,
-cached by name.
+cached by name. One it can't open is fatal: FUN_00600790 reads it
+(FUN_00516e46 reports "Error opening file: %s"), and FUN_0060a390 exits
+through FUN_00681e09(-1) unless the header's version is 7. So game.exe
+never lays a room with a DT1 missing; d2d's camp keeps load_town's first
+match then (`finish_level`), a fallback for incomplete MPQs only.
+Re-check: `python3 tools/ghidra/fn.py 00600790 0060a390 00516e46`.
 
 ## Act 3's jungle (FUN_0067f450, levels 76–78)
 
@@ -1036,6 +1101,10 @@ the level seed, as outdoors).
    tiles go on the level's start list (+0x1d8). Each room takes its own
    cell's flags, so d2d's walk of each room's own cells
    (`room_tiles.hpp`, `vis` / `starts`) gives the same rooms the same bits.
+   With LvlPrest Pops, orientation-10/11 walls of styles 8..29 are
+   roof-pop zone markers, collected
+   into the preset's +0x40..+0x50 arrays (walls.md "Roofs pop";
+   `pops.hpp`).
 
 **Act 2's mazes** (FUN_00673b30 by LevelType; 2026-10-10):
 
@@ -1138,6 +1207,9 @@ lit floor, puts every unlit warp floor in the room (DT1 style = the
 warp's seq, sequence < 4) on it; a visible warp wall (FUN_0066e260) puts
 itself on it. Either cuts the chain it was on, so a later room's
 FUN_0066e4c0 misses the tiles past it and adds its own copies (L23).
+The lit tiles (the 2×2 floor, a wall's twin) go on the record's second
+list, +0x14, with flag 8: hidden until the cursor takes the warp
+(cursor-units.md "The pick's order", FUN_0066ab90). d2d: `BuiltRoom::warp_tiles`.
 
 **Room rect test** (FUN_0066b9d0, 65 bytes, fastcall `(rect, x, y)`, rect
 = four ints {x, y, w, h}): true when `rx <= x <= rx + w` and `ry <= y <=
@@ -1175,7 +1247,7 @@ they're added:
 
 - A DS1's units as its loader lists them (FUN_00665950, file order, each
   put at the front): type 1 monsters (v5+) through MonPreset for the DS1's
-  act (`monpreset.bin`: count, then `{act, kind, u16 id}`; kind 1 MonStats
+  act (`monpreset.bin`: count, then `{act, kind, u16 id}`, compiled from MonPreset.txt as "MonPreset from the .txt" below; kind 1 MonStats
   row, 2 superunique → MonStats rows + i, 0 MonPlace → + superuniques + i),
   mode 1; type 2 objects (v6+) through the act's table at 0x748ad8
   (`components/drlg/obj_preset.hpp`), ids ≥ 150 less 150; flags from v6.
@@ -1286,6 +1358,19 @@ unit dropped) when id < the act's count, else the id stays raw. That is
 `ds1_units` and `outdoor_data.hpp` in d2d. The act-3 / act-5 monster-to-object
 remaps after it (0x665c..) were not re-read here (d2d's constants 0x129 / 0x16e / 0x202 / 0x219..0x21b stand as before).
 
+**MonPreset from the .txt.** `FUN_00659a10` reads MonPreset.txt's `Place`
+through the linker `0x659990` (fastcall: ECX the cell's text, EDX the
+record; `RET 0x10`). It clears the record's kind (`+1`) and id (`+2`)
+first, then looks the name up (`FUN_006bd3c0`, cut to 31 characters and
+lower-cased: excel.md "The name link") in the SuperUniques link
+`0x96c708` (found: kind 2), else the MonStats link `0x96c6ac` (kind 1),
+else the MonPlace link `0x96c6d0` (kind 0); the id is the row the link
+gives. An empty or unknown name stays kind 0, id 0. d2d builds the
+records this way from the `.txt` (`load_unit_ids`, outdoor_data.cpp)
+and has no reader for `monpreset.bin`: the 1.14d tables rebuild its 229
+records byte for byte (`test_monpreset_txt`), so a txt-only mod's
+MonPreset reaches the DS1 units as game.exe's `-txt` does.
+
 Census: of the 2,198 DS1 files reachable from the local MPQ stack (the 2,077
 the emu cache holds from LvlPrest / LvlSub loads, 121 more from the stack's
 (listfile) names that are not in it), all are v 12..18, with substitution type
@@ -1380,6 +1465,10 @@ parity claim is made.
   entry with zero at `+8` returns null; otherwise the record at entry `+0x10`
   is returned. `FUN_00463ee0` and `FUN_0045b1e0` read its rectangle origin
   `+4/+8`, extents `+0xc/+0x10`, and drawing offset `+0x14/+0x18`.
+  `tools/emu/room_unit_type_record.py` verifies the search on synthetic rooms
+  — a match on a later node, rejection by the zero flag, an empty list, the
+  null key pointer and a key word whose high bytes differ — with five planted
+  defects, each caught by at least one fixed case.
 - `FUN_006196e0(room1, &count)` returns the third tile array, at
   `[[room1+8]+0x10]`, and writes its count from `[[room1+8]+0x14]`. Its caller
   `FUN_004dd7c0` iterates the result in `0x30`-byte strides.
@@ -1438,6 +1527,13 @@ hooked to check wrapper forwarding; no d2d parity claim is made.
   `1..count-1` produce `id & 0xffffff00`. A valid id returns
   `((id * 0x220) & 0xffffff00) | row_byte`: the original `MOV AL` leaves the
   upper 24 bits of the scaled id intact. The callers consume only `AL`.
+  `tools/emu/lvlprest_animate.py` runs the stock getter on synthetic rows with
+  one extra row past the count, so an off-by-one bound or a dropped signed
+  check claims a byte where the real code returns `AL = 0`; its five planted
+  defects are each caught by one fixed case. Its FillBlanks sibling
+  `FUN_0061dbe0` is oracled by tools/emu/lvlprest_fill_blanks.py
+  (lvlprest-fill-blanks.md, added 2026-12-17): same range rules, the byte at
+  +7, and the same five defect shapes.
 
 A combined 63-case original-code check under `tools/emu` exercised these eight
 functions and the two environment accessors in lighting.md "Environment
@@ -1474,7 +1570,24 @@ status, links +0x1c / +0xe8; FUN_0061b210 moves it).
   (FUN_0066f1a0) only when DRLG act +0x8c & 1 (FUN_00642a00). That bit is
   1 on the client (FUN_006194a0's client branch passes 1) and 0 on the
   server. The client's frame (FUN_0044c790 → FUN_0061b920) also brings
-  up one status-2 room every 5 frames. The server never does: its room1s
+  up one status-2 room every 5 frames (`+0x45c` counts down from 5 on the
+  client, 7 on the server), the first without a room1 (`+0x30`) from a
+  cursor (`+0x460`) on the circular status-2 list, which FUN_0061b210 fills
+  at its tail: the rooms first reached at depth 2, depth first, whichever
+  level they're of. Each room1 made (FUN_0061b190) adds 1 to act `+0x98`,
+  and FUN_0061b2d0's (depth 1) also puts `+0x45c` back to 5. FUN_0061b920
+  with `+0x98` at 2 or more only clears it; else it counts `+0x45c` down
+  and at 0 walks the list from the cursor (the head when the cursor's room
+  `+0x44` isn't status 2), making the first room without a room1, the walk
+  ending once `+0x98` is 1 (so with one made already, only the cursor's
+  room is tried); the cursor stays on the room after the last one looked
+  at and `+0x98` goes to 0 (`0x61b9c0..0x61b9fa`). After an arrival's
+  room1s the first status-2 room comes up on the 6th client frame, then
+  one each 5 (d2d: `player_moved` fills each act's `Spawning::client_rings`,
+  `step_client_ring` syncs and steps each active act each frame, `test_client_ring`; an empty list still
+  clears `+0x98`, as the walk meets only the list's own node at act
+  `+0x278`; `tools/emu/client_ring.py --mutation-check` runs FUN_0061b920
+  on made-up lists against a copy of `step_client_ring`). The server never does: its room1s
   come only from depth 1 (and a warp's landing room, FUN_0052d0f0).
 - **Freeing** (FUN_0052d240, every 12th server frame from FUN_0052d870):
   for each act's room1 (list +0x10, next +0x7c), FUN_0061a790 resets the
@@ -1512,12 +1625,23 @@ status, links +0x1c / +0xe8; FUN_0061b210 moves it).
 
 d2d: a room comes up the first time a player's near list reaches it
 (`player_moved`). Its room1 seed is the first one, and it is populated
-once (`LevelState::up`). ponytail: no room is ever freed. game.exe frees a
+once (`LevelState::rooms_up`). `sweep_idle_rooms` now runs the `FUN_0052d240`
+schedule: every twelfth frame it resets rooms in any player's depth-1 near
+set, ages the others, and after age 10 removes their room index from the
+server and client lay orders. The population bit stays set, so returning
+re-lays shared edges without rolling presets, object groups or monsters a
+second time. ponytail: d2d does not yet draw a new room1 seed on the return,
+does not apply `FUN_0061ba30`'s room flags and town/Summit whole-level gate,
+and keeps live units in the level instead of storing/remaking them. game.exe frees a
 room about 5 s after the last player moves 2+ rooms away, and rebuilds it on
 return, with a new room1 seed, its edge tiles re-laid against the rooms
-up then, and its units restored from storage. Matching that needs the
-unit storage (SUnitInactive.cpp) and tiles laid as events (up and freed),
-not as one order.
+up then, and its units restored from storage. d2d lays a room as it comes
+up (`lay_up`), but a room going down lays the level's rooms still up again
+in their order, and a room not up keeps the level's first lay where
+game.exe has no tiles, collision or units for it. Matching that needs the
+unit storage (SUnitInactive.cpp), a freed room dropping its tiles, a room
+not up blocking, and arrival bringing its room up before it picks a spot
+(FUN_0056cf40).
 
 ### Freeing an act's levels (Drlg.cpp)
 
@@ -1631,12 +1755,12 @@ Conditions those results hold under, so they aren't overstated:
 | Act 3+ outdoors and mazes; the Barracks' cross-level link to 27 (FUN_0066b790) | not ported |
 | Preset units that roll to stay (FUN_00667620) | ported outdoors (`stays`, units.hpp); diffed on Cold Plains' Cottages 2, whose row has Pops: presets with Scan or Pops roll at generation on the level seed (FUN_00667970), the rest on the seed of the room that copies them (room +0x14, the whole {low, high} — a maze room's was stepped once, so its high word isn't 666; diffed on the Jail and Catacombs). In the preset record's order, one step each — monsters 0xcc, 0xcd, 0x173, 0x174 kept when `low % 3 == 0`; MonPlace 0x21 when `low & 3`, 0x22 when odd, 0x23 when `!(low & 3)`, 0x24 always; objects 0xc4 / 0x105 when even, 0x245 when `low & 3`. It runs after the room's DT1 list and before its tiles (FUN_0061b730), whose seed FUN_0066ee40 resets, so tiles don't shift. Act 1: the Crypt, Jail, Catacombs, Fence Fill 1, Cottages 2 |
 | Units in other acts: the act 2 / act 4 MonPreset remaps, type-4 units (NPCs by name) | not ported |
-| LvlSub CheckAll stamps | not ported (no act 1 wilderness row uses them) |
+| LvlSub CheckAll stamps | ported from the disassembly (`stamp_room`); unreachable on stock data, no LvlSub row sets CheckAll (stubs.md), so not diffed |
 | Act 2's doors (FUN_0066d9e0, the tombs' and lair's objects 0x5b / 0x5c with their rand(3)) | generated, diffed with the mazes' units (rooms up in $ORDER both sides since 2026-10-13: a door on a shared edge goes to the room that comes up to it, and its rand(3) to that room's seed; drlg-dump's units had laid the rooms in list order, so the Halls of the Dead's doors missed on some seeds) |
 | Doors in acts 3–5, tile word bit 4 on non-plain paths beyond what these levels hit | not ported |
 | Logical areas (FUN_0066ccb0 / FUN_0066d110; room_tiles.hpp `logic_areas`) | diffed bit-exact on every Logicals room of act 1, seeds 1-3; ids as game.exe gives them, merged across rooms (FUN_0066d040; monsters.md "Area ids"), `area_ids.py` at every tile |
 | Room collision, automap | collision: every level vs jaenster/libd2's live-engine checksums (`libd2_crc.py`, 2026-10-25), 100/131 levels match on all 200 seeds at all 3 difficulties. Of the 31 left, every sampled class (26, 28, 31, 52, 66, 92, 125) matches game.exe under the emulator: theirs differs by one tile or a few cells (0x05 vs 0x07, 0 vs 0x01 / 0x25 / 0x05), likely a capture taken later than ours (neighbour levels up?), unresolved. 111 / 112 were ours: a LvlSub stamp's shadow (FUN_0066e060 -> FUN_0066df40) lost its word, so FUN_0066db20's 0x20000 -> 0x40 (walk block) never landed; fixed, exact on all 600. Automap not diffed |
-| Monster population on these rooms (components/rules/monsters.hpp) | uses the proven room seeds; its own rolls not diffed |
+| Monster population on these rooms (components/rules/monsters/monsters.hpp) | uses the proven room seeds; its own rolls not diffed |
 | The app's use of it: d2d draws and walks the proven picks in the Blood Moor and the Den of Evil (`Level::picks`), and its warps take the player between them; where a warp puts the player is traced (below, "Taking a warp"); what counts as clicking one (2 cells, not LvlWarp's Select box) is a guess | wired up; warp arrival diffed (`tools/emu/sk_tele_spot.py warp`) |
 | What the server does with units: superunique mods and stat bonuses, minion placement, MonPlace units; objects' behaviour (shrines, chests); monster populating in general (d2d populates every room at load, in cell order, one game seed across both levels) | partly built, not diffed |
 
@@ -1686,6 +1810,13 @@ class) and its subtile (x, y) in world pixels (`FUN_00643260`:
 (the mouse plus the view's origin, `FUN_004670a0`) is within
 [px + SelectX, px + SelectX + SelectDX] × [py + SelectY, py + SelectY +
 SelectDY], edges included (row +4, +8, +0xc, +0x10).
+
+`FUN_004670a0` (`cursor_perspective_adjust`) adjusts two coordinate words — the
+one EBX points at and the one the stack pointer argument points at — with the
+perspective scaling on or off, and adds two view deltas from `DAT_007a5208`,
+`DAT_007a520c` and `DAT_007a5214`; checked directly by
+`cd tools/emu && .venv/bin/python cursor_perspective_adjust.py --exe /path/to/game.exe
+--mutation-check`.
 
 ## Dungeon.cpp leaves, run in the emulator
 
@@ -1972,6 +2103,13 @@ FUN_0066d3b0, FUN_00678b80, FUN_00678c10 and the allocator.
   (DrlgLogic line 0xdf), zeroes it, stores it at +0x64 and returns it;
   FUN_0066cf30 returns its +0x30 (fatal 0x2cd without it). FUN_0066d410 calls
   FUN_0066d3b0 (EAX near room) for each near room.
+- The Animate preset's tick (FUN_0066d3b0) is once a client frame: FUN_0044c790
+  calls FUN_0061aef0 (a non-null near room) -> FUN_0066d410, and FUN_0044c790 is
+  FUN_0044efa0's per-frame step. The frame's length, DAT_0070ef1c, reads 0x28 ms
+  and has no writer (4 reads, all in FUN_0044efa0), so d2d's 40 ms is read, not
+  assumed. FUN_0044efa0 calls FUN_0044c790 once a pass (one site per game-type
+  branch) and moves its frame clock DAT_007a0490 after a stall; that stall
+  handling isn't traced against d2d.
 - FUN_00670970(obj in EAX, value in EDX, a, flag): record (+0x20) = {value, a};
   a nonzero flag clears bit 1 of record +0xc, zero sets it. FUN_0067d6d0
   allocates the 0x70-byte maze record (line 0xc5) into room +0x20. FUN_0067d7a0
@@ -2105,6 +2243,22 @@ FUN_0066f050 and the allocator.
   type 4 with sub-type 0, 4, 8, 0x10, 0x1d or 0x27. FUN_006663c0(map, pool in
   EAX) fills a floor-layer grid, and for Def 0x1b places once globally (x = -1),
   else for every type 2 / sub-type 0x18 cell places at that column and skips 4.
+- Who runs them: FUN_00667890, the first time a room of a preset comes up,
+  for LvlPrest Def 1, 3, 26..28 and 300 when the room has flag 0x40000.
+  FUN_0066b3e0 sets that from level +4 bit 0x10, which FUN_00642ae0 sets
+  from act +0x8c bit 0: the client's DRLG only. The record is the
+  preset's (room +0x20 → +8): +0xc its DS1, whose +0x10 is the file's
+  height − 1, +0x3c its first floor layer. The units are objects 0x28..0x2a
+  (Objects.txt River1..3, drawn: Trans 7, 8 frames, FrameDelta0 128) and 0x41
+  ("invisible river sound1"), flags 1; the client's room bring-up
+  (FUN_00466820) makes each unit with flags bit 0 as a client-only unit.
+  `tools/emu/drlg_river.py` runs FUN_006663c0 for real (only FUN_0066bf30
+  hooked) on the 18 DS1s of those Defs; d2d: `drlg::river_rows`,
+  tests/test_drlg_river.cpp. 0x41's sounds are its client object loop (Sounds.txt
+  2599 `object_river`, any mode, the table at 0x7295f8): d2d keeps them as
+  `river_sounds`, not drawn, looped in sight as the level's objects
+  (`ClientSession::object_sounds`); `debug rivers` lists them,
+  tests/smoke_d2d.py checks the camp's.
 - FUN_00666990(room, pool) allocates 0x30 bytes once (line 0x7ac) for at most
   six navigation points, taken from wall grid cells of type 10 with sub-type
   0x17 to 0x1b, stored as world x + 2, y + 2, and records the count at +0xf4.
@@ -2189,6 +2343,19 @@ order and the paths no row takes (other acts' branches of FUN_00677880, the
 preset branches FUN_00667970 takes only for levels not listed, difficulty above
 Normal) are not compared, and the run used the `drlg-dump` of an existing
 build (2026-10-29) rather than one from this tree.
+
+## The ported generator's smaller functions, every level
+
+`tools/emu/drlg_entered.py` runs the same check wider: every level 1-136,
+seeds 1-3, d2d's `drlg-dump` against game.exe for the level and tile dump,
+the rooms' units brought up in shuffled order, and the rooms' seeds
+(`diff_drlg.compare`), with a code hook on the entry of each ported DRLG
+function in its `ENTERED` table. Every one must be entered by a level's
+generation (the table load's entries aren't counted), and every run must
+match; `--mutation-check` corrupts d2d's side three ways on level 2.
+The table holds the functions cited from `components/drlg/` that the run
+enters; FUN_00665860, FUN_006658e0 and FUN_0066ceb0, ported but never entered, stay out. The same limit as above:
+equal end results for those seeds, not each body step by step, at Normal.
 
 ## Record, teardown and list helpers, round two, run in the emulator
 
@@ -2386,3 +2553,66 @@ candidate, the cost bound, a full node pool and a randomized direction draw.
 Collision, direction selection and backtracking are hooked; the oracle checks
 arguments, resulting grid costs, allocated child fields and the random seed.
 It does not check a general search or d2d parity.
+
+## Oracle-only helpers d2d does the same
+
+These DRLG helpers each had an oracle against a model but no d2d
+citation. Each was read in Ghidra against the d2d code that does the same step
+and is now cited there. game.exe's grid reads and ops don't check the range
+themselves (their callers test `FUN_0067c4a0` first); `Cells::get` and
+`Cells::op` check it too. Not cited: pool, allocator, free and
+record-accessor code (d2d keeps its rooms, levels and grids in vectors),
+the distance helpers `FUN_00678b10`, `FUN_00678b40` and `FUN_0067a550`
+(no callers; d2d's road search writes the same min + 2 max inline).
+The rest weren't compared here.
+
+| game.exe | What d2d does the same | d2d |
+|---|---|---|
+| `FUN_00642230` | the Act 2 boss tomb (act +0x94), through `FUN_0061aeb0` | `Act2::join` (`roll_act2_tombs(...).boss`), `components/game/world/quests/act2.cpp` |
+| `FUN_00666ec0` | a preset room's picked file, the cell's `(flags >> 16) & 0xf` | the plain-room pass in `generate_outdoor`, `components/drlg/outdoor.cpp` |
+| `FUN_00666fd0` | a LvlPrest row's SizeX (+0x28) | `Gen::cells_of` |
+| `FUN_00666fe0` | a LvlPrest row's SizeY (+0x2c) | `Gen::cells_of` |
+| `FUN_0066b900` | a room clear of every listed room but its neighbour, gap 0 | `generate_maze`'s `place`, `components/drlg/maze.cpp` |
+| `FUN_0066b9d0` | a point in a room, right and bottom edges inclusive | `logic_areas`' `mark` and `flood`, `merge_areas`' `join`, `components/drlg/room_tiles.hpp` |
+| `FUN_0066bab0` | a room's level id, under `FUN_0061a1b0` | `start_level`'s `area_level`, `components/rules/monsters/monsters.cpp` |
+| `FUN_0066bfd0` | LevelDefs Intensity / Red / Green / Blue (+0x88..+0x8b), under `FUN_00619d70` | `level_light`, `components/game/gamedata/gamedata.cpp` |
+| `FUN_0066cf30` | a room's Logicals area list (+0x64 record's +0x30), under `FUN_0061ad50` | `areas_of`, `components/game/gamedata/gamedata.cpp` |
+| `FUN_0066f990` | a LvlSub row's groups from a rolled start (0 when `BordType` isn't 0), stopping at the first stamp when it is | `Gen::border_subs`, `components/drlg/outdoor.cpp` |
+| `FUN_006707a0` | each LvlSub row of the type whose `mask` bit is set | `stamp_room`, `components/drlg/outdoor.cpp` |
+| `FUN_00673ff0` | a contact's bit, `1 << (slot + 4)`, 0 past slot 7 | `Gen::contact_bit`, `Gen::waypoint` |
+| `FUN_00674160` | a substituted floor cell clears both grids (op 3, value 0) | `Gen::sub_apply` |
+| `FUN_006741a0` | a substituted empty cell: def grid 0, flags 0x100 (op 3) | `Gen::sub_apply` |
+| `FUN_006741e0` | a cell is taken when its flags have 0x400 | `Gen::sub_match` |
+| `FUN_00674200` | a cell is free when its flags have none of 0x1b81 | `Gen::free_cell` |
+| `FUN_006755c0` | a barricade edge's def: the 0x6f06f0 pairs (881 / 957 + kind) | `Gen::barricade_borders` |
+| `FUN_00676fc0` | Act 2's chain check: clear of every earlier record but its link | `place_chain`'s `fits` (its first loop), `components/drlg/drlg.cpp` |
+| `FUN_00678ad0` | the act's layout by act number | the `layouts.actN_layout` calls, `components/game/gamedata/gamedata_load.cpp` |
+| `FUN_00678b80` | the 5x5 direction index under `FUN_00678cf0` | `Gen::dirval` |
+| `FUN_0067b1c0` | the search pather's next node of 200, none when the pool is spent | `search_path`'s `relax`, `components/rules/monsters/monsters.hpp` |
+| `FUN_0067c430` | grid op 0, OR (the table at 0x749bac: or, and, xor, set, set-if-zero, and-not) | `Cells::op`, `components/drlg/outdoor.cpp` |
+| `FUN_0067c480` | a grid with cells | `logic_areas`' `flood` (`orients.empty()`) |
+| `FUN_0067c4a0` | a cell inside the grid | `Cells::in` |
+| `FUN_0067c4f0` | a grid op through the table at 0x749bac | `Cells::op` |
+| `FUN_0067c570` | a cell's value | `Cells::get` |
+| `FUN_0067c890` | op 0 along a list of cells inside the grid | `Gen::roads` (0x80 along each road) |
+| `FUN_0067d280` | the signs of an outline step | `Gen::borders`, `Gen::barricade_borders` |
+| `FUN_0067d7a0` | a plain room on a road (maze record +0x54 & 0x80), under `FUN_0066ba90` | the room check `open` (FUN_00552560), `components/game/objgroups.cpp` |
+| `FUN_0067dce0` | the barricade column: 5 for the Frozen Tundra (117), else 4 | `Gen::barricade_borders` |
+
+## Knockback (path type 8) against d2d
+
+The path table at 0x6eb6d8 (read by FUN_00649970) gives path type 8
+FUN_0067a000. A monster's knockback (LAB_005a77d0) sets path type 8
+(FUN_00648cf0), its length byte +0x90 to 5, or 10 for class 0x4e
+(FUN_00648e40), builds the path, and sets mode 0xd (FUN_00553570) whether
+the path moved or not. The end point is `dist / 2 + 1` subtiles along the
+larger axis of the attacker-to-target vector, then cut by FUN_00679720 at
+the last free subtile. d2d's `Fight::knock_back` pushed 1 tile (2 for 0x4e)
+along the Euclidean direction and skipped the knockback when that spot was
+blocked. It now uses `rules::knockback_point` and `rules::straight_line`.
+`tools/emu/knockback_point.py` checks the end point against game.exe
+(`tests/test_knockback_point.cpp`). The cut asks the level's collision
+only; game.exe's FUN_0064d910 also counts the units standing there.
+Path types 0 and 16 (FUN_0067ad00, with FUN_0067aaa0, FUN_0067a740,
+FUN_0067a690, FUN_0067a9f0 and FUN_0067a4a0) have no d2d counterpart and
+weren't compared here.

@@ -4,11 +4,14 @@
 // missile's frame, the view codec, MonProp's stats on a monster, and the like.
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <character.hpp>
 #include <d2s_items.hpp>
 #include <gamedata.hpp>
 #include <item_text.hpp>
+#include <level.hpp>
 #include <monsters.hpp>
+#include <npc.hpp>
 #include <object_ids.hpp>
 #include <quests.hpp>
 #include <replication.hpp>
@@ -35,14 +38,17 @@
 
 using namespace d2d::game;
 
+const Level kActOrigin;                                  // a level at its act's (0, 0)
+
 // One block per rule: a failed assert aborts, an exception returns 1.
 int main() try {
     {
-        // Skill tooltips: game.exe's string is built bottom line first, colour codes carrying on.
-        const auto lines = d2d::game::skill_text::to_lines("Mana Cost: 2\n\nFire: 3-6\n\xff" "c2Fire Bolt\n\n\xff" "c1Not learned");
-        assert(lines.size() == 6 && lines[0].text == "Not learned" && lines[0].rgb == d2d::game::kTxtRed);
-        assert(lines[2].text == "Fire Bolt" && lines[2].rgb == d2d::game::kTxtGreen && lines[1].text.empty());
-        assert(lines[3].text == "Fire: 3-6" && lines[4].text.empty() && lines[5].text == "Mana Cost: 2" && lines[5].rgb == d2d::game::kTxtWhite);
+        // Skill tooltips: game.exe's string is built bottom line first, colour codes carrying on. The lead is
+        // unit 0xff: UTF-8's C3 BF in d2d's text, a raw byte read as one too.
+        const auto lines = d2d::game::skill_text::to_lines("Mana Cost: 2\n\nFire: 3-6\n\xc3\xbf" "c2Fire Bolt\n\n\xff" "c1Not learned");
+        assert(lines.size() == 6 && lines[0].text == "Not learned" && lines[0].colour == d2d::game::kTextRed);
+        assert(lines[2].text == "Fire Bolt" && lines[2].colour == d2d::game::kTextGreen && lines[1].text.empty());
+        assert(lines[3].text == "Fire: 3-6" && lines[4].text.empty() && lines[5].text == "Mana Cost: 2" && lines[5].colour == d2d::game::kTextWhite);
         std::printf("OK: skill tooltip lines: bottom first, colour codes\n");
     }
     {
@@ -95,6 +101,7 @@ int main() try {
         sent_monster.id = 1;
         sent_monster.type = 0;
         sent_monster.anim_pct = 25;
+        sent_monster.attack_pct = 25;
         sent_monster.props.ias = 60;
         sent_monster.props.fcr = 40;
         sent.monsters = { std::move(sent_monster) };
@@ -121,14 +128,17 @@ int main() try {
         View rates;
         ViewEncoder rate_encoder;
         assert(apply_view(empty_data, encode_view(empty_data, sent, rate_encoder), rates));
-        assert(rates.monsters.size() == 1 && rates.monsters[0].anim_pct == 25 && rates.monsters[0].props.ias == 60 && rates.monsters[0].props.fcr == 40);
+        assert(rates.monsters.size() == 1 && rates.monsters[0].anim_pct == 25 && rates.monsters[0].attack_pct == 25 && rates.monsters[0].props.ias == 60 && rates.monsters[0].props.fcr == 40);
         assert(anim_rate_pct(rates.monsters[0], "A1") == 65 && anim_rate_pct(rates.monsters[0], "SC") == 30);   // a cast reads no attackrate (FUN_006216e0)
-        sent.monsters[0].anim_pct = 30;
+        sent.monsters[0].attack_pct = 30;
         assert(apply_view(empty_data, encode_view(empty_data, sent, rate_encoder), rates));
         assert(anim_rate_pct(rates.monsters[0], "A1") == 70);
         sent.monsters[0].aura_rate = 20;   // Fanaticism's: a host's aura reaches the swing as drawn
         assert(apply_view(empty_data, encode_view(empty_data, sent, rate_encoder), rates));
         assert(anim_rate_pct(rates.monsters[0], "A1") == 75 && anim_rate_pct(rates.monsters[0], "SC") == 30);   // 100 + 30 + 20 + 40 capped at 175 (FUN_00623f50)
+        sent.monsters[0].attack_pct = -50;   // Decrepify's attackrate (stat 68) alone: the swing slows, its other modes don't
+        assert(apply_view(empty_data, encode_view(empty_data, sent, rate_encoder), rates));
+        assert(rates.monsters[0].attack_pct == -50 && anim_rate_pct(rates.monsters[0], "A1") == 10 && anim_rate_pct(rates.monsters[0], "NU") == 25);
     }
     {
         // Event 1's deadline is specific to the operate function: most
@@ -181,7 +191,7 @@ int main() try {
         // MonProp's stats on a monster: IAS on A1 / A2, FCR on SC (120 x v /
         // (120 + v)); knock and crush on its seed (FUN_005bf960, FUN_005bffc0).
         Monster monster;
-        monster.props.ias = 30; monster.props.fcr = 15; monster.anim_pct = 10;
+        monster.props.ias = 30; monster.props.fcr = 15; monster.anim_pct = monster.attack_pct = 10;
         assert(anim_rate_pct(monster, "A1") == 34 && anim_rate_pct(monster, "A2") == 34);
         assert(anim_rate_pct(monster, "SC") == 13 && anim_rate_pct(monster, "WL") == 10 && anim_rate_pct(monster, "S1") == 10);
         monster.seed = d2d::rules::Rng(77);
@@ -202,7 +212,7 @@ int main() try {
         }
         monster.props.knock = 0; monster.props.crush = 100;    // always
         Foe player, confused;
-        confused.of = &monster; confused.crush_divisor = 4;    // monster_foe_props' for a plain monster
+        confused.monster = &monster; confused.crush_divisor = 4;    // monster_foe_props' for a plain monster
         monprop_hit(monster, player, false); monprop_hit(monster, player, true); monprop_hit(monster, confused, false);
         assert((player.crushed == std::vector{ 10, 20 }) && (confused.crushed == std::vector{ 4 }) && !player.knocked_from);
         monster.props.crush = 0;
@@ -285,7 +295,8 @@ int main() try {
     }
     {
         // The Cursed umod's hook (FUN_005a2530), shared by melee and missile
-        // hits: 3 in 4 on the boss's seed, Amplify Damage round the one struck.
+        // hits: 3 in 4 on the boss's seed, Amplify Damage round its target (the
+        // one struck here; with none and no route planned, no one: test_cursed_hit).
         GameData no_skills;                                   // no row 66: radius 1 subtile
         Monster boss;
         boss.boss = d2d::rules::Boss::unique; boss.mods = { d2d::rules::umod::curse };
@@ -293,18 +304,20 @@ int main() try {
         std::array<Foe, 3> foes{};
         foes[1].x = 0.1f;                                     // half a subtile off
         foes[2].x = 2;
+        for (std::size_t k = 0; k < foes.size(); ++k) foes[k].id = int(k) + 1;
+        boss.chase = foes[0].id;
         for (int k = 0; k < 16; ++k) {
             for (auto& foe : foes) foe.cursed = {};
             auto expect = boss.seed;
             const bool rolled = (expect.next() & 3) != 0;
-            cursed_hit(no_skills, boss, foes, foes[0]);
+            cursed_hit(no_skills, kActOrigin, boss, foes, foes[0]);
             assert(boss.seed.next() == expect.next());          // one draw a hit
             assert((foes[0].cursed.skill == 66) == rolled && (foes[1].cursed.skill == 66) == rolled && foes[2].cursed.skill != 66);
             assert(!rolled || foes[0].cursed.level == 24 / 5 + 1);
         }
         boss.boss = d2d::rules::Boss::champion;
         foes[0].cursed = {};
-        for (int k = 0; k < 8; ++k) cursed_hit(no_skills, boss, foes, foes[0]);
+        for (int k = 0; k < 8; ++k) cursed_hit(no_skills, kActOrigin, boss, foes, foes[0]);
         assert(foes[0].cursed.skill != 66);                   // a champion's never
         std::printf("OK: the Cursed umod's hit hook\n");
     }

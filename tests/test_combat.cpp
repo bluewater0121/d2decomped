@@ -6,9 +6,13 @@
 // merc's stats.
 #include <combat.hpp>
 #include <d2s_items.hpp>
+#include <hire.hpp>
 #include <monsters.hpp>
+#include <montypes.hpp>
+#include <points.hpp>
 #include <rules.hpp>
 #include <sound_ids.hpp>
+#include <wear.hpp>
 
 #include <algorithm>
 #include <array>
@@ -225,7 +229,14 @@ int main(int argc, char** argv) try {
         // Two class-2 blows of 6 on 64 life: each under max / 8, no get-hit (their sum of 12 would roll).
         blows = { { 6, 2, false, 6, 0 }, { 6, 2, false, 6, 0 } };
         for (int sample = 0; sample < 64; ++sample) assert(!struck_big(blows, 64 << 8, seed));
+        // The size test takes the record's 256ths: 32 points and a 256th on 16386 life is half of it, always a get-hit
+        // (FUN_0057cb00), where the whole 32 would roll.
+        blows = { { .damage = 32, .hit_class = 2, .physical = 32, .frac = 1 } };
+        for (int sample = 0; sample < 64; ++sample) assert(struck_big(blows, (64 << 8) + 2, seed));
     }
+    // A player's get-hit drawn (FUN_00463390): the monster's stepping, ended a tick before the server's event.
+    assert(player_get_hit_frame(6, 256, 3, 10) == get_hit_frame(6, 256, 3) && player_get_hit_frame(6, 256, 8, 10) == 5);
+    assert(player_get_hit_frame(6, 256, 9, 10) == -1 && player_get_hit_frame(6, 256, 0, 1) == -1);
     // FUN_0057e2f0's 256ths (0x6e1668 / 0x6e1694), clvl / mlvl from level 25.
     assert(kill_exp(100, 1, 1) == 100 && kill_exp(100, 10, 1) == 100 * 61 / 256 && kill_exp(100, 20, 1) == 100 * 13 / 256);
     assert(kill_exp(100, 1, 10) == 100 * 38 / 256 && kill_exp(1000, 30, 40) == 750 && kill_exp(100, 1, 6) == 100);
@@ -255,6 +266,41 @@ int main(int argc, char** argv) try {
     d2d::d2s::Stats stats;
     stats.values[d2d::d2s::kStr] = 20; stats.values[d2d::d2s::kDex] = 20; stats.values[d2d::d2s::kLevel] = 1;
     StatSum sum{}, wsum{};
+    {   // A monster's Corpse Explosion on a foe (FUN_005c4df0 -> FUN_005c4d10): its element is fire (MonStats::El type 0),
+        // so fire resistance takes it and lightning resistance doesn't (CodeRabbit on #815).
+        const MonStats blast = corpse_blast_record({}, 10 << 8, 20 << 8, true);
+        assert(blast.a1_min == 10 && blast.a1_max == 10 && blast.elements[0].type == 0 && blast.elements[0].min == 20);
+        assert(corpse_blast_record({}, 10 << 8, 20 << 8, false).a1_max == 0);
+        Fighter fire_proof; fire_proof.res = { 100, 0, 0, 0 };
+        Fighter shock_proof; shock_proof.res = { 0, 100, 0, 0 };
+        Rng blast_rng{ 5 };
+        assert(monster_blow(fire_proof, 1, Motion::standing, blast, false, blast_rng, false, true, true).element_dealt[0] == 0);
+        assert(monster_blow(shock_proof, 1, Motion::standing, blast, false, blast_rng, false, true, true).element_dealt[0] == 20);
+    }
+    {   // Sanctuary's skill_bypass_undead (103) and kin: the record's 0x100 / 0x200 / 0x400 (FUN_0057b7d0); on such a
+        // target each resistance counts only below 0 (FUN_0057c1e0 -> FUN_0057bf80).
+        StatSum sanctified{};
+        sanctified[d2d::d2s::kBypassUndead] = 1;
+        const auto paladin = make_fighter(tables, &hax, nullptr, sanctified, wsum, stats, {}, 0, {});
+        assert(paladin.bypass == 0x100);
+        Target skeleton; skeleton.undead = true; skeleton.res = { 30, 0, 50, -20, 100, 0 };
+        const auto hit = bypassed(skeleton, paladin.bypass);
+        assert(hit.res == (std::array<int, 6>{ 0, 0, 0, -20, 0, 0 }));
+        Target zombie_demon; zombie_demon.demon = true; zombie_demon.res = skeleton.res;
+        assert(bypassed(zombie_demon, 0x100).res == skeleton.res && bypassed(zombie_demon, 0x200).res == hit.res);
+        Target beast; beast.res = skeleton.res;
+        assert(bypassed(beast, 0x300).res == skeleton.res && bypassed(beast, 0x400).res == hit.res);
+        Target player; player.unit_type = 0; player.res = skeleton.res;
+        assert(bypassed(player, 0x100).res == skeleton.res && bypassed(player, 0x400).res == hit.res);
+        // Crushing Blow takes the raw damage resist (FUN_005bffc0, apart from the bypass): a skeleton resisting 100 %
+        // loses no life to it, though the bypass lets the hit's physical through (CodeRabbit on #815).
+        Fighter crusher = paladin;
+        crusher.crushing = 100; crusher.min = crusher.max = 1; crusher.attack_rating = 100000;
+        Target stone; stone.undead = true; stone.res = { 100, 0, 0, 0, 0, 0 }; stone.hit_points = 1000;
+        Rng crush_rng{ 3 };
+        const auto struck = player_blow(crusher, stone, 1, crush_rng);
+        assert(struck.hit && struck.crushing && struck.crush_fine == 0);
+    }
     auto fighter = make_fighter(tables, &hax, nullptr, sum, wsum, stats, { .to_hit = 15, .block = 25 }, 50, { 1, 2, 3, 4 });
     assert(fighter.min == 3 && fighter.max == 7 && fighter.attack_rating == 80 && fighter.block == 0 && fighter.wsm == -10 && fighter.defense == 50 && fighter.res[3] == 4);
     // A group's member (FUN_00482680): never one of its last `keep` plays.
@@ -271,10 +317,10 @@ int main(int argc, char** argv) try {
         assert(snd::group_member(100, 3, last, scripted) == 100 && next == 7);       // rand(4) 0: keep 1, only 101 redrawn
     }
     // The hit class (unit sounds, FUN_004ca560 / the swing table 0x727ed8):
-    // the weapon's, else hand to hand; the blow carries it with the skill's.
+    // the weapon's, even a blank 0 (FUN_00623c20), else hand to hand's 1; the blow carries it with the skill's.
     {
         namespace snd = d2d::rules::sound_ids;
-        assert(fighter.hit_class == 1 && make_fighter(tables, nullptr, nullptr, sum, wsum, stats, {}, 0, {}).hit_class == 1);
+        assert(fighter.hit_class == 0 && make_fighter(tables, nullptr, nullptr, sum, wsum, stats, {}, 0, {}).hit_class == 1);
         tables.item_base["hax"].hit_class = snd::hit_class("1hsl");
         auto axe = make_fighter(tables, &hax, nullptr, sum, wsum, stats, {}, 0, {});
         assert(axe.hit_class == 3 && snd::kSwing[3].sound == 268 && snd::kSwing[10].sound == 0);
@@ -384,10 +430,26 @@ int main(int argc, char** argv) try {
     assert(cast_ticks(17, 256, 0) == 16 && cast_ticks(17, 256, 8) == 15 && cast_ticks(17, 256, 174) == 9);   // Assassin SC
     assert(cast_speed(256, 200) == 448 && cast_speed(256, 400) == 448);                                       // the rate stops at 175
     assert(cast_ticks(0, 256, 105) == 0 && cast_ticks(1, 256, 0) == 1);
-    assert(open_wounds_per_sec(1) == 3 && open_wounds_per_sec(81) == 227);
+    // Open Wounds' life regeneration a frame, 256ths: game.exe's handler FUN_005bfe60, tools/emu/open_wounds.py game on these levels.
+    assert(open_wounds_fine(1, false) == 40 && open_wounds_fine(15, false) == 166 && open_wounds_fine(16, false) == 184);
+    assert(open_wounds_fine(30, false) == 436 && open_wounds_fine(61, false) == 1426 && open_wounds_fine(99, false) == 3136);
+    assert(open_wounds_fine(1, true) == 20 && open_wounds_fine(30, true) == 218 && open_wounds_fine(61, true) == 713 && open_wounds_fine(99, true) == 1568);   // half on a champion, unique, superunique
+    assert(open_wounds_fine(0, false) == 40 && kOpenWoundsFrames == 200);
+    {                                                                  // through player_blow: the struck Target's `special` halves it toward zero (level 2: 49, half 24)
+        Fighter wounding = simple_fighter(1, 1, 1000000);
+        wounding.open_wounds = 100;
+        for (const bool special : { false, true }) {
+            Target struck{ .hit_points = 400, .max_hp = 400, .armor_class = 1, .level = 1 };
+            struck.special = special;
+            Rng roll{ 3 };
+            auto wound = player_blow(wounding, struck, 2, roll);
+            for (int i = 0; i < 20 && !wound.hit; ++i) wound = player_blow(wounding, struck, 2, roll);   // 95 % to hit
+            assert(wound.hit && wound.bleed && wound.bleed_fine == (special ? 24 : 49));
+        }
+    }
 
     // Player blows: sure hits (AR vastly over defense), crushing blow takes a
-    // quarter of what the hit leaves (FUN_005bffc0), resistances cut, leech per Drain.
+    // quarter of the life the target has before the hit (FUN_005bffc0), resistances cut, leech per Drain.
     Fighter hit = simple_fighter(100, 100, 1000000);
     hit.crushing = 100; hit.life_steal = 10;
     hit.elem[0] = { 10, 10 };
@@ -395,12 +457,55 @@ int main(int argc, char** argv) try {
     Rng rng{ 5 };
     auto blow = player_blow(hit, target, 99, rng);
     for (int i = 0; i < 20 && !blow.hit; ++i) blow = player_blow(hit, target, 99, rng);   // 95 % to hit
-    assert(blow.hit && blow.crushing && blow.damage == 50 + 0 + 44);  // 100 phys at 50%, fire immune, CB (400 - 50)/4 = 87, less 50 %
-    target.crush_divisor = 8;                                        // a boss or unique; a missile doubles it
+    assert(blow.hit && blow.crushing && blow.damage == 50 + 0 + 50);  // 100 phys at 50%, fire immune, CB 400 / 4 = 100 before the hit, less 50 %
+    target.crush_divisor = 8;                                        // a boss or superunique; a missile doubles it
     blow = player_blow(hit, target, 99, rng, Swing{ .missile = true });
     for (int i = 0; i < 20 && !blow.hit; ++i) blow = player_blow(hit, target, 99, rng, Swing{ .missile = true });
-    assert(blow.hit && blow.damage == 50 + 11);                       // 350 / 16 = 21, less 50 %
-    assert(blow.life == 50 * 10 * 50 / 10000);
+    assert(blow.hit && blow.damage == 50 + 12 && blow.frac == 128);   // 400 / 16 = 25, less 50 % = 12.5
+    assert(blow.life == 640);                                         // 50 phys (12,800) x (10 << 6) / 100 x Drain 50 / 100 / 64, in 256ths (FUN_0057c420)
+    // The difficulty's divisor and the cut to the target's life (FUN_0057c420, FUN_0057c6c0 0x57c7f8): game.exe's values,
+    // tools/emu/leech.py game on these cases (12,800 = 50 points of physical, a 10 % steal, Drain 50 unless 100).
+    assert(leech_fine(12'800, target, 10, 2) == 320 && leech_fine(12'800, target, 10, 3) == 213);   // Nightmare, Hell
+    Target nearly_dead = target;
+    nearly_dead.life_fine = 20 * 256;
+    assert(leech_fine(12'800, nearly_dead, 10, 1) == 256);                                         // only the 20 points it had
+    Target full_drain{ .hit_points = 400, .max_hp = 400, .drain = 100 };
+    assert(leech_fine(128, full_drain, 10, 1) == 12 && leech_fine(128, full_drain, 0, 1) == 0);      // half a point: 12 / 256ths, not 0
+    // With a crush the leech takes only the life the crush left (FUN_0057c6c0 0x57c7f8 after event 5): 100 points, a crush of
+    // 25, a blow of 90 at 10 % leeches 75 x 0.1 = 7.5 points (1,920 / 256ths); game.exe's value, tools/emu/crush.py pair.
+    Fighter crusher = simple_fighter(90, 90, 1000000);
+    crusher.crushing = 100; crusher.life_steal = 10;
+    Target hundred{ .hit_points = 100, .max_hp = 100, .armor_class = 1, .level = 1, .drain = 100 };
+    Rng crush_rng{ 7 };                                              // its own stream: the asserts below keep theirs
+    blow = player_blow(crusher, hundred, 99, crush_rng);
+    for (int i = 0; i < 20 && !blow.hit; ++i) blow = player_blow(crusher, hundred, 99, crush_rng);
+    assert(blow.hit && blow.crushing && blow.damage == 90 + 25 && blow.life == 1920);
+    // game.exe's crush (tools/emu/crush.py game, cases `id life phys res div` in 256ths, 30 points of physical, divisor 4):
+    // a life with a fraction, a resist above 100 (capped: nothing), a negative one (no share), a life whose crush is past
+    // MulDiv's 0x100000 branch ((2,560,064 / 100) x 33), a life under the divisor. The crush is the blow's 256ths less its physical.
+    const auto crush_of = [](int life_fine, int res, int divisor = 4) {
+        Fighter swinger = simple_fighter(30, 30, 1000000);
+        swinger.crushing = 100;
+        Target struck{ .hit_points = (life_fine + 255) >> 8, .max_hp = (life_fine + 255) >> 8, .armor_class = 1, .level = 1, .drain = 100 };
+        struck.res[0] = res; struck.life_fine = life_fine; struck.crush_divisor = divisor;
+        Rng own{ 11 };
+        Blow struck_blow = player_blow(swinger, struck, 99, own);
+        for (int i = 0; i < 20 && !struck_blow.hit; ++i) struck_blow = player_blow(swinger, struck, 99, own);
+        assert(struck_blow.hit && struck_blow.crushing);
+        return struck_blow.damage * 256 + struck_blow.frac - struck_blow.phys_fine;
+    };
+    assert(crush_of(25'728, 0) == 6'432 && crush_of(102'400, 120) == 0 && crush_of(102'400, -20) == 25'600);
+    assert(crush_of(10'240'256, 33) == 1'715'264 && crush_of(3, 0) == 0);
+    // The mana leech is cut to the life the crush left too (crush.py pair: Nightmare, divisors 2, a 20 % mana steal, 100 points
+    // of physical on 100.5 points of life, divisor 8): crush 3,216, mana 2,251 in 256ths.
+    Fighter mana_leech = simple_fighter(100, 100, 1000000);
+    mana_leech.crushing = 100; mana_leech.mana_steal = 20;
+    Target nightmare{ .hit_points = 101, .max_hp = 101, .armor_class = 1, .level = 1, .drain = 100, .crush_divisor = 8, .life_fine = 25'728,
+                      .life_steal_divisor = 2, .mana_steal_divisor = 2 };
+    Rng mana_rng{ 7 };
+    blow = player_blow(mana_leech, nightmare, 99, mana_rng);
+    for (int i = 0; i < 20 && !blow.hit; ++i) blow = player_blow(mana_leech, nightmare, 99, mana_rng);
+    assert(blow.hit && blow.crushing && blow.damage * 256 + blow.frac - blow.phys_fine == 3'216 && blow.mana == 2'251 && blow.life == 0);
     // Critical strike doubles like deadly strike.
     Fighter crit = simple_fighter(10, 10, 1000000);
     crit.critical = 100;
@@ -482,14 +587,15 @@ int main(int argc, char** argv) try {
     smiter.smite_lo = smiter.smite_hi = 10; smiter.smite_pct = 20; smiter.life_steal = 50; smiter.elem[0] = { 30, 30 };
     const Target wall{ .hit_points = 400, .max_hp = 400, .armor_class = 1000000, .level = 99 };
     const auto smite = player_blow(smiter, wall, 1, rng, { .ed_pct = 30, .stun_ticks = 20, .smite = true });
-    assert(smite.hit && !smite.deadly && smite.damage == 15 && smite.life == 0 && smite.stun_ticks == 20);
+    // (a shield whose maximum is its minimum rolls minimum to minimum plus one point, FUN_0057b420 0x57b4ea: 15 to 16.5 here)
+    assert(smite.hit && !smite.deadly && smite.damage >= 15 && smite.damage <= 16 && smite.life == 0 && smite.stun_ticks == 20);
     // A block does not stop Smite: FUN_005ce9f0 sets the hit bit again after the
     // block check (0x5cebb0), so it still deals its damage and stun and keeps the
     // knockback, and the blow stays marked blocked. Every other swing it stops.
     Target smite_blocker = wall;
     smite_blocker.block = 100;
     const auto blocked_smite = player_blow(smiter, smite_blocker, 1, rng, { .ed_pct = 30, .knockback = true, .stun_ticks = 20, .smite = true });
-    assert(blocked_smite.blocked && blocked_smite.hit && blocked_smite.damage == 15 && blocked_smite.stun_ticks == 20 && blocked_smite.knockback);
+    assert(blocked_smite.blocked && blocked_smite.hit && blocked_smite.damage >= 15 && blocked_smite.damage <= 16 && blocked_smite.stun_ticks == 20 && blocked_smite.knockback);
     Fighter swinger = simple_fighter(10, 10, 1000000);
     const Target swing_blocker{ .hit_points = 400, .max_hp = 400, .armor_class = 1, .level = 1, .block = 100 };
     for (const auto& other : { Swing{}, Swing{ .ed_pct = 30, .stun_ticks = 20 }, Swing{ .srcdam = 128, .kick = true } }) {
@@ -506,17 +612,28 @@ int main(int argc, char** argv) try {
         Target defender = wall;
         defender.block = chance;
         const auto through = player_blow(smiter, defender, 1, rng, { .smite = true });
-        assert(through.hit && through.blocked == (chance == 100) && through.damage == 12);
+        assert(through.hit && through.blocked == (chance == 100) && through.damage >= 12 && through.damage <= 13);   // 12 to 13.2
     }
     // With Holy Shield up its damage joins the shield's before the %.
     const auto holy_shield = player_blow(smiter, wall, 1, rng, { .ed_pct = 30, .skill_lo = 4 << 8, .skill_hi = 4 << 8, .smite = true });
-    assert(holy_shield.hit && holy_shield.damage == (10 + 4) * 150 / 100);
-    // Vengeance: elements as % of the physical rolled (before crit), each
-    // less its resistance; the cold chills.
+    assert(holy_shield.hit && holy_shield.damage >= (10 + 4) * 150 / 100 && holy_shield.damage <= (10 + 4 + 1) * 150 / 100);   // 21 to 22.5
+    // Vengeance: elements as % of its own base (stats 21 / 22, FUN_005cfd20: 120 + a draw below a point), not
+    // of the physical, each less its resistance in 256ths; the cold chills.
+    Fighter avenger = critter;
+    avenger.armed = true;
+    avenger.stat_lo = avenger.stat_hi = 120;
     Target vres{ .hit_points = 400, .max_hp = 400, .armor_class = 1, .level = 1, .res = { 0, 0, 50, 0, 0, 0 } };   // fire 50 %
-    auto vs_resists = player_blow(critter, vres, 99, rng, { .fire_pct = 100, .cold_pct = 50, .ltng_pct = 10, .cold_len = 40 });
-    for (int i = 0; i < 20 && !vs_resists.hit; ++i) vs_resists = player_blow(critter, vres, 99, rng, { .fire_pct = 100, .cold_pct = 50, .ltng_pct = 10, .cold_len = 40 });
-    assert(vs_resists.hit && vs_resists.damage == 240 + 60 + 60 + 12 && vs_resists.chill_ticks == 40);   // crit 240 phys; 120 x (100 % at 50, 50 %, 10 %)
+    const Swing vengeance{ .vengeance = true, .fire_pct = 100, .cold_pct = 50, .ltng_pct = 10, .cold_len = 40 };
+    auto vs_resists = player_blow(avenger, vres, 99, rng, vengeance);
+    for (int i = 0; i < 20 && !vs_resists.hit; ++i) vs_resists = player_blow(avenger, vres, 99, rng, vengeance);
+    // crit 240 phys; 120.x x (100 % at 50, 50 %, 10 %): 60 + 60 + 12, each element's part under a point in frac.
+    assert(vs_resists.hit && vs_resists.damage == 240 + 60 + 60 + 12 && vs_resists.chill_ticks == 40);
+    // The record's cold length is the skill's on every hit (FUN_005cfe10, 0x5cffd4) and FUN_0057af80 takes it alone
+    // (0x57c8a8): a hit whose cold share came to nothing chills all the same.
+    const Swing no_cold{ .vengeance = true, .fire_pct = 100, .cold_pct = 0, .ltng_pct = 10, .cold_len = 40 };
+    auto unshared = player_blow(avenger, vres, 99, rng, no_cold);
+    for (int i = 0; i < 20 && !unshared.hit; ++i) unshared = player_blow(avenger, vres, 99, rng, no_cold);
+    assert(unshared.hit && unshared.chill_ticks == 40);
     // Boots make the kick: their kick damage, StrBonus on strength, + stat 137.
     tables.item_base["lbt"] = { .mindam = 3, .maxdam = 8, .str_bonus = 120 };
     d2d::d2s::Item lbt; lbt.code = "lbt";
@@ -529,7 +646,7 @@ int main(int argc, char** argv) try {
     for (int i = 0; i < 20; ++i) blocked += player_blow(hit, target, 99, rng).blocked;
     assert(blocked >= 15);                                            // every blow that connects
     {   // The physical keeps its 256ths through the resistance (FUN_0057bf80 on the record's fine value; the life stat takes it as is, 0057c852).
-        const auto land_blow = [](const Fighter& attacker, const Target& defender, Rng& dice, Swing with = {}) {
+        const auto land_blow = [](const Fighter& attacker, const Target& defender, Rng& dice, const Swing& with = {}) {
             auto struck = player_blow(attacker, defender, 99, dice, with);
             for (int i = 0; i < 40 && !struck.hit; ++i) struck = player_blow(attacker, defender, 99, dice, with);   // 95 % to hit
             assert(struck.hit);
@@ -572,7 +689,7 @@ int main(int argc, char** argv) try {
 
     {   // Against an undead monster a Blunt weapon adds 50 % and stat 122 its own to the enhanced damage, only
         // when that sum is over 0 (FUN_0057b660, called from FUN_0057b7d0 for a player attacker).
-        const auto land_blow = [](const Fighter& attacker, const Target& defender, Rng& dice, Swing with = {}) {
+        const auto land_blow = [](const Fighter& attacker, const Target& defender, Rng& dice, const Swing& with = {}) {
             auto struck = player_blow(attacker, defender, 99, dice, with);
             for (int i = 0; i < 40 && !struck.hit; ++i) struck = player_blow(attacker, defender, 99, dice, with);
             assert(struck.hit);
@@ -631,6 +748,10 @@ int main(int argc, char** argv) try {
         assert(make_fighter(types_tables, &weapon_both, nullptr, gear, weapon_gear, owner, {}, 0, {}).blunt);
         built = make_fighter(types_tables, nullptr, nullptr, gear, weapon_gear, owner, {}, 0, {});
         assert(!built.blunt && built.undead_pct == 25);                                   // barehanded: stat 122 still counts
+        for (int stat = d2d::d2s::kAbsorbFirePercent; stat <= d2d::d2s::kAbsorbCold; ++stat) gear[std::size_t(stat)] = stat - 100;   // 42 .. 49
+        built = make_fighter(types_tables, nullptr, nullptr, gear, weapon_gear, owner, {}, 0, {});
+        assert(built.absorb_pct[0] == 42 && built.absorb_flat[0] == 43 && built.absorb_pct[1] == 44 && built.absorb_flat[1] == 45);   // fire, lightning
+        assert(built.absorb_pct[4] == 46 && built.absorb_flat[4] == 47 && built.absorb_pct[2] == 48 && built.absorb_flat[2] == 49);   // magic, cold
     }
     // Monster blows: block, damage reduced flat then % (FUN_0057bf80), elemental less resistance.
     MonStats mon;
@@ -642,6 +763,41 @@ int main(int argc, char** argv) try {
     for (int i = 0; i < 20 && !taken.hit; ++i) taken = monster_blow(defender, 1, Motion::standing, mon, false, rng);
     assert(taken.hit && taken.damage * 256 + taken.frac == reduce_fine(taken.raw, 20, 5) + (40 - 2) * 256 / 4);   // (100.x - 5) x 80%, (40 - 2) x 25% (FUN_0057bf80: the flat first)
     assert(taken.physical == 76 && taken.elemental == 9 && taken.damage >= 85 && taken.damage <= 86);   // Bone Armor's part, Cyclone Armor's
+    {                                                                  // a boss's enchants: its own stats, each on the blow with the swing's (FUN_005a1990 & co)
+        MonStats enchanted = mon;
+        enchanted.enchants[1] = std::pair{ 12, 12 };
+        enchanted.enchants[2] = std::pair{ 6, 6 };
+        enchanted.enchant_len = 100;
+        const Fighter bare;
+        auto enchanted_blow = monster_blow(bare, 1, Motion::standing, enchanted, true, rng);   // A2: the A1 fire isn't rolled, the enchants are
+        for (int tries = 0; tries < 20 && !enchanted_blow.hit; ++tries) enchanted_blow = monster_blow(bare, 1, Motion::standing, enchanted, true, rng);
+        assert(enchanted_blow.hit && enchanted_blow.element_dealt[0] == 0 && enchanted_blow.element_dealt[1] == 12 && enchanted_blow.element_dealt[2] == 6 && enchanted_blow.chill_ticks > 0);
+    }
+    {                                                                  // the gear's absorb (FUN_0057bf10, after the resistance): game.exe's fields, tools/emu/gear_absorb.py game
+        const auto absorbed = [](int type, int field, int res, int pct, int flat, int mdr) {
+            Fighter worn;
+            worn.mdr = mdr;
+            if (type < 4) worn.res[std::size_t(type)] = res;
+            worn.absorb_pct[std::size_t(type)] = pct;
+            worn.absorb_flat[std::size_t(type)] = flat;
+            MonStats cast;
+            cast.elements[0] = { type, 100, field, field, 0, "A1" };
+            Rng once{ 1 };
+            return monster_blow(worn, 1, Motion::standing, cast, false, once, false, true, true).element_fine[std::size_t(type)];
+        };
+        assert(absorbed(0, 100, 25, 0, 0, 0) == 19200);                // the resistance alone: 25600 x 75 / 100
+        assert(absorbed(0, 100, 25, 20, 0, 0) == 15360);               // then 20 % of what is left (the percent comes after the resistance)
+        assert(absorbed(0, 100, 50, 0, 20, 0) == 7680);                // the flat comes off after the resistance (12,800 - 5,120), not before (10,240)
+        assert(absorbed(2, 50, 0, 60, 10, 0) == 5120);                 // the percent stops at 40 (12,800 - 5,120), then the flat 10 points (2,560)
+        assert(absorbed(1, 10, 50, 0, 100, 0) == 0);                   // the flat takes at most what is left
+        assert(absorbed(4, 2, 0, 36, 0, 3) == -164);                   // a field under 0 (the magic reduction took 3 of 2): the percent moves it toward 0
+        assert(absorbed(4, 2, 0, 0, 5, 3) == 0);                       // the flat clears it
+        // What the absorb took off a field (the record's +0x48 share, FUN_0057bf10), signed: game.exe's heal-back reads the sum (gear_absorb.py game).
+        assert(d2d::rules::elemental_took(100 * 256, 0, 25, true, 20, 0) == 3840);   // 19,200 - 15,360
+        assert(d2d::rules::elemental_took(100 * 256, 0, 50, true, 0, 20) == 5120);   // the flat 20 points
+        assert(d2d::rules::elemental_took(2 * 256, 3 * 256, 0, false, 36, 0) == -92);   // a negative field: the percent gives back (-256 - -164)
+        assert(d2d::rules::elemental_took(0, 0, 0, true, 40, 10) == 0);              // a field at or under 0 is stored 0 first
+    }
     {                                                                  // the physical roll (FUN_0057b420): min << 8 + rand((max - min) << 8), the top never rolled
         MonStats fallen;
         fallen.a1_min = 1; fallen.a1_max = 2;
@@ -762,6 +918,22 @@ int main(int argc, char** argv) try {
         blows = { blow_of() };
         pool = 2 * 256;                                                // a pool under the flat: the flat still takes its 2 hp off the rest
         assert(absorb_blows(blows, pool, false) == 512 && blows[0].damage * 256 + blows[0].frac == reduce_fine(blow_hit.raw - 512, 50, 2));
+    }
+    {                                                                  // Corpse Explosion's blow (FUN_005c4df0)
+        Monsters table;
+        table.types.resize(1);
+        table.lvl.resize(31);
+        table.types[0].diff[0].min_hp = 50;
+        table.types[0].diff[0].max_hp = 150;
+        table.lvl[30].hit_points[0] = 1000;                           // level 30: 500..1500, averaged: 1000 points
+        assert(corpse_life_fine(table, 0, 0, 30) == 1000 * 256);
+        Rng seed{ 99 }, same{ 99 };
+        const int roll = same(1000 * 256 * 80 / 100 - 1000 * 256 * 60 / 100);
+        assert(corpse_blast_fine(1000 * 256, 60, 80, seed, 30, 40) == 1000 * 256 * 60 / 100 + roll && seed.low == same.low);
+        Rng above{ 99 };                                               // a corpse at 30 by a level-15 caster: half
+        assert(corpse_blast_fine(1000 * 256, 60, 80, above, 30, 15) == (1000 * 256 * 60 / 100 + roll) / 2);
+        Rng flat{ 99 };                                                // calc1 == calc2: no draw
+        assert(corpse_blast_fine(1000 * 256, 70, 70, flat, 30, 40) == 1000 * 256 * 70 / 100 && flat.low == 99);
     }
     {                                                                  // a fixed record (Corpse Explosion FUN_005c4d10, Diablo's cold FUN_005cce80): not FUN_0057b420's roll
         const Fighter bare;
@@ -1009,6 +1181,18 @@ int main(int argc, char** argv) try {
         Rng hit_rng{ 3 };
         const auto chilled = player_blow(cold_hand, resists, 1, hit_rng);
         assert(chilled.hit && chilled.chill_ticks == 12);   // 50 less 75 %, no cold point left
+    }
+    {   // A hireling's blow on a MonStats boss: each field x HireableBossDamagePercent before the resistance (FUN_0057c060)
+        Fighter hireling = simple_fighter(40, 40, 100000);
+        hireling.elem[0] = { 20, 20 };
+        Target boss;
+        boss.res[0] = 50; boss.res[2] = 50;
+        boss.pair_pct = 25;                              // Hell's
+        Rng merc_rng{ 3 };
+        const auto struck = player_blow(hireling, boss, 1, merc_rng);
+        assert(struck.hit && struck.phys == 10 && struck.damage == 5 + 2);   // 40 x 25 % = 10, half resisted; fire 20 -> 5 -> 2
+        const auto shot = missile_blow(MissileDamage{ .phys_lo = 40 << 8, .phys_hi = 40 << 8, .etype = 0, .elo = 20 << 8, .ehi = 20 << 8 }, boss, {}, merc_rng);
+        assert(shot.damage == 5 + 2);
     }
     std::puts("ok");
 } catch (const std::exception& error) {

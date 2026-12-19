@@ -14,20 +14,39 @@ add_library(game STATIC
     ai/act3.cpp
     ai/act4.cpp
     ai/act5.cpp
+    ai/search.cpp
+    character/character.cpp
+    character/character_store.cpp
+    client_ask.cpp
+    effect_policy.cpp
     fight/deaths.cpp
+    fight/direct.cpp
+    fight/gear_auras.cpp
+    fight/item_casts.cpp
     fight/merc.cpp
     fight/missiles.cpp
     fight/pets.cpp
     fight/setup.cpp
+    fight/skill_checks.cpp
     fight/states.cpp
     fight/strike.cpp
     fight/summons.cpp
     fight/tick.cpp
+    gamedata/function_ids.cpp
     gamedata/gamedata.cpp
     gamedata/gamedata_load.cpp
+    items/inventory.cpp
+    items/item_text.cpp
+    items/loot.cpp
     objgroups.cpp
+    protocol.cpp
+    replication.cpp
+    roof_pops.cpp
+    skill_text.cpp
+    world/clickables.cpp
     world/commands.cpp
     world/objects.cpp
+    world/party.cpp
     world/quests/act1.cpp
     world/quests/act2.cpp
     world/quests/act3.cpp
@@ -36,6 +55,7 @@ add_library(game STATIC
     world/quests/shared.cpp
     world/setup.cpp
     world/tick.cpp
+    world/tomes.cpp
     world/travel.cpp
     world/view.cpp
 )
@@ -46,7 +66,8 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
                                 PROPERTIES COMPILE_OPTIONS -Wno-error=maybe-uninitialized)
 endif()
 target_include_directories(game PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/character
-                                       ${CMAKE_CURRENT_SOURCE_DIR}/gamedata ${CMAKE_CURRENT_SOURCE_DIR}/npc)
-target_link_libraries(game PUBLIC log mpq d2s rules drlg txt userdir install_detect cof compcode ds1 dt1 tbl)
+                                       ${CMAKE_CURRENT_SOURCE_DIR}/gamedata ${CMAKE_CURRENT_SOURCE_DIR}/items
+                                       ${CMAKE_CURRENT_SOURCE_DIR}/npc)
+target_link_libraries(game PUBLIC log mpq d2s rules drlg txt txtbin userdir install_detect cof compcode ds1 dt1 tbl)
 target_compile_features(game PUBLIC cxx_std_${CMAKE_CXX_STANDARD})
-d2d_check_headers(game_headers SUBDIRS character fight gamedata npc world LINK game)
+d2d_check_headers(game_headers SUBDIRS ai character fight gamedata items npc world LINK game)

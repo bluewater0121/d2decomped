@@ -18,40 +18,47 @@
 #include "handheld_script.hpp"
 #include "handheld_hud.hpp"
 #include "handheld_menu.hpp"
-#include "audio.hpp"
+#include "audio/audio.hpp"
 #include "build_info.hpp"
 #include "common.hpp"
-#include "controls.hpp"
-#include "cursor.hpp"
 #include "devctl/verbs.hpp"
-#include "frontend.hpp"
-#include "gamepad.hpp"
-#include "gamepad_map.hpp"
-#include "hw_cursor.hpp"
-#include "keyconfig.hpp"
+#include "frontend/cinematics_rules.hpp"
+#include "frontend/frontend.hpp"
+#include "frontend/lobby.hpp"
+#include "frontend/roster.hpp"
+#include "frontend/title_rules.hpp"
+#include "frontend/video.hpp"
+#include "input/cursor_anim.hpp"
+#include "input/gamepad.hpp"
+#include "input/gamepad_map.hpp"
+#include "input/hw_cursor.hpp"
+#include "input/keyconfig.hpp"
+#include "input/pointer_events.hpp"
+#include "input/touch/input.hpp"
+#include "items/cursor.hpp"
 #include "load.hpp"
-
+#include "options.hpp"
+#include "panels/controls.hpp"
 #include <malloc.h>
-#include "lobby.hpp"
 #include "platform.hpp"
-#include "roster.hpp"
+#include "render/world_view.hpp"
 #include "scene.hpp"
-#include "touch_input.hpp"
-#include "town.hpp"
+#include "session.hpp"
 #include "ui.hpp"
-#include "video.hpp"
 #include "watchdog.hpp"
 #include "window.hpp"
-#include "world_view.hpp"
 
 #include <character_name.hpp>
 #include <d2s.hpp>
 #include <d2s_items.hpp>
+#include <d2s_write.hpp>
 #include <devctl.hpp>
 #include <install.hpp>
 #include <join.hpp>
 #include <lan.hpp>
+#include <language.hpp>
 #include <log.hpp>
+#include <log_file.hpp>
 #include <mpq.hpp>
 #include "handheld_prof.hpp"
 #include <palette.hpp>
@@ -60,21 +67,21 @@
 #include <sentry.h>
 #endif
 #include <sound_ids.hpp>
-#include <switches.hpp>
 #include <tcp.hpp>
 #include <userdir.hpp>
-
-#include <CLI/CLI.hpp>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#ifdef D2D_WITH_SENTRY
 #include <condition_variable>
+#endif
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -82,13 +89,14 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
-#include <functional>
 #include <future>
 #include <initializer_list>
 #include <ios>
 #include <iterator>
 #include <map>
+#ifdef D2D_WITH_SENTRY
 #include <mutex>
+#endif
 #include <optional>
 #include <random>
 #include <span>
@@ -131,6 +139,16 @@ unsigned int _newlib_heap_size_user = 300 * 1024 * 1024;
 #endif
 
 namespace {
+
+// The frame as it goes to the screen (and a screenshot): through the display ramp, DirectDraw's on the
+// whole picture (FUN_006be190, Palette::ramp_rgba). The frame itself keeps the palette's colours, so
+// a blend through the PL2 tables finds them (palette::Blender).
+const std::vector<std::uint8_t>& shown_frame(const std::vector<std::uint8_t>& framebuffer) {
+    static std::vector<std::uint8_t> shown;
+    shown = framebuffer;
+    d2d::palette::Palette::ramp_rgba(shown);
+    return shown;
+}
 
 #ifdef D2D_WITH_SENTRY
 std::string cpu_model() {
@@ -397,15 +415,28 @@ struct SentryFrameAttachment {
 // through without threading extra parameters everywhere.
 static std::string g_start_screen;
 static bool        g_video = true;          // startup cinematics (--no-video / cfg video = 0)
+
+// A localized video (FUN_0042fd10, d2d_endgame_archive_open):
+// data\local\video\<code>\<file>, else the fallback folder's (ENG, or
+// CHI for English); the last one tried when neither is there.
+static std::string localized_video(const d2d::mpq::Stack& mpqs, int language, std::string_view file) {
+    std::string path = std::format(R"(data\local\video\{}\{})", d2d::game::language_code(language), file);
+    if (mpqs.contains(path)) return path;
+    return std::format(R"(data\local\video\{}\{})", d2d::game::language_fallback_code(language), file);
+}
+
 static fs::path    g_user_dir;
 static pad::Config g_pad_config;          // d2d.cfg pad_* (gamepad_map.hpp load_config)
 static std::array<int, 6> g_automap_options{ 0, 0, 1, 1, 1, 0 };   // d2d.cfg automap_mode/fade/center/party/names/left (game.exe's registry)
 static bool        g_pad_controls = true;
 static bool        g_aim_hero_pick = true;  // a handheld's hero list just opened: its cursor goes to the pick
+static bool        g_direct_casts = false;    // host opt-in for touch/controller location casts
+static bool        g_dismiss_effects = false;   // host opt-in for effect dismissal
 static bool        g_click_keys = true;   // Configure Controls' Attack / Use and Right-hand Skill keys (deviations.md); off: --toggle click_keys=off
 static keys::Clicks g_click_bindings = keys::kNoClicks;   // d2d.cfg click_attack / click_skill
 static bool        g_coop_lobby = true;   // the title's "SINGLE PLAYER / COOP" and character select's co-op lobby; off: --toggle coop_lobby=off // Configure Controls' gamepad page (deviations.md); off: --toggle pad_controls=off
 static int         g_master_volume = 100, g_music_volume = 50;   // d2d.cfg master_volume / music_volume (the game menu sets them)
+static int         g_sound_mixer = 0, g_positional_bias = 50;     // d2d.cfg sound_mixer (0 or 1) / positional_bias (FUN_00514b60's defaults)
 static int         g_gamma = 155, g_contrast = 100;   // d2d.cfg gamma / contrast (DirectDraw FUN_006be190; 100 is the flat ramp)
 static int         g_start_class = -1;   // none: char-create opens with no class picked
 static std::string g_start_name;
@@ -435,7 +466,11 @@ static std::uint32_t game_seed(const d2d::d2s::Header& header) {
 }
 static int         g_scale = 1;          // window = game res * g_scale
 static SDL_ScaleMode g_scale_mode = SDL_SCALEMODE_PIXELART;   // d2d.cfg scalemode, --toggle scalemode=
+#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
+static bool        g_touch_controls = true;   // phones and tablets start on touch; d2d.cfg touch_controls = 0 turns it off
+#else
 static bool        g_touch_controls = false;
+#endif
 static bool        g_fullscreen = false; // d2d.cfg fullscreen = 1 (Alt+Enter flips and saves it)
 static bool        g_widescreen = false; // d2d.cfg widescreen = 1 / --widescreen: the game view widens to the window
 static int         g_forced_view_w = 0;  // --view-width: the widescreen width, else the window's aspect
@@ -455,7 +490,7 @@ static std::string join_error_text(const Scene& scene, const NetGame::JoinError&
         id = expansion && reason == 0x14 ? 0x5522 : expansion && reason == 0x15 ? 0x5521 : kRefused[reason];
     }
     const auto found = id ? lookup_string(scene, id) : std::nullopt;
-    return found ? u16_to_latin1(*found) : error.what;
+    return found ? u16_to_utf8(*found) : error.what;
 }
 
 static Screen parse_screen(std::string_view text) {
@@ -501,13 +536,42 @@ inline void pace_frame(std::uint64_t frame_start_ns, FrameBudget budget) {
     }
 }
 
+// Map the window safe area into the centre 800-wide touch band (logical px).
+// Widescreen spare columns live outside that band; touch input and draw_touch
+// stay 800-wide, so insets are only within [0, 800].
+void apply_safe_inset(const Window& win) {
+    touch::viewport_width = float(std::max(win.view_w, int(kScreenWidth)));
+#if SDL_VERSION_ATLEAST(3, 2, 0)   // SDL_GetWindowSafeArea and SDL_RenderCoordinatesFromWindow: since 3.2.0
+    SDL_Rect area{};
+    float left = 0, top = 0, right = 0, bottom = 0;
+    // Safe area is window points. RenderCoordinatesFromWindow lands in the
+    // logical view, same as the touch path. Pairing those points with
+    // SizeInPixels clamped a false inset and slid corner HUD inward.
+    if (!win.window || !win.renderer || !SDL_GetWindowSafeArea(win.window, &area)
+        || !SDL_RenderCoordinatesFromWindow(win.renderer, float(area.x), float(area.y), &left, &top)
+        || !SDL_RenderCoordinatesFromWindow(win.renderer, float(area.x + area.w), float(area.y + area.h), &right, &bottom)
+        || win.view_w <= 0) {
+        touch::safe_inset = {};
+        return;
+    }
+    const float max_horizontal = std::max(0.f, (touch::viewport_width - 400.f) * .5f);
+    touch::safe_inset.left = std::clamp(left, 0.f, max_horizontal);
+    touch::safe_inset.right = std::clamp(touch::viewport_width - right, 0.f, max_horizontal);
+    const auto clamp_v = [](float value) { return std::clamp(value, 0.f, 100.f); };
+    touch::safe_inset.top = clamp_v(std::max(0.f, top));
+    touch::safe_inset.bottom = clamp_v(std::max(0.f, float(kScreenHeight) - bottom));
+#else
+    (void)win;   // the 3.1 previews: no safe area, the touch layout stays put
+#endif
+}
+
 /**
  * Run the interactive window loop, routing SDL and controller input to the current screen. Touch
  * gestures and character-selection cursor ownership are resolved before gameplay and UI updates.
  */
 int run_windowed(std::vector<std::uint8_t>& framebuffer,
                  std::optional<Scene>& scene,
-                 std::future<void>& loading,
+                 std::future<std::string>& loading,
                  const fs::path& save_dir,
                  d2d::devctl::Channel& channel,
                  std::atomic<std::uint64_t>& frame_count,
@@ -535,6 +599,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
     Window win;
     win.scale_mode = g_scale_mode;
     if (!win.open(int(kScreenWidth), int(kScreenHeight), g_scale, g_fullscreen, g_widescreen, g_widescreen ? 1066 : 0)) { SDL_Quit(); return 1; }
+    apply_safe_inset(win);
     // A set cap is the sleep's alone: a present held to the next refresh after it would miss the rate.
     if (g_fps_cap > 0) SDL_SetRenderVSync(win.renderer, 0);
     SentryFrameAttachment crash_frame;
@@ -573,7 +638,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
         SDL_PumpEvents();
         SDL_Event event;
         while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_QUIT, SDL_EVENT_QUIT) > 0) quit = true;
-        if (boot_title) render_title(framebuffer, *scene, boot_title->buttons, std::uint32_t(SDL_GetTicks()));
+        if (boot_title) render_title(framebuffer, *scene, boot_title->buttons, std::uint32_t(SDL_GetTicks()), boot_title->version);
         // The handheld loads for a good while: say so over the buttons, which don't answer yet.
         if (boot_title && std::getenv("D2D_HANDHELD")) draw_loading_note(framebuffer, *scene, std::uint32_t(SDL_GetTicks()));
 #ifdef __3DS__
@@ -581,7 +646,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
         if (quit) { d2d::log::info("3ds: closed while loading"); SDL_Quit(); d2d::log::finish(); d2d_3ds_leave(); }   // the loader still reads: no heap freed under it
         handheld_present(framebuffer, int(kScreenWidth), int(kScreenHeight), 0, false, nullptr, int(kScreenWidth), 0, 0);
 #else
-        SDL_UpdateTexture(win.texture, nullptr, framebuffer.data(), int(kScreenWidth * 4));
+        SDL_UpdateTexture(win.texture, nullptr, shown_frame(framebuffer).data(), int(kScreenWidth * 4));
         SDL_RenderClear(win.renderer);
         SDL_RenderTexture(win.renderer, win.texture, nullptr, nullptr);
         SDL_RenderPresent(win.renderer);
@@ -590,7 +655,17 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
         if (++frame_count == 1) d2d::log::info("First frame presented at {} ms after launch.", d2d::log::ms());
         SDL_Delay(10);
     }
-    if (loading.valid()) loading.get();
+    // A table that didn't load leaves the rest of GameData empty (its monsters, the
+    // saves' items): say so and stop, rather than crash on the first read of it.
+    if (const std::string load_error = loading.valid() ? loading.get() : std::string{}; !load_error.empty()) {
+        const auto message = std::format("Couldn't load the Diablo II game tables:\n{}\n\n"
+                                         "d2d needs Diablo II with the 1.14d patch; a modded install's tables may not load. "
+                                         "The log has the details.",
+                                         load_error);
+        if (std::string_view(SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "") != "dummy")   // --headless: the log only
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "d2d", message.c_str(), win.window);
+        return 1;
+    }
     // A handheld builds a level when it's gone to (no building ahead): the wait shows Loading, on this thread only.
     if (std::getenv("D2D_HANDHELD") && scene) {
         d2d::game::g_free_memory = [&scene] {
@@ -622,6 +697,8 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
     audio.async_reads = std::getenv("D2D_HANDHELD") != nullptr;   // a sound's file read on a worker, not in the frame
     audio.master_volume = g_master_volume;
     audio.music_volume = g_music_volume;
+    audio.sound_mixer = g_sound_mixer;
+    audio.positional_bias = g_positional_bias;
     audio.apply_volume();
     if (scene)
         g_on_button_press = [&] { audio.play_file(audio.ui_sounds, *scene, R"(data\global\sfx\cursor\button.wav)"); };
@@ -630,32 +707,41 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
     Screen screen = g_start_screen.empty() ? Screen::Title
                                             : parse_screen(g_start_screen);
     // Startup cinematics, as FUN_00435230 plays them: the Blizzard and
-    // Blizzard North logos, then the D2 intro if it hasn't been seen, else
-    // (LoD) the expansion intro if that hasn't. game.exe keeps "seen" in
+    // Blizzard North logos, then the D2 intro on the first run
+    // (FUN_0042fa40), else (LoD, which d2d always has) the expansion intro
+    // when FUN_0042fab0 says so, which game.exe's own bits never do
+    // (cinematics_rules.hpp). game.exe keeps "seen" in
     // the registry; we keep it in <user dir>/cinematics_seen. The files are
     // 640x480 (logos) and 640x292 (intros, letterboxed); shown at 800x600
     // like D2 does in its 640x480 video mode, scaled up.
     d2d::mpq::Stack video_mpqs;
     std::vector<std::string> video_queue;
     if (scene) {
-        // One that won't open (cut short, unreadable) goes without its videos.
+        // One that won't open (cut short, unreadable) goes without its videos. Under -direct a loose
+        // video streams first, as Storm's open looks under the game folder before any archive.
+        if (scene->direct) video_mpqs.push_directory(scene->data_dir);
         for (const char* name : { "d2xvideo.mpq", "d2video.mpq" })
             if (const auto path = d2d::install::find_file(scene->data_dir, name)) {
                 try { video_mpqs.push(*path); }
                 catch (const std::exception& error) { d2d::log::warn("{}; its videos are skipped", error.what()); }
             }
     }
+    std::array<std::string, kCinematicVideo.size()> cinematic_video;
+    for (std::size_t movie = 0; movie < cinematic_video.size(); ++movie)
+        cinematic_video[movie] = localized_video(video_mpqs, scene ? scene->language : 0, kCinematicVideo[movie]);
     if (scene && !video_mpqs.empty() && g_video && (g_start_screen.empty() || g_start_screen == "video")) {
         video_queue = { R"(Data\Local\Video\New_BLIZ640x480.bik)", R"(Data\Local\Video\BlizNorth640x480.bik)" };
         std::string seen;
         if (std::ifstream file(g_user_dir / "cinematics_seen"); file) std::getline(file, seen, '\0');
-        const char* intro = R"(data\local\video\ENG\d2intro640x292.bik)";
-        const char* xintro = R"(data\local\video\ENG\D2x_Intro_640x292.bik)";
+        const std::string& intro = cinematic_video[0];
+        const std::string& xintro = cinematic_video[5];
         std::string mark;
-        if (seen.find("d2intro") == std::string::npos && video_mpqs.contains(intro)) {
-            video_queue.push_back(intro); mark = "d2intro";
-        } else if (seen.find("d2xintro") == std::string::npos && video_mpqs.contains(xintro)) {
-            video_queue.push_back(xintro); mark = "d2xintro";
+        if (seen.find("d2intro") == std::string::npos) {     // FUN_0042fa40 marks it, played or not
+            if (video_mpqs.contains(intro)) video_queue.push_back(intro);
+            mark = "d2intro";
+        } else if (d2d::client::startup_lod_intro_due(d2d::client::cinematics_bits(cinematics_unlocked(seen)))
+                   && video_mpqs.contains(xintro)) {
+            video_queue.push_back(xintro); mark = "d2xintro";    // FUN_004334e0: | 0x80
         }
         if (!mark.empty()) {
             std::error_code error;
@@ -680,6 +766,8 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
     CinematicsUI cin_ui = scene ? cinematics_ui(*scene, cinematics_unlocked(read_seen())) : CinematicsUI{};
     Screen last_screen = screen;
     Mouse  mouse;
+    CursorAnim cursor_anim;                       // the hand's animation (FUN_00468310)
+    std::pair<int, int> cursor_seen{ -1, -1 };     // the mouse at the last draw: a move there is FUN_00468840's
     Gamepads gamepads;
     pad::Mapper pad_mapper{ g_pad_config };
     std::array<bool, std::size_t(pad::Button::Count)> pad_capture_held{};   // last frame's buttons, for Configure Controls' pad edit
@@ -708,7 +796,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
     CharCreateUI character;
     if (scene) {
         auto tbl_label = [&](std::uint16_t id, const char* fallback) {
-            if (auto found = lookup_string(*scene, id)) return u16_to_latin1(*found);
+            if (auto found = lookup_string(*scene, id)) return u16_to_utf8(*found);
             return std::string(fallback);
         };
         character.cancel_label   = tbl_label(0x13ed, "EXIT");
@@ -747,7 +835,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
             }
     if (scene) {
         auto tbl_label = [&](std::uint16_t id, const char* fallback) {
-            if (auto found = lookup_string(*scene, id)) return u16_to_latin1(*found);
+            if (auto found = lookup_string(*scene, id)) return u16_to_utf8(*found);
             return std::string(fallback);
         };
         csu.create_label   = tbl_label(0x2a50, "CREATE NEW");
@@ -782,6 +870,8 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
         csu.yes_label   = tbl_label(0x142e, "YES");
         csu.popup_no    = Button{ 281, rec_top(337, 32), 96, 32, nullptr, &scene->cancel_button };
         csu.popup_yes   = Button{ 421, rec_top(337, 32), 96, 32, nullptr, &scene->cancel_button };
+        csu.convert_text = { tbl_label(0x58ce, "Warning:  Once you convert a character to expansion, you cannot play it in original Diablo II games."), tbl_label(0x58cf, ""),
+                             tbl_label(0x58d0, "Are you sure you wish to continue?") };
         csu.difficulty_heading = tbl_label(0x2723, "SELECT DIFFICULTY");
         for (int index = 0; index < 3; ++index) {
             static constexpr int kBottom[3] = { 297, 340, 383 };
@@ -798,49 +888,51 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
     // IMKCFRunLoopWakeUpReliable"). It was left on permanently as a
     // beachball suspect; that beachball was the pan-left float loop.
     bool text_active = false;
-    Town town(scene ? &*scene : nullptr, character, g_start_cam_x, g_start_cam_y);
+    ClientSession session(scene ? &*scene : nullptr, character, g_start_cam_x, g_start_cam_y);
     // A handheld: a level build out of memory lets every level far behind go first (World::let_far_levels_go).
-    if (std::getenv("D2D_HANDHELD")) d2d::game::g_let_levels_go = [&town] { town.world.let_far_levels_go(std::uint32_t(SDL_GetTicks()), true); };
-    town.set_pad_config(g_pad_config);
-    town.touch_enabled = g_touch_controls;
+    if (std::getenv("D2D_HANDHELD")) d2d::game::g_let_levels_go = [&session] { session.world.let_far_levels_go(std::uint32_t(SDL_GetTicks()), true); };
+    session.set_pad_config(g_pad_config);
+    session.touch_enabled = g_touch_controls;
     if (g_lan_host_port > 0) {
         if (auto listening = d2d::net::lan::Host::listen(std::uint16_t(g_lan_host_port))) {
-            town.lan_host.emplace(std::move(*listening));
+            session.lan_host.emplace(std::move(*listening));
             d2d::log::info("lan: hosting on port {} ({})", g_lan_host_port, d2d::net::own_address());
         } else d2d::log::warn("lan: can't host on port {}: {}", g_lan_host_port, listening.error());
     }
     // The left button is down while a source holds it: the physical button or an Attack / Use key.
-    const auto attack_key_held = [&] { return std::ranges::any_of(town.click_keys[keys::kClickAttack], key_held); };
-    // A pad's seat; a new seat's player picks their character (Town::coop_seat's roster).
+    const auto attack_key_held = [&] { return std::ranges::any_of(session.click_keys[keys::kClickAttack], key_held); };
+    // A pad's seat; a new seat's player picks their character (ClientSession::coop_seat's roster).
     const auto take_seat = [&](const Gamepads::Pad& pad) {
-        if (const int seat = seats.connect(pad.key, int(pad.id)); seat > 0) town.coop_seat(seat, seats.colour(seat), gamepads.sample(pad.id));
+        if (const int seat = seats.connect(pad.key, int(pad.id)); seat > 0) session.coop_seat(seat, seats.colour(seat), gamepads.sample(pad.id));
     };
     // The characters' saves (character_store.hpp): the World writes through
     // it when the player leaves the game or quits; the roster is read again.
     const CharacterStore characters{ save_dir, scene && scene->item_tables ? &*scene->item_tables : nullptr };
-    town.world.characters = g_no_save ? nullptr : &characters;
-    town.world.autoloot_gold = g_autoloot;
+    session.world.characters = g_no_save ? nullptr : &characters;
+    session.world.autoloot_gold = g_autoloot;
+    session.world.direct_casts = g_direct_casts;
+    session.world.dismiss_effects = g_dismiss_effects;
     if (!g_no_save) {
-        town.cfg_file = g_user_dir / "d2d.cfg";
+        session.cfg_file = g_user_dir / "d2d.cfg";
         d2d::userdir::Config cfg;
-        d2d::userdir::load_cfg(town.cfg_file, cfg);
-        town.hireling_hint = cfg["popup_hireling"] != "1";   // FUN_004939b0 reads the registry's PopupHireling each game
+        d2d::userdir::load_cfg(session.cfg_file, cfg);
+        session.hireling_hint = cfg["popup_hireling"] != "1";   // FUN_004939b0 reads the registry's PopupHireling each game
     }
-    if (g_click_keys) town.click_keys = g_click_bindings;
-    if (!g_no_save) town.key_dir = save_dir;                 // <name>.key and default.key beside the saves, as game.exe keeps them
-    town.pad_controls_page = g_pad_controls;
-    town.click_keys_on = g_click_keys;
-    town.shot_dir = g_user_dir / "screenshots";
-    for (int option = 0; option < 5; ++option) town.game_menu.value[4][std::size_t(option) + 1] = g_automap_options[std::size_t(option)];
-    town.automap.left = g_automap_options[5] != 0;
+    if (g_click_keys) session.click_keys = g_click_bindings;
+    if (!g_no_save) session.key_dir = save_dir;                 // <name>.key and default.key beside the saves, as game.exe keeps them
+    session.pad_controls_page = g_pad_controls;
+    session.click_keys_on = g_click_keys;
+    session.shot_dir = g_user_dir / "screenshots";
+    for (int option = 0; option < 5; ++option) session.game_menu.value[4][std::size_t(option) + 1] = g_automap_options[std::size_t(option)];
+    session.automap.left = g_automap_options[5] != 0;
     // A joined game: the host keeps the character and sends its save back
     // (B3) now and then and on leaving; each whole one goes to disk
     // (FUN_0045c520 writes <save dir><name>.d2s).
     auto write_save_back = [&] {
-        if (!town.net_game) return;
-        auto bytes = town.net_game->session.take_save_back();
+        if (!session.net_game) return;
+        auto bytes = session.net_game->session.take_save_back();
         if (!bytes || g_no_save) return;
-        const auto& name = town.net_game->session.name();
+        const auto& name = session.net_game->session.name();
         if (auto error = characters.save_bytes(name, std::as_bytes(std::span(*bytes))); !error.empty())
             d2d::log::warn("net: {}'s save from the host not written: {}", name, error);
         else d2d::log::info("net: wrote {}'s save from the host ({} bytes)", name, bytes->size());
@@ -849,11 +941,12 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
         // --start-screen ingame: a new character of the class and name given,
         // made as char-create's OK makes one (unsaved until the game saves).
         static_cast<Character&>(character) = made_character(*scene, kUiToSaveClass[std::size_t(std::max(character.selected, 0))],
-                                                            character.name.empty() ? std::string("Tester") : character.name, character.hardcore, character.expansion, town.rng);
+                                                            character.name.empty() ? std::string("Tester") : character.name, character.hardcore, character.expansion, session.rng);
         set_map_seed(*scene, game_seed(character.header), character.header.active_difficulty());
-        town.enter();
+        session.enter();
     }
     std::array<bool, 8> frontend_played{};   // title-screen ambience picks
+    bool frontend_restart = true;             // the playlist starts at track 0 (frontend_track)
     std::uint32_t last_ms = 0;
 
     // Watchdog — writes to stderr the second the main thread stops
@@ -878,9 +971,15 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
             }
         }
     });
+    // An exception out of here (main's catch) mustn't meet a joinable thread: std::terminate.
+    struct StopWatchdog {
+        std::atomic<bool>& stop;
+        std::thread& thread;
+        ~StopWatchdog() { stop.store(true, std::memory_order_relaxed); if (thread.joinable()) thread.join(); }
+    } stop_watchdog{ watchdog_stop, watchdog };
 
     // Input, debug and state verbs for scripted tests (devctl/verbs.hpp).
-    register_game_verbs(channel, win, screen, csu, character, town, scene, audio);
+    register_game_verbs(channel, win, screen, csu, character, session, scene, audio);
 
     while (!quit) {
         // Signal-driven quit — Ctrl-C / SIGTERM. The atomic write from
@@ -891,7 +990,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
         const std::uint32_t frame_start_ms = std::uint32_t(frame_start_ns / 1'000'000);
         // Toggled inside the `input` timing window, so any IME cost of the
         // switch itself shows up there.
-        if (const bool want = screen == Screen::CharCreate || (screen == Screen::InGame && (town.chat_typing || town.coop_typing() || town.gold_box))
+        if (const bool want = screen == Screen::CharCreate || (screen == Screen::InGame && (session.chat_typing || session.coop_typing() || session.gold_box))
                                || (screen == Screen::CharSelect && lobby.typing())
                            || (screen == Screen::TcpIp && tcpip.box_open); want != text_active) {
             if (want) {
@@ -899,7 +998,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 const int side = screen == Screen::InGame ? (win.view_w - int(kScreenWidth)) / 2 : 0;
                 const SDL_Rect field = screen == Screen::CharCreate ? SDL_Rect{ 319, rec_top(519, 26), 169, 26 }
                                      : screen == Screen::TcpIp      ? SDL_Rect{ 300, rec_top(268, 20), 200, 20 }
-                                     : town.gold_box                 ? SDL_Rect{ 258 + side, 212, 100, 16 }        // the gold box's amount
+                                     : session.gold_box                 ? SDL_Rect{ 258 + side, 212, 100, 16 }        // the gold box's amount
                                      : SDL_Rect{ 0x7f + side, int(kScreenHeight) - 0x67, int(kScreenWidth) - 0xff, 0x2f };   // the chat line
                 float left = 0, top = 0, right = 0, bottom = 0;
                 SDL_RenderCoordinatesToWindow(win.renderer, float(field.x), float(field.y), &left, &top);
@@ -915,7 +1014,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
         // A handheld: the menus' backgrounds, logo and fire let go while a game is on, read again for the menus.
         if (static const bool handheld_art = std::getenv("D2D_HANDHELD") != nullptr; handheld_art && scene) {
             static bool art_dropped = false;
-            if (!art_dropped && screen == Screen::InGame && town.have_world) {
+            if (!art_dropped && screen == Screen::InGame && session.have_world) {
                 const auto before = std::size_t(mallinfo().uordblks);
                 drop_menu_art(*scene);
                 art_dropped = true;
@@ -931,6 +1030,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
         mouse.press_this_frame = false;
         mouse.release_this_frame = false;
         mouse.rpress_this_frame = false;
+        mouse.rrelease_this_frame = false;
         mouse.wheel = 0;
         // A handheld tap whose lift came in the same frame as its touch: the lift is this frame's, so the button saw
         // it held for one frame first (quick taps on the store's tabs did nothing at 5 fps: the emulator's scripted runs).
@@ -942,9 +1042,14 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
         current_phase.store(std::uint32_t(MainPhase::PollEvents),
                             std::memory_order_relaxed);
         bool mouse_took_over = false;   // the mouse moved or clicked this frame: it ends the pad's field mode
-        town.touch_input.frame();
+        session.touch_input.frame();
         SDL_Event event;
-        while (SDL_PollEvent(&event)) {
+        // A press ends the frame's poll before the next pointer event (pointer_events.cpp, #545).
+        const auto press_waits = [&mouse] {
+            SDL_Event next;
+            return SDL_PeepEvents(&next, 1, SDL_PEEKEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) == 1 && waits_for_next_frame(mouse, next.type);
+        };
+        while (!press_waits() && SDL_PollEvent(&event)) {
             {   // Input someone gave (the kept panel page, handheld_hud.hpp): not a resting stick's small drift, which
                 // a 3DS's circle pad sends every frame (the page then never kept), nor the window's own events.
                 const auto type = event.type;
@@ -964,8 +1069,14 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
             const bool finger_event = event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_UP || event.type == SDL_EVENT_FINGER_MOTION || event.type == SDL_EVENT_FINGER_CANCELED;
             const float finger_x = finger_event ? event.tfinger.x : -1.f, finger_y = finger_event ? event.tfinger.y : -1.f;
             SDL_ConvertEventToRenderCoordinates(win.renderer, &event);
+            // Android's Back (key or gesture) is Esc: in game the open panel closes, else
+            // the game menu opens; in the menus one screen back. It is no keyboard: the
+            // touch controls stay (no last_device change below).
+            const bool back_key = (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && event.key.key == SDLK_AC_BACK;
+            if (back_key) { event.key.key = SDLK_ESCAPE; event.key.scancode = SDL_SCANCODE_ESCAPE; }
             // Widescreen: mouse x counts from the centre 800x600, where the UI is.
-            const float view_off = float(win.view_w - int(kScreenWidth)) / 2;
+            const int view_off_pixels = (win.view_w - int(kScreenWidth)) / 2;   // whole pixels, as the view's own offset
+            const auto view_off = float(view_off_pixels);
             if (event.type == SDL_EVENT_MOUSE_MOTION) {
                 event.motion.x -= view_off;
                 if (event.motion.xrel != 0 || event.motion.yrel != 0) roster_navigation = false;
@@ -1004,15 +1115,15 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                         BottomMap::Touch how = BottomMap::kClick;
                         if (g_bottom_map.to_frame(touch_x, touch_y, frame_x, frame_y, &how)) {
                             if (how == BottomMap::kStash) {            // Put in stash / Take out: the thing under the cursor across
-                                if (down) { (void)town.handheld_stash_move(mouse.x, mouse.y); pad_in_use = false; mouse_took_over = true; }
+                                if (down) { (void)session.handheld_stash_move(mouse.x, mouse.y); pad_in_use = false; mouse_took_over = true; }
                                 continue;
                             }
                             if (how == BottomMap::kSell) {             // Sell for N: the bag's thing under the cursor, sold
-                                if (down) { (void)town.handheld_sell(mouse.x, mouse.y); pad_in_use = false; mouse_took_over = true; }
+                                if (down) { (void)session.handheld_sell(mouse.x, mouse.y); pad_in_use = false; mouse_took_over = true; }
                                 continue;
                             }
                             if (how == BottomMap::kBuy) {              // Buy for N: the store's thing under the cursor, bought (as the pad's X)
-                                if (down) { town.pad_trade(mouse.x, mouse.y); pad_in_use = false; mouse_took_over = true; }
+                                if (down) { session.pad_trade(mouse.x, mouse.y); pad_in_use = false; mouse_took_over = true; }
                                 continue;
                             }
                             if (how == BottomMap::kUse) {              // the page's Use button: a right click where the cursor is
@@ -1021,7 +1132,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                             }
                             // Something not under the cursor yet, with an empty hand: the cursor goes there, and its hover text shows.
                             const bool elsewhere = std::abs(frame_x - mouse.x) > 14 || std::abs(frame_y - mouse.y) > 14;
-                            if (down && (how == BottomMap::kMove || (how == BottomMap::kLookFirst && elsewhere && !town.held))) {
+                            if (down && (how == BottomMap::kMove || (how == BottomMap::kLookFirst && elsewhere && !session.held))) {
                                 mouse.x = frame_x; mouse.y = frame_y; pad_in_use = false; mouse_took_over = true;
                                 d2d::log::info("page touch: the cursor to {}, {} ({})", frame_x, frame_y, how == BottomMap::kMove ? "turn" : "look");
                                 continue;
@@ -1049,26 +1160,38 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 }
                 continue;
             }
-            if (town.touch_enabled && screen == Screen::InGame) {
-                if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) { town.touch_input.clear(); town.touch_item_finger = -1; }
+            if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST && screen == Screen::InGame) { session.pad.teleport.clear(); session.loot_chooser.clear(); session.touch_effect.cancel(); session.touch_get_hold.clear(); session.cancel_touch_item(); }
+            if (session.touch_enabled && screen == Screen::InGame) {
+                if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+                    session.touch_cancel_skill_chase(); session.touch_stop_skill_chase(false);
+                    session.touch_teleport.clear(); session.touch_skill_hold.clear();
+                    session.touch_input.clear(); session.touch_item_finger = -1; session.touch_fingers = 0;
+                    session.touch_pointer = {}; session.touch_sheet = {}; session.touch_item_drag = false;
+                }
                 if ((event.type == SDL_EVENT_MOUSE_MOTION && event.motion.which == SDL_TOUCH_MOUSEID) ||
                     ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) && event.button.which == SDL_TOUCH_MOUSEID)) continue;
                 // Sidecar/Pencil may arrive as a single pointer rather than SDL fingers.
-                // Reserve a distinct owner; never synthesize a second finger.
+                // While touch is last, keep those packets as owner -2 so a leftover mouse
+                // packet cannot hand the seat to keyboard/mouse.
+                const bool touch_last = session.last_device == touch::LastDevice::Touch;
+                const bool pointer_held = session.touch_input.owns(-2);
                 if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) && event.button.button == SDL_BUTTON_LEFT) {
-                    const auto phase = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? touch::Phase::Down : touch::Phase::Up;
-                    if (town.touch_event(-2, phase, event.button.x, event.button.y)) continue;
+                    const bool down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+                    if ((down && touch_last) || (!down && (touch_last || pointer_held))) {
+                        const auto phase = down ? touch::Phase::Down : touch::Phase::Up;
+                        if (session.touch_event(-2, phase, touch::to_viewport_x(event.button.x), event.button.y)) continue;
+                    }
                 }
-                if (event.type == SDL_EVENT_MOUSE_MOTION && (event.motion.state & SDL_BUTTON_LMASK))
-                    if (town.touch_event(-2, touch::Phase::Move, event.motion.x, event.motion.y)) continue;
+                if ((touch_last || pointer_held) && event.type == SDL_EVENT_MOUSE_MOTION && (event.motion.state & SDL_BUTTON_LMASK))
+                    if (session.touch_event(-2, touch::Phase::Move, touch::to_viewport_x(event.motion.x), event.motion.y)) continue;
                 if (event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_UP ||
                     event.type == SDL_EVENT_FINGER_MOTION || event.type == SDL_EVENT_FINGER_CANCELED) {
-                    pad_in_use = true;
+                    session.last_device = touch::LastDevice::Touch;
                     const auto phase = event.type == SDL_EVENT_FINGER_DOWN ? touch::Phase::Down : event.type == SDL_EVENT_FINGER_UP ? touch::Phase::Up
                                      : event.type == SDL_EVENT_FINGER_MOTION ? touch::Phase::Move : touch::Phase::Cancel;
-                    const float touch_x = event.tfinger.x - view_off, touch_y = event.tfinger.y;
-                    if (town.touch_event(std::int64_t(event.tfinger.fingerID), phase, touch_x, touch_y)) continue;
-                    mouse.x = int(touch_x); mouse.y = int(touch_y);
+                    const float touch_x = event.tfinger.x, touch_y = event.tfinger.y;
+                    if (session.touch_event(std::int64_t(event.tfinger.fingerID), phase, touch_x, touch_y)) continue;
+                    mouse.x = int(touch::to_legacy_x(touch_x)); mouse.y = int(touch_y);
                     if (phase == touch::Phase::Down) { mouse.down = true; mouse.press_this_frame = true; }
                     if (phase == touch::Phase::Up) { mouse.down = false; mouse.release_this_frame = true; }
                     if (phase == touch::Phase::Cancel) mouse.down = false;
@@ -1076,66 +1199,80 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 }
             }
             gamepads.handle_event(event);
-            if (event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) { pad_in_use = false; mouse_took_over = true; }
-            if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) pad_in_use = false;
+            const bool touch_mouse = (event.type == SDL_EVENT_MOUSE_MOTION && event.motion.which == SDL_TOUCH_MOUSEID)
+                || ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) && event.button.which == SDL_TOUCH_MOUSEID);
+            const bool touch_busy = session.touch_enabled && (session.touch_fingers > 0 || session.touch_pointer.active || session.touch_sheet.open);
+            if ((event.type == SDL_EVENT_MOUSE_MOTION || event.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+                && !touch_mouse && !touch_busy) {
+                pad_in_use = false; mouse_took_over = true;
+                session.last_device = touch::LastDevice::MouseKeyboard;
+            }
+            if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && !back_key) {
+                pad_in_use = false;
+                session.last_device = touch::LastDevice::MouseKeyboard;
+            }
             // The click keys (deviations.md improvement 15): a key or mouse button bound to
             // Attack / Use clicks the left button (held while it's held), Right-hand Skill
             // the right; not while typing or in Configure Controls, where it's a key to bind.
-            if (bool down = false; screen == Screen::InGame && town.click_keys_on) {
-                if (const int click = click_event(event, town.click_keys, down); click >= 0) {
-                    const bool live = !text_active && !town.controls.open;
+            if (bool down = false; screen == Screen::InGame && session.click_keys_on) {
+                if (const int click = click_event(event, session.click_keys, down); click >= 0) {
+                    const bool live = !text_active && !session.controls.open;
                     if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) { mouse.x = int(event.button.x); mouse.y = int(event.button.y); }
                     if (click == keys::kClickAttack && !down && mouse.down && !attack_key_held()
                         && !(SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK)) { mouse.down = false; mouse.release_this_frame = true; }
                     if (live && down && !(event.type == SDL_EVENT_KEY_DOWN && event.key.repeat)) {
                         if (click == keys::kClickAttack) { mouse.down = true; mouse.press_this_frame = true; }
-                        else mouse.rpress_this_frame = true;
+                        else mouse.rpress_this_frame = mouse.rdown = true;
                     }
                     if (live || !down) continue;
                 }
             }
-            const bool keep_down = screen == Screen::InGame && town.click_keys_on && event.type == SDL_EVENT_MOUSE_BUTTON_UP
+            const bool keep_down = screen == Screen::InGame && session.click_keys_on && event.type == SDL_EVENT_MOUSE_BUTTON_UP
                                 && event.button.button == SDL_BUTTON_LEFT && attack_key_held();
             handle_sdl_events(event, mouse, screen, text_this_frame,
                               backspace_this_frame, keys_this_frame, quit);
             if (keep_down) { mouse.down = true; mouse.release_this_frame = false; }   // an Attack / Use key still holds it
         }
+        // The right button is held while a source holds it: the physical button or a Right-hand Skill key.
+        if (mouse.rdown && !(SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_RMASK) && !(session.click_keys_on && std::ranges::any_of(session.click_keys[keys::kClickSkill], key_held)))
+            mouse.rdown = false;
         // A partner's roster name and the keyboard's Enter (Steam's keyboard
         // on a Deck): their character is made, and the Enter is theirs, not
         // player 1's (character select's Enter plays, the game's opens chat).
-        if (const bool partner_typing = scene && ((screen == Screen::CharSelect && lobby.typing()) || (screen == Screen::InGame && town.coop_typing()));
+        if (const bool partner_typing = scene && ((screen == Screen::CharSelect && lobby.typing()) || (screen == Screen::InGame && session.coop_typing()));
             partner_typing && std::erase_if(keys_this_frame, [](SDL_Keycode key) { return key == SDLK_RETURN || key == SDLK_KP_ENTER; }) > 0) {
             if (screen == Screen::CharSelect) lobby.enter(*scene);
-            else town.coop_enter();
+            else session.coop_enter();
             // A name refused (taken, or not one D2 takes) is still being typed: Steam's keyboard, closed by its Enter, opens again.
-            if (screen == Screen::CharSelect ? lobby.typing() : town.coop_typing()) { SDL_StopTextInput(win.window); text_active = false; }
+            if (screen == Screen::CharSelect ? lobby.typing() : session.coop_typing()) { SDL_StopTextInput(win.window); text_active = false; }
         }
         {
             // The pad plays as a cursor, clicks and keys through the same paths as the mouse and keyboard.
             const std::uint32_t pad_now = std::uint32_t(SDL_GetTicks());
             const float pad_dt = std::min(float(pad_now - pad_last_ms) / 1000.f, 0.1f);
             pad_last_ms = pad_now;
-            const pad::Context pad_context = screen == Screen::InGame && town.controls.open ? pad::Context::Menu   // Configure Controls: a menu's layout
-                                           : screen == Screen::InGame ? (town.store.npc >= 0 ? pad::Context::Shop : town.pad_dialog() ? pad::Context::Dialog
-                                                                         : town.pad_field() ? pad::Context::Game : pad::Context::Panel)
+            const pad::Context pad_context = screen == Screen::InGame && session.controls.open ? pad::Context::Menu   // Configure Controls: a menu's layout
+                                           : screen == Screen::InGame ? (session.store.npc >= 0 ? pad::Context::Shop : session.pad_dialog() ? pad::Context::Dialog
+                                                                         : session.pad_field() ? pad::Context::Game : pad::Context::Panel)
                                            : screen == Screen::Title  ? pad::Context::Title : pad::Context::Menu;
             const auto pad_changes = gamepads.changes();
+            if (!pad_changes.went.empty()) { session.pad.teleport.clear(); session.loot_chooser.clear(); session.touch_effect.cancel(); session.touch_get_hold.clear(); session.cancel_touch_item(); }
             if (screen == Screen::InGame) {                      // hotplug, shown: a pad in or out mid-game (not the Deck's own controls: docked, they play no one)
-                for (const auto& pad : pad_changes.came) if (!pad.built_in) town.add_chat(pad.name + " connected");
-                for (const auto& pad : pad_changes.went) if (!pad.built_in) town.add_chat(pad.name + " disconnected");
+                for (const auto& pad : pad_changes.came) if (!pad.built_in) session.add_chat(pad.name + " connected");
+                for (const auto& pad : pad_changes.went) if (!pad.built_in) session.add_chat(pad.name + " disconnected");
             }
             const bool in_game = screen == Screen::InGame;
             if (in_game && !was_in_game) {                       // a game begins: co-op or not, for its length
                 if (scene && std::getenv("D2D_HANDHELD")) preload_camp(*scene, character.header.active_act(), character.header.cls, character.items, std::uint32_t(SDL_GetTicks()),
                                                                            [] { if (d2d::game::g_level_wait) d2d::game::g_level_wait(-1); });   // the save's camp, not the title's guess
-                coop_game = gamepads.external() && !town.net_game;
+                coop_game = gamepads.external() && !session.net_game;
                 seats.clear();
                 if (coop_game) {
                     d2d::log::info("co-op: a game with {} pads", gamepads.pads().size());
                     for (const auto& pad : gamepads.pads()) if (!pad.built_in) take_seat(pad);
                     // The lobby's choices join at once; a seat still choosing gets its roster in the game.
                     for (const auto& lobby_seat : lobby.seats)
-                        if (lobby_seat.choice && !town.coop_choose(lobby_seat.seat, *lobby_seat.choice)) d2d::log::warn("co-op: seat {}'s character couldn't join", lobby_seat.seat);
+                        if (lobby_seat.choice && !session.coop_choose(lobby_seat.seat, *lobby_seat.choice)) d2d::log::warn("co-op: seat {}'s character couldn't join", lobby_seat.seat);
                 }
                 lobby.seats.clear();
             } else if (in_game && coop_game) {
@@ -1145,24 +1282,24 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                     if (seat < 0) continue;
                     // Steam's unnamed virtual pad (no real ids yet) can't come back by its key: a seat it
                     // took (the Deck's own controls, found out late) goes now, not after the hold.
-                    if (seat > 0 && gone.key.starts_with("28de:11ff:")) { d2d::log::info("co-op: seat {} freed (an unnamed pad)", seat); seats.release(seat); town.coop_leave(seat); continue; }
+                    if (seat > 0 && gone.key.starts_with("28de:11ff:")) { d2d::log::info("co-op: seat {} freed (an unnamed pad)", seat); seats.release(seat); session.coop_leave(seat); continue; }
                     d2d::log::info("co-op: seat {} held", seat);
                 }
                 for (const auto& pad : pad_changes.came) if (!pad.built_in) take_seat(pad);
                 for (const int seat : seats.expire(pad_now)) {
-                    if (seat > 0) { town.coop_leave(seat); continue; }
+                    if (seat > 0) { session.coop_leave(seat); continue; }
                     // The first player's pad gone for good: the next player leads (or they play on alone).
-                    if (const int next = town.lead_leaves(); next > 0) { seats.swap(0, next); seats.release(next); }
+                    if (const int next = session.lead_leaves(); next > 0) { seats.swap(0, next); seats.release(next); }
                 }
             }
-            if (town.handed_over > 0) {                          // Save and Exit handed the game on: the next player's pad to seat 0, the leaver's logged out
-                seats.swap(0, town.handed_over);
-                seats.release(town.handed_over);
-                town.handed_over = -1;
+            if (session.handed_over > 0) {                          // Save and Exit handed the game on: the next player's pad to seat 0, the leaver's logged out
+                seats.swap(0, session.handed_over);
+                seats.release(session.handed_over);
+                session.handed_over = -1;
             }
-            if (town.partner_left > 0) {                         // a partner's Save and Exit: their pad logged out
-                seats.release(town.partner_left);
-                town.partner_left = -1;
+            if (session.partner_left > 0) {                         // a partner's Save and Exit: their pad logged out
+                seats.release(session.partner_left);
+                session.partner_left = -1;
             }
             // A pad logged out (or past the four seats) comes back with Start: a seat and its roster.
             if (coop_game)
@@ -1172,14 +1309,14 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                     if (!pad.built_in && start && !was && seats.seat_of(int(pad.id)) < 0) take_seat(pad);
                 }
             if (!in_game) coop_game = false;
-            if (!in_game && was_in_game) town.game_ended();
+            if (!in_game && was_in_game) session.game_ended();
             was_in_game = in_game;
             if (coop_game)
-                for (const auto& coop_player : town.coop)
-                    town.coop_pad(coop_player.seat, gamepads.sample(SDL_JoystickID(std::max(seats.pad(coop_player.seat), 0))), pad_dt);
+                for (const auto& coop_player : session.coop)
+                    session.coop_pad(coop_player.seat, gamepads.sample(SDL_JoystickID(std::max(seats.pad(coop_player.seat), 0))), pad_dt);
             // The screen's pad (a partner's while they have it) plays the UI; the first player's plays their field meanwhile.
-            const int ui_seat = coop_game ? town.focus_seat() : 0;
-            if (coop_game && ui_seat != 0) town.lead_pad(gamepads.sample(SDL_JoystickID(std::max(seats.pad(0), 0))), pad_dt);
+            const int ui_seat = coop_game ? session.focus_seat() : 0;
+            if (coop_game && ui_seat != 0) session.lead_pad(gamepads.sample(SDL_JoystickID(std::max(seats.pad(0), 0))), pad_dt);
             // Character select with two or more external pads: the lobby. The
             // first is player 1's (it alone plays the screen and starts the
             // game); the others choose their characters (Lobby).
@@ -1199,26 +1336,28 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 (void)pad_mapper.step(first, pad_context, 0);
                 last_ui_seat = ui_seat;
             }
-            if (town.pad_config_changed) {                       // Configure Controls' Accept: its pad settings
-                g_pad_config = town.pad_config;
+            if (session.pad_config_changed) {                       // Configure Controls' Accept: its pad settings
+                g_pad_config = session.pad_config;
                 pad_mapper = pad::Mapper{ g_pad_config };
-                town.pad_config_changed = false;
+                session.pad_config_changed = false;
             }
             // The pad page's edit takes the next button pressed, not what it does.
-            const bool pad_capture = screen == Screen::InGame && town.controls.open && town.controls.editing && town.controls.pad_page;
+            const bool pad_capture = screen == Screen::InGame && session.controls.open && session.controls.editing && session.controls.pad_page;
             if (pad_capture)
                 for (std::size_t button = 0; button < std::size_t(pad::Button::Count); ++button) {
                     const bool now_down = button == std::size_t(pad::Button::LeftTrigger) ? first.left_trigger >= 0.5f
                                         : button == std::size_t(pad::Button::RightTrigger) ? first.right_trigger >= 0.5f : first.held[button];
-                    if (now_down && !pad_capture_held[button]) town.controls_pad_press = pad::Button(button);
+                    if (now_down && !pad_capture_held[button]) session.controls_pad_press = pad::Button(button);
                 }
             for (std::size_t button = 0; button < std::size_t(pad::Button::Count); ++button)
                 pad_capture_held[button] = button == std::size_t(pad::Button::LeftTrigger) ? first.left_trigger >= 0.5f
                                          : button == std::size_t(pad::Button::RightTrigger) ? first.right_trigger >= 0.5f : first.held[button];
-            const bool controls_pad = screen == Screen::InGame && town.controls.open;
-            const pad::SkillUi skill_ui = controls_pad || !town.pad_config.skill_buttons ? pad::SkillUi::None
-                                         : town.skillbar.picking == 3 ? pad::SkillUi::Wheel
-                                         : town.skill_strip >= 0 ? pad::SkillUi::Strip : pad::SkillUi::None;
+            const bool controls_pad = screen == Screen::InGame && session.controls.open;
+            const pad::SkillUi skill_ui = controls_pad ? pad::SkillUi::None
+                                         : session.skillbar.picking == 3 ? pad::SkillUi::Wheel
+                                         : session.skill_strip >= 0 ? pad::SkillUi::Strip : pad::SkillUi::None;
+            const bool chooser_closed = session.loot_chooser.take_controller_close();
+            if (chooser_closed) pad_mapper.consume_until_neutral();
             pad::Actions pad_actions = pad_capture ? (void(pad_mapper.step(first, pad_context, pad_dt, skill_ui)), pad::Actions{})
                                                          : pad_mapper.step(first, pad_context, pad_dt, skill_ui);
             pad::g_labels_mirrored = g_pad_config.swap_confirm && skill_ui == pad::SkillUi::None    // as Mapper::step has the two
@@ -1227,11 +1366,24 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
             const bool pad_active = pad_actions.move_active || pad_actions.click_press || pad_actions.click_down || pad_actions.rclick_press
                                     || pad_actions.cursor_dx != 0 || pad_actions.cursor_dy != 0 || !pad_actions.keys.empty()
                                     || pad_actions.snap_x != 0 || pad_actions.snap_y != 0 || pad_actions.trade_press || pad_actions.tab_step != 0
-                                    || pad_actions.skill_picker || pad_actions.recentre_cursor || pad_actions.focus_step != 0 || pad_actions.skill_busy;
+                                    || pad_actions.skill_picker || pad_actions.recentre_cursor || pad_actions.focus_step != 0 || pad_actions.skill_busy
+                                    || pad_actions.loot_cancel || pad_actions.aim_active;
+            if (!chooser_closed && session.loot_chooser.open && !session.loot_chooser.touch) {
+                session.loot_pad_event(pad_actions);
+                if (session.loot_chooser.take_controller_close()) pad_mapper.consume_until_neutral();
+                pad_actions = {};
+            } else if (session.loot_chooser.open && pad_active) {
+                session.loot_chooser.clear();
+                pad_mapper.consume_until_neutral();
+                pad_actions = {};
+            }
             if (pad_active && !pad_in_use) d2d::log::info("gamepad: in use (screen {})", int(screen));
-            if (pad_active) pad_in_use = true;
-            town.skill_actions = pad_actions;
-            if (town.drive_skill_ui(pad_actions, mouse.x, mouse.y)) {
+            if (pad_active) {
+                pad_in_use = true;
+                session.last_device = touch::LastDevice::Gamepad;
+            }
+            session.skill_actions = pad_actions;
+            if (session.drive_skill_ui(pad_actions, mouse.x, mouse.y)) {
                 pad_actions.click_press = false;
                 pad_actions.click_down = false;
                 pad_actions.click_release = false;
@@ -1242,18 +1394,30 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 pad_actions.skill_picker = false;
                 pad_actions.trade_press = false;
                 pad_actions.tab_step = 0;
-            } else if (pad_actions.skill_picker) town.pad_open_picker();
-            if (town.menu_handoff.drop(pad_capture_held[std::size_t(g_pad_config.swap_confirm ? pad::Button::East : pad::Button::South)])) {
+            } else if (pad_actions.skill_picker) session.pad_open_picker();
+            if (session.menu_handoff.drop(pad_capture_held[std::size_t(g_pad_config.swap_confirm ? pad::Button::East : pad::Button::South)])) {
                 pad_actions.click_press = false;
                 pad_actions.click_down = false;
                 pad_actions.click_release = false;
             }
-            // In the field a pad plays without a cursor: its buttons hit what is in reach (Town::pad_act).
-            const bool pad_field = screen == Screen::InGame && pad_in_use && town.pad_field();
-            if (pad_field != pad_was_field && !mouse_took_over) { mouse.x = int(kScreenWidth) / 2; mouse.y = int(kScreenHeight) / 2; }   // the cursor comes back centred
+            // In the field a pad plays without a cursor: its buttons hit what is in reach (ClientSession::apply_skill_pad).
+            if (session.touch_pointer.active || session.touch_pointer.press || session.touch_pointer.release) {
+                mouse.x = int(session.touch_pointer.x);
+                mouse.y = int(session.touch_pointer.y);
+                if (session.touch_pointer.press) { mouse.down = true; mouse.press_this_frame = true; }
+                if (session.touch_pointer.release) { mouse.down = false; mouse.release_this_frame = true; }
+                session.touch_pointer.press = session.touch_pointer.release = false;
+            }
+            const bool pad_field = screen == Screen::InGame && pad_in_use && session.pad_field()
+                && (!session.touch_enabled || session.last_device == touch::LastDevice::Gamepad);
+            const bool touch_owns_pointer = session.touch_enabled && session.last_device == touch::LastDevice::Touch
+                && (session.touch_fingers > 0 || session.touch_pointer.active || session.touch_sheet.open);
+            if (pad_field != pad_was_field && !mouse_took_over && !touch_owns_pointer && session.last_device != touch::LastDevice::Touch)
+                { mouse.x = int(kScreenWidth) / 2; mouse.y = int(kScreenHeight) / 2; }   // the cursor comes back centred
             pad_was_field = pad_field;
             // A menu opening puts the pad's cursor on the choice to start from.
-            const auto pad_focus = screen == Screen::InGame && pad_in_use && !mouse_took_over ? town.pad_focus() : std::nullopt;
+            const auto pad_focus = screen == Screen::InGame && pad_in_use && session.last_device == touch::LastDevice::Gamepad
+                && !mouse_took_over && !touch_owns_pointer ? session.pad_focus() : std::nullopt;
             if (pad_focus && pad_focus->key != pad_focus_key) { mouse.x = pad_focus->x; mouse.y = pad_focus->y; }
             pad_focus_key = pad_focus ? pad_focus->key : 0;
             if (screen != Screen::CharSelect || pad_actions.cursor_dx != 0 || pad_actions.cursor_dy != 0 || pad_actions.focus_step != 0) roster_navigation = false;
@@ -1262,16 +1426,17 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
             if (screen == Screen::CharSelect && g_menu_page.active && !csu.confirm_delete && !csu.pick_difficulty)
                 std::erase_if(pad_actions.keys, [](pad::Key key) { return key == pad::Key::Up || key == pad::Key::Down || key == pad::Key::Left || key == pad::Key::Right; });
             if (screen == Screen::CharSelect && !csu.confirm_delete && !csu.pick_difficulty)
+            if (screen == Screen::CharSelect && !csu.confirm_delete && !csu.confirm_convert && !csu.pick_difficulty)
                 for (const auto key : pad_actions.keys)
                     if (key == pad::Key::Up || key == pad::Key::Down || key == pad::Key::Left || key == pad::Key::Right) roster_navigation = true;
-            pad_cursor_hidden = pad_field || roster_navigation;
-            town.pad_playing = pad_in_use;
-            town.pad_cue = pad_field && !town.pad_config.skill_buttons && !town.touch_enabled;
+            pad_cursor_hidden = pad_field || roster_navigation
+                || (session.touch_enabled && session.last_device == touch::LastDevice::Touch && !session.held);
+            session.pad_playing = pad_in_use && session.last_device == touch::LastDevice::Gamepad;
             // The button labels of the pad playing the UI: a co-op partner's while they have the screen.
             const int label_pad = seats.label_pad(coop_game, ui_seat);
-            town.pad_family = label_pad >= 0 ? gamepads.family(SDL_JoystickID(label_pad))
+            session.pad_family = label_pad >= 0 ? gamepads.family(SDL_JoystickID(label_pad))
                             : gamepads.primary() ? gamepads.primary()->family : pad::Family::Xbox;
-            if (g_world_only) town.pad_family = pad::Family::Nintendo;   // a handheld's buttons carry Nintendo's names, in this frame's prompts too
+            if (g_world_only) session.pad_family = pad::Family::Nintendo;   // a handheld's buttons carry Nintendo's names, in this frame's prompts too
             if (pad_actions.recentre_cursor) { mouse.x = int(kScreenWidth) / 2; mouse.y = int(kScreenHeight) / 2; }
             if (!pad_field) {
                 mouse.x = std::clamp(mouse.x + int(std::lround(pad_actions.cursor_dx)), -pad_side, int(kScreenWidth) + pad_side - 1);
@@ -1307,17 +1472,17 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                     }
                     buttons({ &character.cancel_btn, &character.ok_btn });
                 } else if (screen == Screen::CharSelect) {
-                    if (csu.confirm_delete) buttons({ &csu.popup_no, &csu.popup_yes });
+                    if (csu.confirm_delete || csu.confirm_convert) buttons({ &csu.popup_no, &csu.popup_yes });
                     else if (csu.pick_difficulty) buttons({ &csu.difficulty_btn[0], &csu.difficulty_btn[1], &csu.difficulty_btn[2] });
                     else buttons({ &csu.create_btn, &csu.convert_btn, &csu.delete_btn, &csu.cancel_btn, &csu.ok_btn });
-                } else if (screen == Screen::InGame && town.controls.open && scene) {
-                    for (const auto& [point_x, point_y] : town.controls.buttons(*scene)) points.push_back({ point_x, point_y });
+                } else if (screen == Screen::InGame && session.controls.open && scene) {
+                    for (const auto& [point_x, point_y] : session.controls.buttons(*scene)) points.push_back({ point_x, point_y });
                 }
                 return points;
             };
             // A handheld's game menu (a page of rows on the second screen) takes the d-pad as Up / Down: as a cursor hop it
             // had no points to hop to, and Save and Exit could not be reached with the buttons (the emulator's scripted runs).
-            if (g_world_only && screen == Screen::InGame && town.game_menu.open && pad_actions.snap_y != 0) {
+            if (g_world_only && screen == Screen::InGame && session.game_menu.open && pad_actions.snap_y != 0) {
                 // ... once: the dialog context's d-pad sends the key itself, and a second step skipped every other row
                 // (two Ups went round the four rows back to Return to Game: the emulator play test).
                 const auto key = pad_actions.snap_y > 0 ? pad::Key::Down : pad::Key::Up;
@@ -1329,7 +1494,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 // Char select's d-pad steps its roster by key instead, as Configure Controls' steps its rows.
                 // ... but a handheld's page of heroes goes by its rows too: by key, its New, Delete, Play and Back could not be
                 // reached with the buttons (the emulator's scripted runs).
-                const bool by_key = (screen == Screen::CharSelect && !csu.confirm_delete && !csu.pick_difficulty && !g_menu_page.active) || (screen == Screen::InGame && town.controls.open);
+                const bool by_key = (screen == Screen::CharSelect && !csu.confirm_delete && !csu.pick_difficulty && !g_menu_page.active) || (screen == Screen::InGame && session.controls.open);
                 // A handheld's front page: the d-pad goes by the page's own rows (as they lie on the second screen), not by where
                 // the frame has their buttons, so every row can be reached and the next one down is the next one down.
                 if (g_menu_page.active && !g_world_only && !by_key && screen != Screen::InGame) {
@@ -1353,9 +1518,9 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 // A handheld's panel page: the d-pad goes by where things lie on the second screen, and its buttons (a store's
                 // tabs, Buy, Sell, Leave, To my items) are stops too. By the frame's points, right stopped at the grid's last
                 // column and the store's buttons could be reached only by touch (the emulator play test).
-                if (g_world_only && screen == Screen::InGame && g_bottom_map.on && !town.tree_open && town.npc_menu.npc < 0 && town.speech.npc < 0 && !by_key && (pad_actions.snap_x != 0 || pad_actions.snap_y != 0)) {
+                if (g_world_only && screen == Screen::InGame && g_bottom_map.on && !session.tree_open && session.npc_menu.npc < 0 && session.speech.npc < 0 && !by_key && (pad_actions.snap_x != 0 || pad_actions.snap_y != 0)) {
                     std::vector<pad::Point> centres, frames;
-                    for (const auto& point : town.pad_snap_points())
+                    for (const auto& point : session.pad_snap_points())
                         if (int page_x = 0, page_y = 0; g_bottom_map.to_page(point.x, point.y, page_x, page_y)) { centres.push_back({ page_x, page_y }); frames.push_back(point); }
                     for (const auto& spot : g_bottom_map.spots)
                         if (!spot.use && !spot.stash && !spot.sell) { centres.push_back({ (spot.left + spot.right) / 2, (spot.top + spot.bottom) / 2 }); frames.push_back({ spot.x, spot.y }); }
@@ -1369,8 +1534,8 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                     }
                     pad_actions.snap_x = pad_actions.snap_y = 0;
                 }
-                const auto points = by_key || (pad_actions.snap_x == 0 && pad_actions.snap_y == 0) ? std::vector<pad::Point>{} : screen == Screen::InGame ? town.pad_snap_points() : menu_buttons();
-                if (const int pick = (town.tree_open && screen == Screen::InGame ? pad::tree_pick : pad::snap_pick)(mouse.x, mouse.y, pad_actions.snap_x, pad_actions.snap_y, points); pick >= 0) {
+                const auto points = by_key || (pad_actions.snap_x == 0 && pad_actions.snap_y == 0) ? std::vector<pad::Point>{} : screen == Screen::InGame ? session.pad_snap_points() : menu_buttons();
+                if (const int pick = (session.tree_open && screen == Screen::InGame ? pad::tree_pick : pad::snap_pick)(mouse.x, mouse.y, pad_actions.snap_x, pad_actions.snap_y, points); pick >= 0) {
                     mouse.x = points[std::size_t(pick)].x; mouse.y = points[std::size_t(pick)].y;
                 }
             }
@@ -1384,35 +1549,35 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                     mouse.x = points[std::size_t(next)].x; mouse.y = points[std::size_t(next)].y;
                 }
             }
-            town.pad_a_edge = town.pad_a_down = town.pad_a_up = false;
-            town.pad_south_down = town.pad_south_edge = town.pad_rt_down = town.pad_rt_edge = false;
+            session.pad_a_edge = session.pad_a_down = session.pad_a_up = false;
+            session.pad_south_down = session.pad_south_edge = session.pad_rt_down = session.pad_rt_edge = false;
             if (!mouse_took_over && !pad_field) {
-                town.pad_a_edge = pad_actions.click_press;
-                town.pad_a_down = pad_actions.click_down;
-                town.pad_a_up = pad_actions.click_release;
-                town.pad_south_down = pad_actions.south_down;
-                town.pad_south_edge = pad_actions.south_press;
-                town.pad_rt_down = pad_actions.right_trigger_down;
-                town.pad_rt_edge = pad_actions.right_trigger_press;
+                session.pad_a_edge = pad_actions.click_press;
+                session.pad_a_down = pad_actions.click_down;
+                session.pad_a_up = pad_actions.click_release;
+                session.pad_south_down = pad_actions.south_down;
+                session.pad_south_edge = pad_actions.south_press;
+                session.pad_rt_down = pad_actions.right_trigger_down;
+                session.pad_rt_edge = pad_actions.right_trigger_press;
             }
             // A handheld with an NPC speaking: Up / Down read back / on a line (the speech's clock moved 18 px of rise),
             // as the page's foot says.
             {
                 static bool up_was = false, down_was = false;
                 const bool up = first.held[std::size_t(pad::Button::DpadUp)], down = first.held[std::size_t(pad::Button::DpadDown)];
-                if (g_world_only && town.speech.npc >= 0 && town.speech.rate > 0) {
-                    const std::uint32_t line_ms = 18u * 4096u / std::uint32_t(town.speech.rate);
-                    // The speech's own clock (Town::now_ms, SDL ticks less the start): raw ticks put an Up's start in the
+                if (g_world_only && session.speech.npc >= 0 && session.speech.rate > 0) {
+                    const std::uint32_t line_ms = 18u * 4096u / std::uint32_t(session.speech.rate);
+                    // The speech's own clock (ClientSession::now_ms, SDL ticks less the start): raw ticks put an Up's start in the
                     // future, the offset wrapped round, and the words ran to the end and closed (the emulator's scripted runs).
-                    const std::uint32_t now_ticks = town.now_ms;
+                    const std::uint32_t now_ticks = session.now_ms;
                     // Two lines a press, and the words hold still 2.5 s after it: one line back was undone by the scroll
                     // before it could be read (Up "read on": the emulator's scripted runs).
                     static std::uint32_t hold_until = 0, held_at = 0;
-                    if (std::int32_t(hold_until - now_ticks) > 0 && held_at != 0) town.speech.start_ms += now_ticks - held_at;   // the clock stands
+                    if (std::int32_t(hold_until - now_ticks) > 0 && held_at != 0) session.speech.start_ms += now_ticks - held_at;   // the clock stands
                     held_at = now_ticks;
-                    if (down && !down_was) { town.speech.start_ms -= 2 * line_ms; hold_until = now_ticks + 2500; }
+                    if (down && !down_was) { session.speech.start_ms -= 2 * line_ms; hold_until = now_ticks + 2500; }
                     if (up && !up_was) {
-                        town.speech.start_ms = std::int32_t(now_ticks - (town.speech.start_ms + 2 * line_ms)) > 0 ? town.speech.start_ms + 2 * line_ms : now_ticks;
+                        session.speech.start_ms = std::int32_t(now_ticks - (session.speech.start_ms + 2 * line_ms)) > 0 ? session.speech.start_ms + 2 * line_ms : now_ticks;
                         hold_until = now_ticks + 2500;
                     }
                 }
@@ -1422,16 +1587,16 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
             {
                 static bool west_was = false;
                 const bool west = first.held[std::size_t(pad::Button::West)];
-                if (g_world_only && west && !west_was && !pad_field && town.stash_open && town.handheld_stash_move(mouse.x, mouse.y))
+                if (g_world_only && west && !west_was && !pad_field && session.stash_open && session.handheld_stash_move(mouse.x, mouse.y))
                     pad_actions.trade_press = pad_actions.drop_press = false;
                 // ... and with a store open, Y sells it.
-                else if (g_world_only && west && !west_was && !pad_field && town.store.npc >= 0 && town.handheld_sell(mouse.x, mouse.y))
+                else if (g_world_only && west && !west_was && !pad_field && session.store.npc >= 0 && session.handheld_sell(mouse.x, mouse.y))
                     pad_actions.trade_press = pad_actions.drop_press = false;
                 west_was = west;
             }
-            if (pad_actions.trade_press) town.pad_trade(mouse.x, mouse.y);
-            if (pad_actions.drop_press) town.pad_drop(mouse.x, mouse.y);
-            if (pad_actions.tab_step != 0) town.pad_tab(pad_actions.tab_step);
+            if (pad_actions.trade_press) session.pad_trade(mouse.x, mouse.y);
+            if (pad_actions.drop_press) session.pad_drop(mouse.x, mouse.y);
+            if (pad_actions.tab_step != 0) session.pad_tab(pad_actions.tab_step);
             if (pad_actions.click_press && !pad_field)   { mouse.down = true;  mouse.press_this_frame = true; }
             if (pad_actions.click_release && mouse.down) { mouse.down = false; mouse.release_this_frame = true; }
             // A handheld has no right stick to click (the layout's Interact, which uses the item under the cursor in a
@@ -1442,15 +1607,15 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 if (g_world_only && north && !north_was && !pad_field && (pad_context == pad::Context::Panel || pad_context == pad::Context::Shop)) pad_actions.rclick_press = true;
                 north_was = north;
             }
-            if (pad_actions.rclick_press && screen == Screen::InGame && !pad_field && town.pad_back(mouse.x, mouse.y)) {
+            if (pad_actions.rclick_press && screen == Screen::InGame && !pad_field && session.pad_back(mouse.x, mouse.y)) {
                 pad_actions.rclick_press = false;
                 pad_actions.keys.push_back(pad::Key::Escape);
             }
             if (pad_actions.rclick_press && !pad_field)  mouse.rpress_this_frame = true;
             if (g_world_only && screen == Screen::InGame && g_auto_clicks.empty()) {
-                if (town.held && !town.inv_open && !town.stash_open && !town.cube_open && town.store.npc < 0 && !town.hireling.open && !town.game_menu.open)
-                    town.handheld_return_held();
-                else if (town.close_after_return && !town.held) { town.inv_open = false; town.close_after_return = false; town.sync_panel_cam(); }
+                if (session.held && !session.inv_open && !session.stash_open && !session.cube_open && session.store.npc < 0 && !session.hireling.open && !session.game_menu.open)
+                    session.handheld_return_held();
+                else if (session.close_after_return && !session.held) { session.inv_open = false; session.close_after_return = false; session.sync_panel_cam(); }
             }
             // The game's own clicks (g_auto_clicks), one a frame: press, then let go the next.
             if (!g_auto_clicks.empty() && screen == Screen::InGame) {
@@ -1460,9 +1625,9 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 if (pressed) {
                     mouse.down = false; mouse.release_this_frame = true; pressed = false;
                     g_auto_clicks.erase(g_auto_clicks.begin());
-                } else if (next.wait_held && !town.held && ++waited < 60) {
+                } else if (next.wait_held && !session.held && ++waited < 60) {
                     // the pick-up not back from the World yet
-                } else if (next.wait_held && !town.held) {
+                } else if (next.wait_held && !session.held) {
                     g_auto_clicks.clear(); waited = 0;                 // it never came: leave it
                 } else {
                     waited = 0;
@@ -1480,12 +1645,13 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 key_event.key.key = pad_keycode(pad_key);
                 handle_sdl_events(key_event, mouse, screen, text_this_frame, backspace_this_frame, keys_this_frame, quit);
             }
-            town.pad.move = screen == Screen::InGame
-                ? Town::PadMove{ pad_actions.move_x, pad_actions.move_y, pad_actions.move_active,
+            session.pad.move = screen == Screen::InGame
+                ? ClientSession::PadMove{ pad_actions.move_x, pad_actions.move_y, pad_actions.move_active,
                                 pad_field && pad_actions.click_press, pad_field && pad_actions.click_down, pad_field && pad_actions.rclick_press,
-                                pad_actions.aim_active, pad_actions.aim_x, pad_actions.aim_y }
-                : Town::PadMove{};
-            town.pad.move.tilt = screen == Screen::InGame ? pad_actions.move_tilt : 0.f;
+                                pad_actions.aim_active, pad_actions.aim_x, pad_actions.aim_y, pad_actions.aim_magnitude }
+                : ClientSession::PadMove{};
+            session.pad.move.tilt = screen == Screen::InGame ? pad_actions.move_tilt : 0.f;
+            if (session.touch_enabled && session.last_device == touch::LastDevice::Touch && session.pad_field()) session.pad.move = {};
         }
         current_phase.store(std::uint32_t(MainPhase::Devctl),
                             std::memory_order_relaxed);
@@ -1515,6 +1681,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 for (std::size_t i = 3; i < framebuffer.size(); i += 4) framebuffer[i] = 0xFF;
                 g_view_width = want;
             }
+            apply_safe_inset(win);
         }
         const std::uint32_t t_after_input = std::uint32_t(SDL_GetTicks());
         current_phase.store(std::uint32_t(MainPhase::Render),
@@ -1533,25 +1700,24 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
         last_screen = screen;
         // Out of the game (to the menus): its world sounds, ambience and rain
         // stop. Under a cinematic they hold (the game goes on after it; the
-        // Town's frame picks them up again).
+        // ClientSession's frame picks them up again).
         const bool game_screen = screen == Screen::InGame || screen == Screen::Video;
         if ((prev_screen == Screen::InGame || prev_screen == Screen::Video) && !game_screen) audio.stop_world();
         if (screen == Screen::Video && prev_screen == Screen::InGame) audio.pause_world(true);
         // Frontend music (FUN_00516250's music thread + FUN_00514990): on
-        // the menus, whenever nothing plays, a random not-yet-played track
-        // of the 8-track list (the LoD one at 0x72f8b8; classic uses
-        // 0x72f878's), each played by path at full volume; all played ->
-        // start over (FUN_00514860). Entering a game stops it.
+        // the menus, whenever nothing plays, the next track of the 8-track
+        // list (FUN_00514710: the LoD one at 0x72f8b8, as d2d needs d2exp.mpq;
+        // a classic install's is 0x72f878's), played
+        // by path at full volume (frontend_track picks it). Entering a game
+        // stops it (FUN_00514930); back on the menus it starts over.
+        if (screen == Screen::InGame) frontend_restart = true;
         if (scene && screen != Screen::InGame && screen != Screen::Video && audio.ok && audio.music.sound == 0) {
             static constexpr const char* kFrontendMusic[8] = {
                 R"(data\global\music\introedit.wav)", R"(data\global\music\act5\icecaves.wav)",
                 R"(data\global\music\act5\xtemple.wav)", R"(data\global\music\act2\desert.wav)",
                 R"(data\global\music\act2\sewer.wav)", R"(data\global\music\act3\kurast.wav)",
                 R"(data\global\music\act3\kurastsewer.wav)", R"(data\global\music\act4\diablo.wav)" };
-            if (std::ranges::all_of(frontend_played, std::identity{})) frontend_played.fill(false);
-            int pick = town.rng(8);
-            while (frontend_played[std::size_t(pick)]) pick = (pick + 1) % 8;
-            frontend_played[std::size_t(pick)] = true;
+            const int pick = frontend_track(frontend_played, frontend_restart, session.rng(8));
             audio.play_music_path(*scene, kFrontendMusic[pick], -(pick + 1), 1.f, false);
         }
         if (scene) {
@@ -1593,8 +1759,8 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                     if (i >= cin_ui.unlocked) { entry.hovered = entry.pressed = false; continue; }
                     Screen dummy = screen;
                     update_button(entry, mouse, dummy, quit);
-                    if (entry.clicked && video_mpqs.contains(kCinematicVideo[std::size_t(i)])) {
-                        video_queue = { kCinematicVideo[std::size_t(i)] };
+                    if (entry.clicked && video_mpqs.contains(cinematic_video[std::size_t(i)])) {
+                        video_queue = { cinematic_video[std::size_t(i)] };
                         video_return = Screen::Cinematics;
                         audio.stop(audio.music);
                         screen = Screen::Video;
@@ -1607,7 +1773,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
             case Screen::Endgame:
                 // FUN_0044e770: OK pressed and released on it (FUN_0044e460 /
                 // FUN_0044e4f0) -> the main menu.
-                if (prev_screen != Screen::Endgame || !endgame.background.frames_per_direction()) endgame = endgame_ui(*scene, town.hero.character.header);
+                if (prev_screen != Screen::Endgame || !endgame.background.frames_per_direction()) endgame = endgame_ui(*scene, session.hero.character.header);
                 if (mouse.press_this_frame && endgame_on_ok(mouse.x, mouse.y)) endgame.pressed = true;
                 if (mouse.release_this_frame) {
                     if (endgame.pressed && endgame_on_ok(mouse.x, mouse.y)) screen = Screen::Title;
@@ -1629,7 +1795,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                     g_lan_connect = g_cli_lan_connect;
                     g_lan_host_port = g_cli_lan_host_port;
                 }
-                render_title(framebuffer, *scene, title.buttons, now_ms);
+                render_title(framebuffer, *scene, title.buttons, now_ms, title.version);
                 break;
             case Screen::OtherMultiplayer:
                 for (auto& button : other_multiplayer.buttons) update_button(button, mouse, screen, quit);
@@ -1660,8 +1826,6 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                         // FUN_00434790: the address is kept (registry LastTcpIp), then one
                         // test connect (FUN_0052a750, port 4000): failing, "Cannot Connect
                         // to Server" (0x145b); else char-select joins it (game type 9).
-                        // ponytail: its "connecting" screen (FUN_0042f6e0) isn't drawn: the
-                        // box stays up over the wait (5 s at most).
                         g_last_tcp_ip = tcpip.address;
                         if (!d2d::userdir::save_cfg(g_user_dir / "d2d.cfg", { { "last_tcp_ip", g_last_tcp_ip } }))
                             d2d::log::warn("d2d.cfg: last_tcp_ip not saved");
@@ -1669,6 +1833,16 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                         g_lan_host_port = 0;
                         g_lan_connect.clear();
                         g_join_host.clear();
+                        // FUN_0042f6e0 replaces the edit box with its PLEASE WAIT popup.
+                        // Present it now: both connects below are synchronous, so the main
+                        // loop cannot reach its usual presentation until they return.
+                        render_tcpip(framebuffer, *scene, tcpip, now_ms);
+                        render_connecting(framebuffer, *scene);
+                        SDL_UpdateTexture(win.texture, nullptr, shown_frame(framebuffer).data(), fb_width(framebuffer) * 4);
+                        SDL_RenderClear(win.renderer);
+                        SDL_RenderTexture(win.renderer, win.texture, nullptr, nullptr);
+                        SDL_RenderPresent(win.renderer);
+                        crash_frame.update(framebuffer);
                         if (auto lan_test = d2d::net::TcpConnection::connect(tcpip.address, d2d::net::lan::kDefaultPort, 1500)) {   // a d2d host (lan-host.md)
                             g_lan_connect = tcpip.address;
                             screen = Screen::CharSelect;
@@ -1708,6 +1882,44 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                         || std::ranges::any_of(keys_this_frame, [](SDL_Keycode key) { return key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_ESCAPE; })) {
                         csu.popup.clear();
                         screen = csu.popup_return;
+                    }
+                    render_charselect(framebuffer, *scene, csu, now_ms);
+                    break;
+                }
+                if (csu.confirm_convert) {   // CONVERT's YES / NO takes the input
+                    Screen stay = screen;
+                    update_button(csu.popup_no, mouse, stay, quit);
+                    update_button(csu.popup_yes, mouse, stay, quit);
+                    const auto key = [&](auto... wanted) { return std::ranges::any_of(keys_this_frame, [&](SDL_Keycode got) { return ((got == wanted) || ...); }); };
+                    const bool yes = csu.popup_yes.clicked || key(SDLK_RETURN, SDLK_KP_ENTER);
+                    if (yes || csu.popup_no.clicked || key(SDLK_ESCAPE)) csu.confirm_convert = false;
+                    if (yes && g_no_save) d2d::log::info("--no-save: {} not converted", scene->saves[std::size_t(std::clamp(csu.selected, 0, int(scene->saves.size()) - 1))].name);
+                    if (yes && !g_no_save && csu.selected >= 0 && csu.selected < int(scene->saves.size()) && !scene->saves[std::size_t(csu.selected)].expansion()) {
+                        // FUN_0043b520 -> FUN_0043caa0 on <save dir><name>.d2s; a failure says 0x5570 (FUN_00435180).
+                        const auto path = save_dir / (scene->saves[std::size_t(csu.selected)].name + ".d2s");
+                        std::ifstream save_in(path, std::ios::binary);
+                        std::vector<char> raw{ std::istreambuf_iterator<char>(save_in), {} };
+                        save_in.close();
+                        std::vector<std::byte> bytes(raw.size());
+                        std::memcpy(bytes.data(), raw.data(), raw.size());
+                        // Written as any save is (CharacterStore::save_bytes: a .bak, a temp file, a rename), so a
+                        // failed write leaves the old save.
+                        bool done = d2d::d2s::convert_to_expansion(bytes);
+                        if (done) {
+                            const auto why = characters.save_bytes(scene->saves[std::size_t(csu.selected)].name, bytes);
+                            if (!why.empty()) d2d::log::warn("CONVERT TO EXPANSION: {}", why);
+                            done = why.empty();
+                        }
+                        if (done) {
+                            const int kept = csu.selected;
+                            load_saves(*scene, save_dir);
+                            csu.selected = std::min(kept, int(scene->saves.size()) - 1);
+                        } else {
+                            const auto text = lookup_string(*scene, 0x5570);
+                            csu.popup = text ? u16_to_utf8(*text) : "Unable to access file. Cannot convert character.";
+                            csu.popup_return = Screen::CharSelect;
+                        }
+                        d2d::log::info("charselect: convert {} to expansion: {}", path.filename().string(), done ? "done" : "failed");
                     }
                     render_charselect(framebuffer, *scene, csu, now_ms);
                     break;
@@ -1775,7 +1987,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                     }
                 }
                 csu.scroll = std::clamp(csu.scroll + 2 * rows, 0, max_scroll);
-                const bool pad_start = town.pad_a_edge && csu.popup.empty() && !csu.confirm_delete && !csu.pick_difficulty;
+                const bool pad_start = session.pad_a_edge && csu.popup.empty() && !csu.confirm_delete && !csu.confirm_convert && !csu.pick_difficulty;
                 if (pad_start) {
                     const auto over = [&](const Button& button) {
                         return mouse.x >= button.x && mouse.x < button.x + button.width && mouse.y >= button.y && mouse.y < button.y + button.height;
@@ -1825,7 +2037,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                     screen = Screen::CharSelect;
                     chosen_difficulty = -1;
                     const auto text = lookup_string(*scene, 0x14b8);
-                    csu.popup = text ? u16_to_latin1(*text) : "You cannot create or join games with a dead hardcore character.";
+                    csu.popup = text ? u16_to_utf8(*text) : "You cannot create or join games with a dead hardcore character.";
                     csu.popup_return = Screen::CharSelect;
                     d2d::log::info("charselect: {}", csu.popup);
                 }
@@ -1837,8 +2049,15 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                     for (auto& button : csu.difficulty_btn) disarm(button);
                     csu.hell_open = top_difficulty(scene->saves[std::size_t(csu.selected)]) >= 2;
                 }
+                if (csu.convert_btn.clicked && csu.selected >= 0 && csu.selected < count && !scene->saves[std::size_t(csu.selected)].expansion()) {
+                    csu.confirm_convert = true;
+                    roster_navigation = false;                 // the pad's cursor shows on YES / NO
+                    disarm(csu.popup_yes);
+                    disarm(csu.popup_no);
+                }
                 if (csu.delete_btn.clicked && csu.selected >= 0 && csu.selected < count) {
                     csu.confirm_delete = true;
+                    roster_navigation = false;
                     disarm(csu.popup_yes);
                     disarm(csu.popup_no);
                 }
@@ -1883,21 +2102,22 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                             set_map_seed(*scene, seed, difficulty);
                             character.header.difficulty = {};
                             character.header.difficulty[std::size_t(difficulty)] = 0x80;
-                            town.lan_store = town.world.characters;  // the host's Saves of the character go here
-                            town.world.characters = nullptr;          // the host writes the save
-                            town.lan_client = std::move(*joined);
-                            town.lan_client->send_resync();   // Views that came while we joined were dropped: a whole one, once we're in
-                            town.enter();
+                            session.lan_store = session.world.characters;  // the host's Saves of the character go here
+                            session.world.characters = nullptr;          // the host writes the save
+                            session.lan_client = std::move(*joined);
+                            session.lan_host_clock = {};   // a new host's clock (a --no-save exit skips the teardown's reset)
+                            session.lan_client->send_resync();   // Views that came while we joined were dropped: a whole one, once we're in
+                            session.enter();
                         }
                     } else if (g_join_host.empty()) {
                         set_map_seed(*scene, game_seed(character.header), character.header.active_difficulty());
-                        if (g_lan_host_port > 0 && !town.lan_host) {   // TCP/IP's HOST GAME
+                        if (g_lan_host_port > 0 && !session.lan_host) {   // TCP/IP's HOST GAME
                             if (auto listening = d2d::net::lan::Host::listen(std::uint16_t(g_lan_host_port))) {
-                                town.lan_host.emplace(std::move(*listening));
+                                session.lan_host.emplace(std::move(*listening));
                                 d2d::log::info("lan: hosting on port {} ({})", g_lan_host_port, d2d::net::own_address());
                             } else d2d::log::warn("lan: can't host on port {}: {}", g_lan_host_port, listening.error());
                         }
-                        town.enter();                            // the World takes the character
+                        session.enter();                            // the World takes the character
                     } else {
                         // --join: the host's game, at its map seed. d2d's World saves
                         // nothing from it: the host keeps the character and its
@@ -1911,7 +2131,8 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                         std::vector<std::array<std::uint8_t, 16>> monster_parts;
                         for (const auto& type_info : scene->monsters.types) monster_parts.push_back(type_info.choices);
                         auto joined = NetGame::join(g_join_host, g_game_exe, std::move(save), log_path, 10000,
-                                                    scene->item_tables ? &*scene->item_tables : nullptr, g_autoparty, std::move(send_bits), std::move(monster_parts));
+                                                    scene->item_tables ? &*scene->item_tables : nullptr, g_autoparty, std::move(send_bits), std::move(monster_parts),
+                                                    std::uint8_t(scene->language));
                         if (!joined) {
                             d2d::log::error("join failed: {}", joined.error().what);
                             csu.popup = join_error_text(*scene, joined.error(), header.expansion());
@@ -1925,19 +2146,19 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                             set_map_seed(*scene, net.map_seed, net.difficulty);
                             character.header.difficulty = {};              // the host's game's difficulty, Act 1
                             character.header.difficulty[std::size_t(std::clamp(net.difficulty, 0, 2))] = 0x80;
-                            town.world.characters = nullptr;
-                            town.world.fight.remote_monsters = true;
+                            session.world.characters = nullptr;
+                            session.world.fight.remote_monsters = true;
                             for (const auto& type_info : scene->monsters.types) net.monster_velocity.push_back(type_info.velocity);
-                            town.net_game = std::move(*joined);
-                            town.net_chat_npc = 0;
-                            town.world.hosted_quests = true;
-                            town.enter();
-                            if (const auto* here = town.world.level; here && net.self_x > 0) {
-                                town.hero.player.x = (net.self_x + 0.5f) / 5.f - float(here->world_x);
-                                town.hero.player.y = (net.self_y + 0.5f) / 5.f - float(here->world_y);
-                                town.publish();
+                            session.net_game = std::move(*joined);
+                            session.net_chat_npc = 0;
+                            session.world.hosted_quests = true;
+                            session.enter();
+                            if (const auto* here = session.world.level; here && net.self_x > 0) {
+                                session.hero.player.x = (net.self_x + 0.5f) / 5.f - float(here->world_x);
+                                session.hero.player.y = (net.self_y + 0.5f) / 5.f - float(here->world_y);
+                                session.publish();
                             }
-                            town.net_game->set_running(town.view.running);   // the host starts us walking
+                            session.net_game->set_running(session.view.running);   // the kept run toggle (enter, FUN_0047e720)
                         }
                     }
                 }
@@ -1948,15 +2169,15 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
             }
             case Screen::InGame: {
                 scene->drop_hero_anims();   // the character screens' art: not needed until they show again
-                if (town.coop_typing()) {                        // a joining pad's new character's name
-                    town.coop_text(text_this_frame, backspace_this_frame);
+                if (session.coop_typing()) {                        // a joining pad's new character's name
+                    session.coop_text(text_this_frame, backspace_this_frame);
                     text_this_frame.clear();
                 }
-                town.typed = text_this_frame;
-                // The act's palette follows the player's level.
-                if (const int act = town.view_act(); act != scene->palette_act)
+                session.typed = std::move(text_this_frame);   // read no more this frame
+                // The act palette follows the player's level: its Levels.txt Pal (Level::palette_act).
+                if (const int act = session.view.level ? session.view.level->palette_act() : session.view_act(); act != scene->palette_act)
                     load_act_palettes(*scene, scene->mpqs, act);
-                town.update(framebuffer, mouse, keys_this_frame, screen, audio, now_ms, last_ms);
+                session.update(framebuffer, mouse, keys_this_frame, screen, audio, now_ms, last_ms);
                 // A handheld's heap past 80%: the caches give back early, every 3 s, not only once a build has failed
                 // (from the fifth outdoor area each build ran out and some tiles were never read again: the scripted runs).
                 // Monsters' frames: 10 MiB, 6 MiB when the heap's past 80% (a fight's ~9 MiB at 6 was let go and read again
@@ -1984,27 +2205,28 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 // there, as Save and Exit then the same character would, so the act left behind
                 // gives its levels' memory back (set_map_seed). Single player on this machine only,
                 // and only once the save itself says the new act (a real journey, not a debug hop).
-                if (g_world_only && town.level && !town.net_game && !town.lan_host && town.world.players.size() == 1) {
+                if (g_world_only && session.level && !session.net_game && !session.lan_host && session.world.players.size() == 1) {
                     static int in_act = -1;
-                    const int act = d2d::rules::level_ids::act_of(town.level->id);
-                    if (in_act >= 0 && act != in_act && d2d::rules::level_ids::is_town(town.level->id)) {
-                        const auto why = town.save();
-                        if (town.character.header.active_act() == act) {
+                    const int act = d2d::rules::level_ids::act_of(session.level->id);
+                    if (in_act >= 0 && act != in_act && d2d::rules::level_ids::is_town(session.level->id)) {
+                        const auto why = session.save();
+                        if (session.character.header.active_act() == act) {
                             d2d::log::info("handheld: act {} reached; the game is entered again there{}", act + 1, why.empty() ? "" : " (not saved: " + why + ")");
                             SDL_setenv_unsafe("D2D_HANDHELD_ACT", std::to_string(act).c_str(), 1);   // set_map_seed: no camp neighbours for a later act
-                            set_map_seed(*scene, game_seed(town.character.header), town.character.header.active_difficulty());
-                            town.enter();
+                            set_map_seed(*scene, game_seed(session.character.header), session.character.header.active_difficulty());
+                            session.enter();
                         } else {
-                            d2d::log::info("handheld: in act {} with the save still in act {}: its levels stay", act + 1, town.character.header.active_act() + 1);
+                            d2d::log::info("handheld: in act {} with the save still in act {}: its levels stay", act + 1, session.character.header.active_act() + 1);
                         }
                     }
                     in_act = act;
                 }
                 // A panel key moved the cursor with the view (FUN_00468770's SetCursorPos):
-                // the game's copy, and the OS cursor unless a pad drives it.
-                if (const auto moved = std::exchange(town.cursor_move, std::nullopt)) {
+                // the game's copy, and the OS cursor unless a pad or touch drives it (a warp's
+                // motion event would hand the seat to the mouse and hide the touch controls).
+                if (const auto moved = std::exchange(session.cursor_move, std::nullopt)) {
                     mouse.x = moved->first; mouse.y = moved->second;
-                    if (!pad_in_use) {
+                    if (!pad_in_use && session.last_device != touch::LastDevice::Touch) {
                         float window_x = 0, window_y = 0;
                         SDL_RenderCoordinatesToWindow(win.renderer, float(mouse.x) + float(win.view_w - int(kScreenWidth)) / 2, float(mouse.y), &window_x, &window_y);
                         SDL_WarpMouseInWindow(win.window, window_x, window_y);
@@ -2013,53 +2235,54 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 write_save_back();
                 // S->C 0x61 (FUN_00482ef0): a cinematic now (its table 0x721d9c: 1..7 the
                 // Cinematics menu's videos), seen from then on; back into the game after.
-                if (const int movie = std::exchange(town.world.movie, -1); movie >= 1 && movie <= int(kCinematicVideo.size()) && g_video
-                    && video_mpqs.contains(kCinematicVideo[std::size_t(movie - 1)])) {
+                if (const int movie = std::exchange(session.world.movie, -1); movie >= 1 && movie <= int(kCinematicVideo.size()) && g_video
+                    && video_mpqs.contains(cinematic_video[std::size_t(movie - 1)])) {
                     static constexpr std::array<const char*, 7> kSeen{ "d2intro", "act2start", "act3start", "act4start", "act4end", "d2xintro", "d2xout" };
                     if (read_seen().find(kSeen[std::size_t(movie - 1)]) == std::string::npos) {
                         std::error_code error;
                         fs::create_directories(g_user_dir, error);
                         std::ofstream(g_user_dir / "cinematics_seen", std::ios::app) << kSeen[std::size_t(movie - 1)] << '\n';
                     }
-                    video_queue = { kCinematicVideo[std::size_t(movie - 1)] };
+                    video_queue = { cinematic_video[std::size_t(movie - 1)] };
                     // LoD's 5 (DAT_007bc9d8): ACT04END, then D2X_INTRO.
-                    if (movie == 5 && town.hero.character.header.expansion() && video_mpqs.contains(kCinematicVideo[5])) {
-                        video_queue.emplace_back(kCinematicVideo[5]);
+                    if (movie == 5 && session.hero.character.header.expansion() && video_mpqs.contains(cinematic_video[5])) {
+                        video_queue.emplace_back(cinematic_video[5]);
                         if (read_seen().find(kSeen[5]) == std::string::npos) std::ofstream(g_user_dir / "cinematics_seen", std::ios::app) << kSeen[5] << '\n';
                     }
                     video_return = Screen::InGame;
                     screen = Screen::Video;
                 }
-                if (town.net_game && town.net_game->closed()) {        // the host's gone: back to the characters, as game.exe's drop
+                if (session.net_game && session.net_game->closed()) {        // the host's gone: back to the characters, as game.exe's drop
                     d2d::log::warn("net: lost the host; leaving the game");
                     screen = Screen::CharSelect;
                 }
-                if (screen == Screen::CharSelect && town.net_game) {   // a joined game: leave the host, saving on again
-                    town.net_game->leave();
+                if (screen == Screen::CharSelect && session.net_game) {   // a joined game: leave the host, saving on again
+                    session.net_game->leave();
                     write_save_back();
-                    town.net_game.reset();
-                    town.net_monsters.clear();
-                    town.world.fight.remote_monsters = false;
-                    town.world.hosted_quests = false;
-                    town.world.host_warps = false;
-                    town.world.characters = g_no_save ? nullptr : &characters;
+                    session.net_game.reset();
+                    session.net_monsters.clear();
+                    session.world.fight.remote_monsters = false;
+                    session.world.hosted_quests = false;
+                    session.world.host_warps = false;
+                    session.world.characters = g_no_save ? nullptr : &characters;
                 }
-                if (town.lan_client && !town.lan_lost.empty()) {        // the d2d host's gone: back to the characters
-                    d2d::log::warn("lan: {}; leaving the game", town.lan_lost);
-                    csu.popup = join_error_text(*scene, { .what = town.lan_lost, .no_connect = true }, character.expansion);
+                if (session.lan_client && !session.lan_lost.empty()) {        // the d2d host's gone: back to the characters
+                    d2d::log::warn("lan: {}; leaving the game", session.lan_lost);
+                    csu.popup = join_error_text(*scene, { .what = session.lan_lost, .no_connect = true }, character.expansion);
                     csu.popup_return = Screen::CharSelect;
-                    town.lan_client.reset();
+                    session.lan_client.reset();
                     screen = Screen::CharSelect;
                 }
-                if (screen == Screen::CharSelect && (town.lan_client || town.lan_store || town.lan_host)) {   // a LAN game left
-                    town.lan_client.reset();
-                    town.lan_lost.clear();
-                    town.lan_resyncing = false;
-                    town.lan_views = 0;
-                    if (town.lan_store) town.world.characters = g_no_save ? nullptr : &characters;
-                    town.lan_store = nullptr;
-                    town.lan_host.reset();                         // the joiners get Lost (their saves went at Town::save)
-                    town.lan_players.clear();
+                if (screen == Screen::CharSelect && (session.lan_client || session.lan_store || session.lan_host)) {   // a LAN game left
+                    session.lan_client.reset();
+                    session.lan_lost.clear();
+                    session.lan_resyncing = false;
+                    session.lan_views = 0;
+                    session.lan_host_clock = {};
+                    if (session.lan_store) session.world.characters = g_no_save ? nullptr : &characters;
+                    session.lan_store = nullptr;
+                    session.lan_host.reset();                         // the joiners get Lost (their saves went at ClientSession::save)
+                    session.lan_players.clear();
                 }
                 if (screen == Screen::CharSelect && scene) {         // left the game (saved): the roster again,
                     load_saves(*scene, save_dir);                      // the character just played first
@@ -2075,8 +2298,8 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 // Classic, Diablo dead with bit 13 (DAT_007a0604): leaving plays
                 // ACT04END, then the endgame screen (FUN_0044f360 -> FUN_00482ef0);
                 // after the leave and the roster reload above, so neither is skipped.
-                if (screen != Screen::InGame && std::exchange(town.world.end_movie, false)) {
-                    video_queue = { kCinematicVideo[4] };
+                if (screen != Screen::InGame && std::exchange(session.world.end_movie, false)) {
+                    video_queue = { cinematic_video[4] };
                     video_return = Screen::Endgame;
                     screen = Screen::Video;
                 }
@@ -2125,10 +2348,10 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                         screen = Screen::CharCreate;
                     } else {
                         static_cast<Character&>(character) = made_character(*scene, kUiToSaveClass[std::size_t(std::max(character.selected, 0))],
-                                                                            character.name, character.hardcore, character.expansion, town.rng);
+                                                                            character.name, character.hardcore, character.expansion, session.rng);
                         set_map_seed(*scene, game_seed(character.header), character.header.active_difficulty());
-                        town.enter();
-                        town.save();
+                        session.enter();
+                        session.save();
                         load_saves(*scene, save_dir);
                     }
                 }
@@ -2141,8 +2364,14 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
             // game (the OS pointer is hidden). DC6 frames anchor bottom-
             // left, which puts the fingertip on the hotspot. Palette of
             // the screen underneath.
-            // ponytail: frame 0 idle, the closed hand (7) while pressed;
-            // D2 plays the grab frames in between.
+            // The hand plays CursorAnim's row and frame (FUN_004683c0 draws
+            // row 0x7a6adc at frame 0x7a6ae0 >> 8, then FUN_00468310 steps it).
+            // The mouse's press, release and moves reach the hand whether it's drawn or not (a held
+            // item, an identify pick, a pad's field mode), so a release then can't leave it pressed.
+            if (mouse.press_this_frame) cursor_anim.press(now_ms);
+            if (mouse.release_this_frame) cursor_anim.release(now_ms);
+            if (mouse.x != cursor_seen.first || mouse.y != cursor_seen.second) cursor_anim.move(now_ms);
+            cursor_seen = { mouse.x, mouse.y };
             const int cursor_dx = (fb_width(framebuffer) - int(kScreenWidth)) / 2;
             bool os_cursor = false;   // the OS shows the gauntlet this frame (hw_cursor.hpp)
             if (g_world_only) {
@@ -2160,9 +2389,9 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 const auto& pal = scene->act_pal.entries().empty() ? scene->pal : scene->act_pal;
                 // Buttons on a page of words (an NPC's menu or speech, the waypoints, the game menu): its lit row is the
                 // place; the hand only covered the words (the emulator play test). On item pages it marks the thing.
-                const bool words_page = town.npc_menu.npc >= 0 || town.speech.npc >= 0 || town.waypoint.open || town.game_menu.open;
+                const bool words_page = session.npc_menu.npc >= 0 || session.speech.npc >= 0 || session.waypoint.open || session.game_menu.open;
                 if (!second) {}
-                else if (town.held && !town.use_item.placed()) draw_held(*second, *scene, *town.held, at_x, at_y);
+                else if (session.held && !session.use_item.placed()) draw_held(*second, *scene, *session.held, at_x, at_y);
                 else if (words_page) {}   // the lit row is the place, by pad or touch (the hand sat on Quit while Return was lit: rounds 9, 10, 14)
                 else if (!pad_cursor_hidden && g_bottom_map.on) {
                     // A fitted page (the bag, a store, the stash): a gold ring with a dot, not the game's gauntlet, which
@@ -2185,9 +2414,9 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                     const auto& frame = scene->cursor.frame(0, mouse.down ? 7 : 0);
                     blit_sprite(*second, frame, pal, at_x + frame.offset_x, at_y + frame.offset_y - int(frame.height) + 1);
                 }
-            } else if (screen == Screen::InGame && town.held && !town.use_item.placed()) {   // placed in an item panel: the hand (FUN_00468070(0))
-                draw_held(framebuffer, *scene, *town.held, mouse.x + cursor_dx, mouse.y);
-            } else if (screen == Screen::InGame && town.identify_with >= 0 && scene->cursor_buysell.frames_per_direction() > 0) {
+            } else if (screen == Screen::InGame && session.held && !session.use_item.placed()) {   // placed in an item panel: the hand (FUN_00468070(0))
+                draw_held(framebuffer, *scene, *session.held, mouse.x + cursor_dx, mouse.y);
+            } else if (screen == Screen::InGame && session.identify_with >= 0 && scene->cursor_buysell.frames_per_direction() > 0) {
                 // An identify pick: cursor state 6, buysell's frame = Books.txt
                 // SpellIcon (0; S->C 0x3f, FUN_00468010), bottom 0x21 below the
                 // hotspot (FUN_00468460).
@@ -2199,10 +2428,13 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                 const auto& pal = screen == Screen::InGame
                                       ? (scene->act_pal.entries().empty() ? scene->pal : scene->act_pal)
                                   : screen == Screen::CharCreate ? scene->charselect_pal : scene->pal;
-                const auto& frame = scene->cursor.frame(0, mouse.down ? 7 : 0);
+                const auto& row_sprite = scene->cursor_rows[std::size_t(std::clamp(cursor_anim.row, 0, 5))];
+                const auto& sheet = row_sprite.frames_per_direction() > std::uint32_t(cursor_anim.frame()) ? row_sprite : scene->cursor;
+                const auto& frame = sheet.frame(0, std::uint32_t(&sheet == &row_sprite ? cursor_anim.frame() : 0));
+                cursor_anim.tick(now_ms);
                 // Co-op with two pads or more: the first player's cursor in their seat's colour.
                 const bool seat_colour = coop_game && std::ranges::count_if(gamepads.pads(), [](const Gamepads::Pad& pad) { return !pad.built_in; }) >= 2;
-                const auto& lead = kSeatColours[std::size_t(std::clamp(town.focus_colour(), 0, 3))];
+                const auto& lead = kSeatColours[std::size_t(std::clamp(session.focus_colour(), 0, 3))];
                 const auto& hand_pal = seat_colour ? tinted(pal, lead[0], lead[1], lead[2]) : pal;
                 // The OS cursor carries the plain hand only; a held item or identify pick is
                 // drawn into the frame, as game.exe draws every cursor (deviations.md row 19).
@@ -2295,7 +2527,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                     // What the class is, in the game's own words (render_charcreate's, which the frame shows for the one under the mouse).
                     if (const int shown = character.selected >= 0 ? character.selected : character.hovered; shown >= 0 && shown < 7) {
                         static constexpr std::uint16_t kDesc[7] = { 0x140a, 0x1409, 0x140c, 0x1408, 0x140b, 0x57f6, 0x57f7 };   // BA NE PA AM SO DZ AS
-                        if (const auto desc = lookup_string(*scene, kDesc[shown])) { page.notes.push_back(u16_to_latin1(*desc)); page.notes_small = true; }
+                        if (const auto desc = lookup_string(*scene, kDesc[shown])) { page.notes.push_back(u16_to_utf8(*desc)); page.notes_small = true; }
                     }
                     page.add("Back", character.cancel_btn.x + character.cancel_btn.width / 2, character.cancel_btn.y + character.cancel_btn.height / 2, over(character.cancel_btn), true);
                     // The two checkboxes (the frame's 15x16 boxes): lit while ticked. Expansion shows with a class picked, and stays on for the two expansion classes.
@@ -2347,7 +2579,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
             if (g_menu_page.active && !g_world_only) handheld_present(framebuffer, fb_width(framebuffer), int(kScreenHeight), g_clip_top, false, &g_menu_page.pixels, 320, 0, 0);
             else handheld_present(framebuffer, fb_width(framebuffer), int(kScreenHeight), g_clip_top, g_world_only, g_world_only ? g_bottom_frame : nullptr, int(kScreenWidth), g_bottom_whole ? -1 : g_bottom_origin_x, g_bottom_origin_y);
 #else
-            SDL_UpdateTexture(win.texture, nullptr, framebuffer.data(), fb_width(framebuffer) * 4);
+            SDL_UpdateTexture(win.texture, nullptr, shown_frame(framebuffer).data(), fb_width(framebuffer) * 4);
             SDL_RenderClear(win.renderer);
             SDL_RenderTexture(win.renderer, win.texture, nullptr, nullptr);
             current_phase.store(std::uint32_t(MainPhase::Present),
@@ -2393,7 +2625,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
             if (dt_input > slow_ms || dt_render > slow_ms || dt_present > slow_ms) {
                 d2d::log::warn(
                     "slow frame: input={} ms render={} ms present={} ms screen={} cam=({},{}) | {} | {} tiles decoded in {} ms | main thread read {} files in {} ms (waiting for workers {} ms): {} | workers read {} in {} ms: {}",
-                    dt_input, dt_render, dt_present, int(screen), int(town.player.x), int(town.player.y),
+                    dt_input, dt_render, dt_present, int(screen), int(session.player.x), int(session.player.y),
                     d2d::client::prof::frame_spans(), tiles.decodes, tiles.ns / 1000000,
                     reads.main.files, reads.main.ns / 1000000, reads.main.wait_ns / 1000000, reads.main.names,
                     reads.other.files, reads.other.ns / 1000000, reads.other.names);
@@ -2411,7 +2643,7 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
             d2d::log::info(
                 "alive: {} frames/5s | input max={} | render avg={} max={} | present avg={} max={} | screen={} cam=({},{})",
                 stat_frames, stat_input_max, avg_r, stat_render_max, avg_p, stat_present_max,
-                int(screen), int(town.player.x), int(town.player.y));
+                int(screen), int(session.player.x), int(session.player.y));
             stat_frames = 0;      stat_input_max = 0;
             stat_render_sum = 0;  stat_render_max = 0;
             stat_present_sum = 0; stat_present_max = 0;
@@ -2421,8 +2653,11 @@ int run_windowed(std::vector<std::uint8_t>& framebuffer,
                             std::memory_order_relaxed);
         pace_frame(frame_start_ns, frame_budget(win.window));
     }
-    if (screen == Screen::InGame) town.save();   // quitting from the game saves it
-    if (town.net_game) { town.net_game->leave(); write_save_back(); }   // a joined game: leave the host (0x69), don't just drop it
+    if (screen == Screen::InGame) {   // quitting from the game saves it, and ends it as leaving does (FUN_00453de0)
+        session.save();
+        session.game_ended();
+    }
+    if (session.net_game) { session.net_game->leave(); write_save_back(); }   // a joined game: leave the host (0x69), don't just drop it
     // Shut the watchdog down cleanly so it doesn't outlive SDL_Quit()
     // and touch stale pointers.
     watchdog_stop.store(true, std::memory_order_relaxed);
@@ -2457,9 +2692,9 @@ extern "C" void d2d_sigint_handler(int) {
 
 /**
  * Parse launcher/config options and start the game with the selected local data and input settings.
- * Touch controls remain opt-in through the flag or saved configuration.
+ * Touch controls are opt-in through the flag or saved configuration, on by default on Android and iOS.
  */
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
 #ifdef __ANDROID__
     // SDL calls this on its Java thread, with Android's 1 MB stack; this
     // frame and load_scene's take 1.1 MB. Run again on a thread of 16 MB.
@@ -2494,7 +2729,7 @@ int main(int argc, char** argv) {
     // Warnings in colour: escape codes only work once VT processing is on.
     if (const HANDLE console = GetStdHandle(STD_ERROR_HANDLE); console != INVALID_HANDLE_VALUE) {
         DWORD mode = 0;
-        d2d::log::g_windows_vt = GetConsoleMode(console, &mode) && SetConsoleMode(console, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        d2d::log::set_windows_vt(GetConsoleMode(console, &mode) && SetConsoleMode(console, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING));
     }
 #endif
 
@@ -2527,104 +2762,52 @@ int main(int argc, char** argv) {
             d2d::log::info("  Config: {}", (dir / "d2d.cfg").string());
         }
 
-    std::string devctl_path;
+    // The command line over d2d.cfg's defaults (options.cpp: the one file that includes CLI11).
+    Options options;
+    options.map_seed = std::random_device{}();   // --seed fixes it (3 puts the Blood Moor east, townE1)
+    options.scale = cfg.contains("scale") ? std::atoi(cfg["scale"].c_str()) : 1;
+    options.fps_cap = cfg.contains("fps_cap") ? std::atoi(cfg["fps_cap"].c_str()) : 0;
+    options.touch_controls = g_touch_controls;
+    if (const auto exit_code = parse_options(argc, argv, options)) return *exit_code;
+    g_touch_controls = options.touch_controls;
+    std::string devctl_path = std::move(options.devctl_path);
     fs::path    data_dir;
-    bool        headless = false;
-    bool        send_crash_reports = false;
-    bool        enable_crash_test = false;
-    std::string start_screen;   // "title" | "credits" | "charcreate" | "ingame"
-    int         start_class = -1;
-    std::string start_name;
-    bool        start_hardcore = false;
-    bool        start_classic = false;
-    bool        no_save = false;
-    std::uint32_t map_seed = std::random_device{}();   // --seed fixes it (3 puts the Blood Moor east, townE1)
-
-    CLI::App app{"d2d — Diablo II re-implementation"};
-    app.add_option("--seed", map_seed, "Map seed (act 1 layout and the Blood Moor)");
-    app.add_option("--devctl", devctl_path,
-                   "Unix-socket dev-control channel path");
-    std::string data_dir_str;
-    int scale = cfg.contains("scale") ? std::atoi(cfg["scale"].c_str()) : 1;
-    int view_width = 0;
-    bool cli_widescreen = false;
-    app.add_option("--scale", scale, "Window scale (game renders at 800x600)")
-        ->check(CLI::Range(1, 8));
-    app.add_option("--view-width", view_width,
-                   "Widescreen game view's width, 800.." + std::to_string(kMaxViewWidth) + " (else it follows the window's aspect; also `widescreen = 1` in d2d.cfg)")
-        ->check(CLI::Range(int(kScreenWidth), kMaxViewWidth));
-    app.add_flag  ("--widescreen", cli_widescreen,
-                   "Widen the in-game view to the window's aspect (menus stay 800x600)");
-    app.add_option("--data", data_dir_str,
-                   "D2 MPQ directory (else $D2_MPQ_DIR, d2data.mpq beside d2d or in ./, d2d.cfg data =)");
-    app.add_flag("--touch-controls", g_touch_controls, "Show the touch control prototype");
-    app.add_flag  ("--headless", headless,
-                   "Run without opening a window");
-    app.add_flag  ("--send-crash-reports", send_crash_reports,
-                   "Enable crash reporting (launcher opt-in)");
-    app.add_flag  ("--enable-crash-test", enable_crash_test,
-                   "Enable the devctl crash-test command (requires crash reporting)");
-    app.add_option("--start-screen", start_screen,
-                   "Jump directly to a screen at startup")
-        ->check(CLI::IsMember({"title", "credits", "charselect", "charcreate", "ingame", "video", "othermultiplayer", "tcpip", "endgame"}));
-    app.add_option("--start-class", start_class,
-                   "Preselect a class index (0..6)")
-        ->check(CLI::Range(0, 6));
-    app.add_option("--start-name", start_name,
-                   "Preload character name; on charselect, pick that save");
-    app.add_flag  ("--start-hardcore", start_hardcore,
-                   "Preload the Hardcore checkbox");
-    app.add_flag  ("--start-classic", start_classic,
-                   "Preload a classic (not Expansion) character");
-    app.add_flag  ("--no-save", no_save,
-                   "Never write character saves (scripted tests)");
-    bool no_video = false;
-    // d2d's own changes to game.exe (deviations.md), each on by default:
-    // --toggle trans_roof=off,... Names in kToggles.
-    std::string toggles;
-    app.add_option("--toggle", toggles, "Turn d2d's deviations on/off: name=on|off[,...] (trans_roof, autoloot, autoparty, pad_controls, click_keys, coop_lobby, light_grid, splash_centre, unit_slide, hwcursor); scalemode=pixelart|nearest|linear");
-    app.add_flag  ("--no-video", no_video, "Skip the startup cinematics");
-    int fps_cap = cfg.contains("fps_cap") ? std::atoi(cfg["fps_cap"].c_str()) : 0;
-    app.add_option("--fps-cap", fps_cap, "Frames a second at most, 0 = the display's refresh (also `fps_cap =` in d2d.cfg)")
-        ->check(CLI::Range(0, 1000));
-    std::string join_host, game_exe, log_level = "info";
-    app.add_option("--log-level", log_level, "error, warning, info, debug or trace");
-    app.add_option("--join", join_host, "Join a game.exe TCP/IP game at this address (your own network only)");
-    int lan_host_port = 0;
-    std::string lan_connect;
-    app.add_option("--connect", lan_connect, "Join a d2d game hosted with --host at this address (your LAN)");
-    app.add_option("--host", lan_host_port, "Host this game for d2d players on your LAN, on this port (6113 is the usual)")->check(CLI::Range(1, 65535));
-    app.add_option("--game-exe", game_exe, "Your 1.14d game.exe, for --join (else $D2_GAME_EXE, game.exe or bin/game.exe beside the MPQs)");
-    int start_cam_x = -1, start_cam_y = -1;
-    app.add_option("--start-cam-x", start_cam_x,
-                   "InGame camera x (grid cell)");
-    app.add_option("--start-cam-y", start_cam_y,
-                   "InGame camera y (grid cell)");
-    // game.exe's one-dash switches, before CLI11. Two-dash options pass through.
-    const std::vector<std::string_view> arguments(argv, argv + argc);
-    d2d::switches::Translated switched = d2d::switches::translate(arguments, app);
-    std::vector<char*> switched_argv;
-    switched_argv.reserve(switched.argv.size());
-    for (std::string& argument : switched.argv) switched_argv.push_back(argument.data());
-    try {
-        app.parse(static_cast<int>(switched_argv.size()), switched_argv.data());
-    } catch (const CLI::ParseError& error) {
-        return app.exit(error);
-    }
+    const std::string data_dir_str = std::move(options.data_dir);
+    const bool  headless = options.headless;
+    const bool  send_crash_reports = options.send_crash_reports;
+    const bool  enable_crash_test = options.enable_crash_test;
+    std::string start_screen = std::move(options.start_screen);
+    int         start_class = options.start_class;
+    std::string start_name = std::move(options.start_name);
+    bool        start_hardcore = options.start_hardcore;
+    bool        start_classic = options.start_classic;
+    const bool  no_save = options.no_save;
+    const std::uint32_t map_seed = options.map_seed;
+    int scale = options.scale;
+    const int view_width = options.view_width;
+    const bool cli_widescreen = options.widescreen;
+    const bool no_video = options.no_video;
+    const std::string toggles = std::move(options.toggles);
+    int fps_cap = options.fps_cap;
+    std::string join_host = std::move(options.join_host), game_exe = std::move(options.game_exe);
+    const std::string log_level = std::move(options.log_level);
+    const int lan_host_port = options.lan_host_port;
+    std::string lan_connect = std::move(options.lan_connect);
+    const int start_cam_x = options.start_cam_x, start_cam_y = options.start_cam_y;
     if (enable_crash_test && (!send_crash_reports || devctl_path.empty())) {
         d2d::log::error("--enable-crash-test requires --send-crash-reports and --devctl <path>");
         return 2;
     }
     if (const auto level = d2d::log::parse_level(log_level)) d2d::log::set_level(*level);
     else { d2d::log::error("--log-level {}: one of error, warning, info, debug, trace", log_level); return 2; }
-    for (const std::string& line : switched.ignored) d2d::log::warn("{}", line);
+    for (const std::string& line : options.ignored) d2d::log::warn("{}", line);
     const auto crash_notes = crash_notes_from_environment();
     SentrySession sentry(send_crash_reports, user_dir, d2d::build::kVersion, crash_notes);
     if (enable_crash_test && !sentry.enabled()) {
         d2d::log::error("--enable-crash-test requires a successful Sentry initialization");
         return 2;
     }
-    g_seed_fixed = app.count("--seed") > 0;
+    g_seed_fixed = options.seed_given;
     g_map_seed = map_seed;
     // The MPQs: first hit wins, each a hard stop (install-detect.md,
     // decision 5). No guessing: the launcher writes `data =` into d2d.cfg.
@@ -2636,7 +2819,7 @@ int main(int argc, char** argv) {
         if (cfg["data"].empty()) cfg["data"] = user_dir.string();   // the MPQs' folder there (userdir.hpp)
 #endif
         const auto found = d2d::install::resolve_data_dir(data_dir_str, env ? env : "", base ? fs::path(base) : fs::path{},
-                                                          fs::current_path(cwd_ec), cfg["data"]);
+                                                          fs::current_path(cwd_ec), cfg["data"], options.direct);
         if (!found.error.empty()) {
             d2d::log::error("{}", found.error);
             return 1;
@@ -2645,13 +2828,27 @@ int main(int argc, char** argv) {
         d2d::log::info("  Data dir: {} ({})", data_dir.string(), found.from);
     }
     // An explicit patch layer wins over the install's own patch_d2.mpq:
-    // $D2_PATCH_INSTALLER (the tests' convention), else `patch =`.
+    // $D2_PATCH_INSTALLER (the tests' convention) when it names a file, else
+    // `patch =`, as the launcher checks it before Launch.
     const char* patch_env = std::getenv("D2_PATCH_INSTALLER");
-    const fs::path patch_layer = patch_env && *patch_env ? fs::path(patch_env) : fs::path(cfg["patch"]);
+    std::error_code patch_env_error;
+    const bool patch_env_file = patch_env && *patch_env && fs::is_regular_file(fs::path(patch_env), patch_env_error);
+    if (patch_env && *patch_env && !patch_env_file) d2d::log::warn("D2_PATCH_INSTALLER {} is not a file; using `patch =`", patch_env);
+    const fs::path patch_layer = patch_env_file ? fs::path(patch_env) : fs::path(cfg["patch"]);
+    // -direct's loose files may carry the tables themselves.
+    if (const std::string why = options.direct ? std::string{} : d2d::install::patch_problem(data_dir, patch_layer); !why.empty()) {
+        const auto message = std::format("d2d needs Diablo II 1.14d's data, and the install at\n{}\nisn't: {}.\n\n"
+                                         "In the launcher, click \"Fix: use LODPatch_114d.exe...\" and pick Blizzard's "
+                                         "1.14d patch installer, or set `patch =` in d2d.cfg to it.",
+                                         data_dir.string(), why);
+        d2d::log::error("{}", message);
+        if (!headless) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "d2d", message.c_str(), nullptr);
+        return 1;
+    }
 
     std::vector<std::uint8_t> framebuffer(std::size_t(kScreenWidth) * kScreenHeight * 4, 0);
     for (std::size_t i = 3; i < framebuffer.size(); i += 4) framebuffer[i] = 0xFF;
-    auto scene = load_scene(data_dir, patch_layer);   // the menus' part; nullopt if the MPQs won't load
+    auto scene = load_scene(data_dir, patch_layer, options.direct, options.txt);   // the menus' part; nullopt if the MPQs won't load
     // Nothing to run without them: say so (the log has which MPQ and why)
     // rather than go on to a game with no data.
     if (!scene) {
@@ -2662,8 +2859,21 @@ int main(int argc, char** argv) {
         if (!headless) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "d2d", message.c_str(), nullptr);
         return 1;
     }
+    // patch_problem trusts a named patch file; what loaded is the proof. A
+    // patch that won't open leaves the CD-era tables, without 1.10's
+    // MonStats2: no monsters, and the first save crashes (Sentry D2D-1).
+    if (!options.direct && !scene->mpqs.try_read(R"(data\global\excel\MonStats2.txt)")) {
+        const auto message = std::format("d2d needs Diablo II 1.14d's data, and none loaded from\n{}\n"
+                                         "(no MonStats2.txt: these tables predate 1.10).\n\n"
+                                         "In the launcher, click \"Fix: use LODPatch_114d.exe...\" and pick Blizzard's "
+                                         "1.14d patch installer. The log has what was tried:\n{}",
+                                         patch_layer.empty() ? data_dir.string() : patch_layer.string(), (user_dir / "d2d.log").string());
+        d2d::log::error("{}", message);
+        if (!headless) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "d2d", message.c_str(), nullptr);
+        return 1;
+    }
     // The rest loads while the title shows (run_windowed waits before the menus).
-    std::future<void> loading;
+    std::future<std::string> loading;
     // A level's DT1 files don't stay in memory once it's laid (dt1.hpp File):
     // a stray tile reads its file again here.
     if (scene)
@@ -2682,7 +2892,7 @@ int main(int argc, char** argv) {
         d2d::dc6::Sprite::set_loader([mpqs = &scene->mpqs](const std::string& path) -> std::optional<std::vector<std::byte>> {
             try { return mpqs->try_read(path); } catch (const std::exception&) { return std::nullopt; }
         });
-    if (scene) loading = std::async(std::launch::async, [&scene, save_dir, map_seed] { finish_scene(*scene, save_dir, map_seed, game_seed); });
+    if (scene) loading = std::async(std::launch::async, [&scene, save_dir, map_seed] { return finish_scene(*scene, save_dir, map_seed, game_seed); });
 
     std::atomic<std::uint64_t> frame_count{0};
     std::atomic<bool>          quit{false};
@@ -2697,7 +2907,7 @@ int main(int argc, char** argv) {
         // Relative paths land in the user screenshots dir.
         const fs::path out = fs::path(args[1]).is_relative() ? shot_dir / args[1]
                                                              : fs::path(args[1]);
-        const auto written = d2d::screenshot::save_png(out, framebuffer, std::uint32_t(fb_width(framebuffer)), kScreenHeight);
+        const auto written = d2d::screenshot::save_png(out, shown_frame(framebuffer), std::uint32_t(fb_width(framebuffer)), kScreenHeight);   // as shown: ramped
         return "ok " + std::to_string(written) + "\n";
     });
     channel.on("quit", [&](const std::vector<std::string>&) {
@@ -2718,13 +2928,15 @@ int main(int argc, char** argv) {
     });
     channel.listen(devctl_path);
 
-    g_start_screen   = start_screen;
+    g_start_screen   = std::move(start_screen);
     g_video          = !no_video && cfg["video"] != "0";
     {
         static const std::pair<std::string_view, bool*> kToggles[] = {
             { "trans_roof", &g_roof_cutout },   // the see-through circle in roofs round the player
+            { "direct_casts", &g_direct_casts }, // optional, touch/controller location casts
+            { "dismiss_effects", &g_dismiss_effects }, // optional, validated effect dismissal
             { "autoloot", &g_autoloot },        // gold walked over goes into the purse
-            { "autoparty", &g_autoparty },      // a joined game: invite the others, accept their invites
+            { "autoparty", &g_autoparty },      // a joined game: invite the others, accept their invites; a d2d host: its joiners partied
             { "pad_controls", &g_pad_controls },   // Configure Controls' gamepad page
             { "click_keys", &g_click_keys },       // Attack / Use and Right-hand Skill on more keys (Mouse 3..5)
             { "coop_lobby", &g_coop_lobby },       // SINGLE PLAYER / COOP, partners pick their characters on character select
@@ -2732,6 +2944,7 @@ int main(int argc, char** argv) {
             { "splash_centre", &g_splash_centre }, // rain splashes and mud bubbles centred on their water
             { "unit_slide", &g_unit_slide },       // units slide between ticks, not step at 25 Hz
             { "hwcursor", &g_hw_cursor },          // the gauntlet as the OS cursor, not drawn into the frame
+            { "touch_classic_hud", &d2d::client::touch::g_touch_classic_hud },   // touch: keep the PC bottom bar on the field
         };
         if (const auto mode = scale_mode_named(cfg["scalemode"])) g_scale_mode = *mode;
         std::string_view rest = toggles;
@@ -2748,7 +2961,7 @@ int main(int argc, char** argv) {
             }
             const auto toggle = std::ranges::find(kToggles, name, &std::pair<std::string_view, bool*>::first);
             if (toggle == std::end(kToggles) || (value != "on" && value != "off")) {
-                d2d::log::warn("--toggle: unknown '{}' (known: trans_roof, autoloot, autoparty, pad_controls, click_keys, coop_lobby, light_grid, splash_centre, unit_slide, hwcursor; values on|off; scalemode=pixelart|nearest|linear)", std::string(item));
+                d2d::log::warn("--toggle: unknown '{}' (known: trans_roof, autoloot, autoparty, pad_controls, click_keys, coop_lobby, light_grid, splash_centre, unit_slide, hwcursor, direct_casts, dismiss_effects, touch_classic_hud; values on|off; scalemode=pixelart|nearest|linear)", std::string(item));
                 continue;
             }
             *toggle->second = value == "on";
@@ -2756,28 +2969,34 @@ int main(int argc, char** argv) {
     }
     g_user_dir       = user_dir;
     g_join_host      = join_host;
-    g_cli_join       = join_host;
+    g_cli_join       = std::move(join_host);
     g_last_tcp_ip    = cfg["last_tcp_ip"];
     g_lan_connect = lan_connect;
     g_lan_host_port = lan_host_port;
-    g_cli_lan_connect = lan_connect;
+    g_cli_lan_connect = std::move(lan_connect);
     g_cli_lan_host_port = lan_host_port;
     if (!game_exe.empty()) g_game_exe = game_exe;
     else if (const char* env = std::getenv("D2_GAME_EXE")) g_game_exe = env;
     else g_game_exe = fs::exists(data_dir / "game.exe") ? data_dir / "game.exe" : data_dir / "bin" / "game.exe";
     // Straight into a game needs a class: the Barbarian unless one's given.
     g_start_class    = start_class >= 0 ? start_class : g_start_screen == "ingame" ? 0 : -1;
-    g_start_name     = start_name;
+    g_start_name     = std::move(start_name);
     g_start_hardcore = start_hardcore;
     g_start_classic  = start_classic;
     g_no_save        = no_save;
-    g_touch_controls = g_touch_controls || cfg["touch_controls"] == "1";
+    if (cfg["touch_controls"] == "1") g_touch_controls = true;
+    else if (cfg["touch_controls"] == "0" && !options.touch_given) g_touch_controls = false;
     g_start_cam_x    = start_cam_x;
     g_start_cam_y    = start_cam_y;
     g_scale          = std::clamp(scale, 1, 8);   // cfg value isn't CLI-checked
     g_fps_cap        = std::clamp(fps_cap, 0, 1000);
     g_fullscreen     = cfg["fullscreen"] == "1";
     g_widescreen     = cfg["widescreen"] == "1" || cli_widescreen || view_width > 0;
+#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
+    // A phone or tablet is wider than 4:3: the game view fills it, the touch
+    // controls at its edges, unless d2d.cfg says `widescreen = 0`.
+    if (cfg["widescreen"] != "0") g_widescreen = true;
+#endif
     g_forced_view_w  = std::clamp(view_width, 0, kMaxViewWidth);
     if (cfg.contains("master_volume")) g_master_volume = std::clamp(std::atoi(cfg["master_volume"].c_str()), 0, 100);
     {
@@ -2786,10 +3005,7 @@ int main(int argc, char** argv) {
         // A handheld plays with its buttons: the skill-button layout, confirm on Nintendo's A. (Here, not
         // later: the input mapper is made from this.)
         if (std::getenv("D2D_HANDHELD")) pad::g_strip_columns = 3;   // its Start list is a 3x3 grid (handheld_hud.cpp)
-        if (std::getenv("D2D_HANDHELD")) {
-            if (!g_pad_config.skill_buttons) g_pad_config = pad::skill_buttons_config(g_pad_config);
-            g_pad_config.swap_confirm = true;     // Nintendo's way round: A (east) confirms, B (south) backs out, whatever the settings file kept
-        }
+        if (std::getenv("D2D_HANDHELD")) g_pad_config.swap_confirm = true;     // Nintendo's way round: A (east) confirms, B (south) backs out, whatever the settings file kept
         g_click_bindings = keys::click_load(cfg["click_attack"], cfg["click_skill"]);
         for (const auto& problem : problems) d2d::log::warn("d2d.cfg: {}", problem);
     }
@@ -2800,6 +3016,8 @@ int main(int argc, char** argv) {
             if (cfg.contains(kAutomapKeys[option].first)) g_automap_options[option] = std::clamp(std::atoi(cfg[kAutomapKeys[option].first].c_str()), 0, kAutomapKeys[option].second);
     }
     if (cfg.contains("music_volume")) g_music_volume = std::clamp(std::atoi(cfg["music_volume"].c_str()), 0, 100);
+    if (cfg.contains("sound_mixer")) g_sound_mixer = std::atoi(cfg["sound_mixer"].c_str()) == 1 ? 1 : 0;   // < 3 kept (FUN_00514b60); 2 (EAX) has no provider here
+    if (cfg.contains("positional_bias")) g_positional_bias = std::clamp(std::atoi(cfg["positional_bias"].c_str()), 0, 100);
     if (cfg.contains("gamma")) g_gamma = std::clamp(std::atoi(cfg["gamma"].c_str()), d2d::palette::kGammaMin, d2d::palette::kGammaMax);
     if (cfg.contains("contrast")) g_contrast = std::clamp(std::atoi(cfg["contrast"].c_str()), d2d::palette::kContrastMin, d2d::palette::kContrastMax);
     d2d::palette::Palette::set_ramp(g_gamma, g_contrast);
@@ -2818,4 +3036,11 @@ int main(int argc, char** argv) {
         if (!std::getenv("ALSOFT_DRIVERS")) SDL_setenv_unsafe("ALSOFT_DRIVERS", "null", 1);   // openal-soft's silent backend
     }
     return run_windowed(framebuffer, scene, loading, save_dir, channel, frame_count, quit);
+} catch (const std::exception& error) {   // logged, not a crash: what escapes is reported, then a plain exit
+    // The log formats and writes, which can throw too: nothing leaves main, stderr has it then.
+    try { d2d::log::error("d2d: {}", error.what()); } catch (...) { std::fprintf(stderr, "d2d: %s\n", error.what()); }
+    return 1;
+} catch (...) {   // not a std::exception
+    std::fputs("d2d: an unknown exception\n", stderr);
+    return 1;
 }

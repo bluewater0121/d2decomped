@@ -58,6 +58,10 @@ We promise:
 - **Write only what you read.** An address, offset or row goes in only if
   you read it in game.exe, a table or a save; anything else is "not
   traced". A name or claim from another project is a lead until then.
+- **A note in the repo is a lead too.** A `ponytail:` note, a `todo.md`
+  row or a doc line can be out of date: re-check it in game.exe and the
+  code before you act on it. One that turns out false is fixed or deleted
+  in its own commit, which says why.
 - **Never bend a check.** Don't change a test, an oracle or d2d's code just
   to make a diff go away. A test changes only in the same commit as the
   behaviour it checks, and the commit says why.
@@ -74,8 +78,8 @@ We promise:
 | `tools/ghidra/import.sh` | Ghidra on their `game.exe` | `tools/ghidra/project/`, `docs/research/re/game-*.tsv` | nothing |
 | `tools/ghidra/decompile.sh` | `tools/gaps.py`, Ghidra on their `game.exe` | `build/gaps/`, `tools/ghidra/project/` | nothing |
 | `tools/emu`: `uv sync`, then `uv run` | Unicorn on their `game.exe` | `tools/emu/.venv`, `tools/emu/.cache` | PyPI, during `uv sync` |
-| The build (README "Build and run") | CMake, the compiler | `build/` | GitHub (CLI11, sentry-native, StormLib), deb.debian.org then ffmpeg.org (FFmpeg's source) |
-| d2d and the launcher | the game | the settings and saves folder (apps/d2d/README.md) | only what they choose: `--join` to a LAN host, crash reports if they turn them on |
+| The build (README "Build and run") | CMake, the compiler (through ccache when it's installed; `-DD2D_CCACHE=OFF` not) | `build/`, ccache's own cache | GitHub (CLI11, StormLib; sentry-native only with `-DD2D_SENTRY=ON`, a release), deb.debian.org then ffmpeg.org (FFmpeg's source) |
+| d2d and the launcher | the game; the launcher's **Check for updates** unpacks a release with `tar` (Windows' own `tar.exe`) or `hdiutil` and `ditto` (macOS) | the settings and saves folder (apps/d2d/README.md); an update, D2D's own folder | only what they choose: `--join` to a LAN host, crash reports if they turn them on, GitHub (api.github.com, the release's package) when they click **Check for updates** |
 
 ## 4. The work
 
@@ -139,14 +143,19 @@ We promise:
      (`unverified.md` to "Traced", or a new `todo.md` row). If game.exe
      disagrees with d2d, that's the better find: open an issue.
    - Fix or port: the change and a test in `tests/`, citing the game.exe
-     address.
+     address, written to §7's C++ house rules.
    - If a build, trace or check fails three different ways, stop and tell
      them what you tried.
 5. **Send it,** with their go-ahead. Play and report: open the issue from
    step 4; no branch or pull request. Trace or fix: run
-   `python3 tools/pr_guard.py`, then open the pull request (section 6) with
+   `python3 tools/pr_guard.py` and the whole `ctest` with the game data
+   (CI has no game files, so its game tests skip), then open the pull
+   request (section 6) with
    `gh pr create --body-file <the filled-in template>`, then the review loop
-   in section 6.
+   in section 6. The body gives the run's counts: passed, failed, skipped.
+   A test that fails on main too is named there, and fixed in its own
+   commit or reported in an issue. Without the game files, write "not
+   run"; the maintainer runs it before merging.
 
 ## 5. Evidence
 
@@ -204,6 +213,13 @@ The same bar for everyone, people and agents alike.
   then flags a number two rows now share, and you renumber yours.
   Rebasing a pushed branch needs a force push: ask first, and use
   `git push --force-with-lease`.
+- **Labels say what it touches**, one or more, with `gh pr create --label`
+  (ask first, as for any outward action): `trace` (a claim checked
+  against game.exe, `docs/research/re/`), `oracle` (a `tools/emu`
+  oracle), `port` (d2d's code changed to match game.exe, with its test),
+  `test` (a test fixed or added on its own), `netplay` (joining or
+  hosting a game), `documentation`, `platform`. `security-reviewed` is
+  the maintainer's alone.
 - The pull request body follows
   [.github/pull_request_template.md](.github/pull_request_template.md)
   (`gh pr create` skips it, so fill it in with `--body-file`): what changes,
@@ -236,6 +252,19 @@ The same bar for everyone, people and agents alike.
 - Code: C++ in `components/<name>` (engine and rules) and `apps/` (d2d, the
   launcher), with tests in `tests/`. No one- or two-letter names (clang-tidy
   checks). A known gap gets a `// ponytail:` note saying what's missing.
+- **C++ house rules** (the table below): zero copies, and code Coverity
+  Scan can read. Coverity runs only after a merge, and only the
+  maintainer can read what it finds, so these rules are how the rest of
+  us keep its findings from coming back as a sweep. CI checks some of
+  them; the rows marked "you" are yours to check before you push.
+- **Headers stay lean.** An edit to a header recompiles every file that
+  includes it; an edit to a .cpp, that file. A declaration's comment says
+  in a line or two what a caller needs; the research behind it (addresses,
+  tables, why) and its `// ponytail:` note go above the definition in the
+  .cpp. A function's body goes in the .cpp too, unless it is constexpr, a
+  template or one line.
+- **No counts by hand** in docs (notes left, rows open): name the command
+  that prints them. A count from a tool's run keeps that run's date.
 - Research notes go in `docs/research/re/<subsystem>.md`: addresses,
   offsets, tables, and the algorithm in prose. Raw decompiled C never goes in
   git.
@@ -256,7 +285,7 @@ The same bar for everyone, people and agents alike.
   check before each push (`python3 tools/pr_guard.py --sorted`).
 - **New code goes where its subsystem lives.** A subsystem split over
   several files has its own directory beside its header
-  (`components/game/fight/`, `components/game/world/`, `apps/d2d/town/`,
+  (`components/game/fight/`, `components/game/world/`, `apps/d2d/session/`,
   `apps/d2d/devctl/`, `tests/game/`, `tests/monsters/`). Add to the file that
   matches, or start a new one there; don't grow a file past about 1,500
   lines. A new test is a new `test_*.cpp` with a `// test-links:` line
@@ -264,3 +293,33 @@ The same bar for everyone, people and agents alike.
 - Before pushing: `python3 tools/presubmit.py --quick` (lint, review
   checks, and GCC + clang-tidy on the changed files once a build exists),
   then the full run if you built.
+
+### C++ house rules
+
+| Rule | Like this | Checked by |
+|---|---|---|
+| A value's last use is a move, whatever its type | `push_back(std::move(rotter))`, `data.builder = std::move(builder);` | you (presubmit's `last-use-copy` warns in tests) |
+| Build an object where it lives, not a finished local copied in | `auto& rotter = monsters.emplace_back();`, then its fields; keep an index, not the reference, if more elements follow | you |
+| A copy nobody changes is a reference | `const auto& row = rows[index];` | clang-tidy |
+| A record bigger than a few words (`StatSum`, `MonStats`, `Swing`, `Fighter`) comes in by `const&`; a function that changes it copies it once, inside | `const Swing& with = {}` | clang-tidy (one only read); you (one changed) |
+| A returned local isn't `const`: it couldn't move | `auto text = path_utf8(path); ... return text;` | clang-tidy |
+| A range-for over records doesn't copy each one | `for (const auto& item : items)` | clang-tidy |
+| A ternary names its type, not `auto` | `const CalcEnv env = by_merc ? merc_calc_env() : calc_env();` | you |
+| Nothing is read after it's moved from | | clang-tidy |
+| An assert only checks | `const bool sent = host->send_view(client, view); assert(sent);` | clang-tidy |
+| A lookup is checked before it's used | a `find` against `end()`, a pointer before `->`, an optional before `*` | you |
+| A result that reports failure is checked, or dropped on purpose | `static_cast<void>(...)` with why | you |
+| A test's `main` catches | `int main() try { ... } catch (const std::exception& error)` | `tools/pr_guard.py` |
+| A test's command-line and case-file numbers are bounded before they size a loop or index anything | `d2d::test::arg_in(argv[3], 0, d2d::test::kMaxCases)` (tests/case_input.hpp) | you |
+| A range-for's braced list names each element's type | `{ std::pair{ 0, 1 }, std::pair{ 1, 0 } }`, not `{ std::pair{ 0, 1 }, { 1, 0 } }` | `tools/pr_guard.py` |
+| A header's constexpr table is a plain array | `inline constexpr ThinkRow kRows[] = { ... };`, not `std::to_array` | you |
+| CLI11 stays in `apps/d2d/options.cpp`, `apps/d2proxy/options.cpp` and `tests/test_switches.cpp` | | you |
+| A type built in place through `emplace` from other values has a constructor, not aggregate init | `explicit Scene(GameData&& tables)` | you |
+
+The last four keep code readable to Coverity: its front end skips a
+function it can't parse, or a whole file, without a word. clang-tidy
+runs on the files you change, in `python3 tools/presubmit.py --quick` and
+in CI; `tools/pr_guard.py` runs in CI on every pull request. tests/README.md
+"Moves, a caught main, bounded input" has the same rules with test
+examples; the maintainer's Coverity sweep is
+[.claude/skills/coverity/SKILL.md](.claude/skills/coverity/SKILL.md).

@@ -4,6 +4,7 @@
 // goes out as its own bytes.
 #pragma once
 
+#include <ansi.hpp>
 #include <d2gs/wire.hpp>
 
 #include <algorithm>
@@ -22,7 +23,8 @@ inline constexpr std::size_t kJoinSize = 37;
 inline constexpr std::size_t kSaveChunk = 0xff;      // the bytes of the save in one 0x6c
 
 // 0x68 (FUN_00477f70, layout at 0x477f76). The dword at +1 and the two at
-// +0xc / +0x10 aren't checked by a TCP host, so they go out as 0.
+// +0xc / +0x10 aren't checked by a TCP host, so they go out as 0. +0x14 is
+// the install's language (FUN_00525150, 0x477fab).
 inline auto join_request(int character_class, std::string_view name, std::uint8_t language = 0) -> Bytes {
     Bytes out;
     put_u8(out, 0x68);
@@ -87,7 +89,8 @@ inline auto swap_weapons() -> Bytes { return { 0x60 }; }
 // 0x28 type 6, then 0x29).
 inline auto update_quests() -> Bytes { return { 0x40 }; }
 
-// 0x15: chat (54a5d0): +1 type (1: to all), +2 language, the message,
+// 0x15: chat (54a5d0): +1 type (1: to all), +2 language (0x7bb5dc, which
+// FUN_0047b090 sets from FUN_00525150 as the game starts), the message,
 // NUL, a whisper's target, NUL, then a count byte and that many more
 // (FUN_0052bc20 sizes it so; without the count the host takes the next
 // packet's first byte for it, seen live 2026-10-17). The host sends it on
@@ -95,9 +98,11 @@ inline auto update_quests() -> Bytes { return { 0x40 }; }
 // filled in.
 // A whisper (`target` named, "@name message" typed: FUN_0047bad0's
 // table at 0x712f7c) goes as type 2.
-inline auto chat(std::string_view message, std::string_view target = {}) -> Bytes {
-    Bytes out{ 0x15, std::uint8_t(target.empty() ? 1 : 2), 0x00 };
-    for (const char letter : message.substr(0, 255)) put_u8(out, std::uint8_t(letter));
+// The message is the box's text narrowed to the ANSI code page, at most
+// 255 bytes (tbl::ansi_from_text: WideCharToMultiByte at 0x47cc3a).
+inline auto chat(std::string_view message, std::string_view target = {}, std::uint8_t language = 0) -> Bytes {
+    Bytes out{ 0x15, std::uint8_t(target.empty() ? 1 : 2), language };
+    for (const char letter : d2d::tbl::ansi_from_text(message, 255)) put_u8(out, std::uint8_t(letter));
     put_u8(out, 0);   // the message's end
     for (const char letter : target.substr(0, 0x31)) put_u8(out, std::uint8_t(letter));
     put_u8(out, 0);   // the target's end
@@ -142,6 +147,8 @@ inline auto skill_at(bool left, std::uint16_t x, std::uint16_t y) -> Bytes {
 }
 
 // 0x06 / 0x0d: the left / right skill on a unit (type, id), walking up to it.
+// FUN_00461700 -> FUN_00481030 -> FUN_00480b40 -> FUN_004786a0 sends the
+// target unit's type (its +0) at +1, its id (+0xc) at +5: a player 0, a monster 1.
 inline auto skill_on(bool left, std::uint32_t type, std::uint32_t id) -> Bytes {
     Bytes out;
     put_u8(out, left ? 0x06 : 0x0d);
@@ -220,13 +227,14 @@ inline auto waypoint(std::uint32_t id, std::uint16_t level) -> Bytes {
     return out;
 }
 
-// 0x16: pick up the ground item `id` (type 4); the third dword: 0.
-inline auto pick_up(std::uint32_t id) -> Bytes {
+// 0x16: pick up the ground item `id` (type 4); the third dword: the
+// inventory open, into the hand (FUN_00480930, 0x480afd: FUN_004538d0(1)).
+inline auto pick_up(std::uint32_t id, bool to_cursor = false) -> Bytes {
     Bytes out;
     put_u8(out, 0x16);
     put_u32(out, 4);
     put_u32(out, id);
-    put_u32(out, 0);
+    put_u32(out, to_cursor ? 1 : 0);
     return out;
 }
 
@@ -274,6 +282,13 @@ inline auto insert_socket(std::uint32_t id, std::uint32_t target) -> Bytes {
 inline auto scroll_to_book(std::uint32_t id, std::uint32_t book) -> Bytes {
     Bytes out;
     put_u8(out, 0x29); put_u32(out, id); put_u32(out, book);
+    return out;
+}
+// 0x2a: the held item into stored Horadric Cube `cube` (FUN_0048ffe0,
+// 0x4905f2; FUN_0054b790).
+inline auto to_cube(std::uint32_t id, std::uint32_t cube) -> Bytes {
+    Bytes out;
+    put_u8(out, 0x2a); put_u32(out, id); put_u32(out, cube);
     return out;
 }
 inline auto swap_grid(std::uint32_t id, std::uint32_t target, std::uint32_t x, std::uint32_t y) -> Bytes {
@@ -342,6 +357,23 @@ inline auto button(std::uint16_t which, std::uint16_t first = 0, std::uint16_t s
 inline auto npc_action(std::uint32_t action, std::uint32_t id, std::uint32_t extra = 0) -> Bytes {
     Bytes out;
     put_u8(out, 0x38); put_u32(out, action); put_u32(out, id); put_u32(out, extra);
+    return out;
+}
+// 0x3d: the door `id` under the cursor (FUN_00466de0 -> FUN_00478680, 5
+// bytes), at most each 500 ms; the host (54bf10 -> FUN_005845d0), within 10
+// subtiles, switches it between ON and S3 by its doorway.
+inline auto door_hover(std::uint32_t id) -> Bytes {
+    Bytes out;
+    put_u8(out, 0x3d); put_u32(out, id);
+    return out;
+}
+// 0x44: an object's item panel (FUN_00478700, 17 bytes, from the panel's
+// first button FUN_004bfaf0 and its cancel 0x4c02f0 / FUN_004c0150): our
+// unit, the object's, the item (0 to cancel), the action: 3 place, 2 shut.
+// The host's FUN_005852e0 places the Horadric Staff in the orifice.
+inline auto object_item(std::uint32_t player, std::uint32_t object, std::uint32_t item, std::uint32_t action) -> Bytes {
+    Bytes out;
+    put_u8(out, 0x44); put_u32(out, player); put_u32(out, object); put_u32(out, item); put_u32(out, action);
     return out;
 }
 // 0x59: where we see unit (type, id), sent before an 0x13 on an NPC (a

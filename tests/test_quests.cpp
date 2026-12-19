@@ -44,6 +44,7 @@ int main() try {
     assert(den.killed(9, true) == DenQuest::Kill::none && den.log == 2);
     assert(den.killed(5, true) == DenQuest::Kill::few && den.log == 4);                    // "Monsters remaining"
     assert(den.killed(0, false) == DenQuest::Kill::none && den.state < 4);               // a Den room not populated yet: nothing
+    assert(den.killed(7, false) == DenQuest::Kill::few && den.state < 4);                // log 4, a monster back up: the count resent
 
     assert(den.killed(0, true) == DenQuest::Kill::cleared && den.state == 4);
     QuestBits bystander{};                                                             // player 2 killed none: cleared by someone else
@@ -90,6 +91,16 @@ int main() try {
     andy.enter(andy_bits, 1, 2);
     assert(andy.state == 3 && quest::bit(andy_bits, 6, 3) && andy.talk(andy_bits, AndyQuest::kWarriv, 1)[0].string == 177);
     andy.enter(andy_bits, 36, d2d::rules::level_ids::kCatacombsLevel4);
+    assert(andy.log == 2 && quest::bit(andy_bits, 6, 4));                     // Catacombs 4 under log 2: log 2 (0x596058), bit 4
+    {   // Another Catacombs level with log 0: log 1 (0x596087), bit 3; then Catacombs 4: log 2.
+        QuestBits early_bits{};
+        AndyQuest early;
+        early.state = 2;
+        early.enter(early_bits, 33, 34);
+        assert(early.state == 3 && early.log == 1 && quest::bit(early_bits, 6, 3));
+        early.enter(early_bits, 34, d2d::rules::level_ids::kCatacombsLevel4);
+        assert(early.log == 2);
+    }
     andy.in_lair(andy_bits, 1);
     assert(andy.killed(andy_bits) && andy.state == 4 && quest::bit(andy_bits, 6, 1) && quest::bit(andy_bits, 6, 13) && andy.cain.has(1) && !andy.cain.has(2));
     assert(!andy.killed(andy_bits));                                            // no second drop
@@ -274,7 +285,9 @@ int main() try {
     assert(CainQuest::portal_mode(0, 75) == 1 && CainQuest::portal_mode(24, 75) == 1 && CainQuest::portal_mode(25, 75) == 2);
     assert(CainQuest::portal_mode(49, 75) == 2 && CainQuest::portal_mode(50, 75) == 3 && CainQuest::portal_mode(74, 75) == 3);
     assert(CainQuest::portal_mode(75, 75) == 4 && CainQuest::portal_mode(100000, 75) == 4 && CainQuest::portal_mode(100000, 0) == 2);
-    assert(!cain.camp_cain && cain.enter(cain_bits, CainQuest::kTristram, 1, 1) && cain.camp_cain);
+    assert(!cain.camp_cain && cain.enter(cain_bits, CainQuest::kTristram, 1, 1) && !cain.camp_cain);   // due: FUN_00592960 tries
+    cain.camp_made();                                                // it found him a spot (World::place_camp_cain)
+    assert(cain.camp_cain && !cain.camp_spawn());
     assert(cain.alert(cain_bits, CainQuest::kCampCain, false, 1) && cain.talk(cain_bits, CainQuest::kCampCain, false, 1)[0].string == 123);
     cain.said(cain_bits, CainQuest::kCampCain, 123, false, 1);
     assert(!cain.alert(cain_bits, CainQuest::kCampCain, false, 1) && !cain.talk(cain_bits, CainQuest::kCampCain, false, 1)[0].greet);
@@ -299,6 +312,9 @@ int main() try {
     CainQuest next_game;
     next_game.join(cain_bits, false, false);
     assert(!next_game.active && next_game.camp_spawn() && next_game.stones_init() && !next_game.stones_init());
+    assert(next_game.camp_spawn() && !next_game.camp_cain);          // due till FUN_00592960 finds him a spot
+    next_game.camp_made();
+    assert(!next_game.camp_spawn() && next_game.camp_cain && !next_game.camp_due);
 
     // The log state sent for a record without its own (FUN_00543f90).
     QuestBits log_bits{};
@@ -361,6 +377,32 @@ int main() try {
         assert(quest_text(tomb_bits, 14, tomb_state).string == 961 && quest_text(tomb_bits, 14, tomb_state).speech == 396);
         quest::set(tomb_bits, 14, 13);                                                       // in this game: the general path
         assert(quest_text(tomb_bits, 14, tomb_state).state != 7);
+    }
+    {   // Acts 4 and 5 (records 19..27, 0x723c64 on; #685), and their own cases.
+        QuestBits act45_bits{};
+        QuestState act45_state{};
+        assert(quest_text(act45_bits, 28, act45_state).shown == 2 && quest_text(act45_bits, 41, act45_state).shown == 2);   // no record
+        quest::set(act45_bits, 25, 0);                                                        // Izual done in a game before: state 11
+        assert(quest_text(act45_bits, 25, act45_state).string == 3728 && quest_text(act45_bits, 25, act45_state).speech == 675);
+        quest::set(act45_bits, 27, 1); quest::set(act45_bits, 27, 15);                          // the Hellforge closed: state 10, shown done
+        assert(quest_text(act45_bits, 27, act45_state).string == 3728 && quest_text(act45_bits, 27, act45_state).shown == 1);
+        quest::set(act45_bits, 35, 1); quest::set(act45_bits, 35, 0);                           // the Siege with bit 1: state 4, done or not
+        text = quest_text(act45_bits, 35, act45_state);
+        assert(text.string == 21786 && text.speech == 20090 && text.state == 4);
+        quest::set(act45_bits, 37, 1); quest::set(act45_bits, 37, 15);                          // Prison of Ice: 5, 6 with bit 8, 10 with 8 and 9
+        assert(quest_text(act45_bits, 37, act45_state).state == 5 && quest_text(act45_bits, 37, act45_state).string == 22631);
+        quest::set(act45_bits, 37, 8);
+        assert(quest_text(act45_bits, 37, act45_state).state == 6 && quest_text(act45_bits, 37, act45_state).string == 22632);
+        quest::set(act45_bits, 37, 9);
+        assert(quest_text(act45_bits, 37, act45_state).state == 10 && quest_text(act45_bits, 37, act45_state).string == 22631);
+        quest::set(act45_bits, 38, 1); quest::set(act45_bits, 38, 15);                          // Betrayal: 4, 5 with bit 4
+        assert(quest_text(act45_bits, 38, act45_state).state == 4 && quest_text(act45_bits, 38, act45_state).string == 22636);
+        quest::set(act45_bits, 38, 4);
+        assert(quest_text(act45_bits, 38, act45_state).string == 21790 && quest_text(act45_bits, 38, act45_state).speech == 20148);
+        quest::set(act45_bits, 39, 13); quest::set(act45_bits, 39, 1);                          // Rite of Passage's reward due: state 3 + 1
+        assert(quest_text(act45_bits, 39, act45_state).string == 22639 && quest_text(act45_bits, 39, act45_state).state == 4);
+        act45_state.log[40] = 2;
+        assert(quest_text(act45_bits, 40, act45_state).string == 21881 && quest_text(act45_bits, 40, act45_state).speech == 20169);
     }
     quest::set(text_bits, 5, 1); quest::set(text_bits, 5, 15);                                     // closed with the reward due: state 10, none
     assert(quest_text(text_bits, 5, log_state).shown == 2);
@@ -611,6 +653,40 @@ int main() try {
     }
     // A cage's portal (FUN_005888d0): the dead door's subtile + 2 on x, never a free-spot search.
     assert(RescueQuest::portal_spot(100, 40) == std::pair(102.5f / 5, 40.5f / 5));
+    // Rescue on Mount Arreat's count (FUN_00588c50): five a cage not up, and the made neither freed nor dead.
+    RescueQuest soldiers;
+    assert(soldiers.left() == 15);
+    soldiers.cages[0].up = true;
+    for (int which = 0; which < RescueQuest::kPerCage; ++which) soldiers.prisoner_made(0, which, 100 + which);
+    soldiers.freed = 2; soldiers.dead = 1;
+    assert(soldiers.left() == 10 + 2);
+    // Qual-Kehk paid (FUN_00587b00): the player on record +0x1c, his talk block 4 (FUN_00587d30) till they
+    // leave Harrogath (FUN_00588200) or the game; then nothing, the quest done.
+    {
+        RescueQuest paid_out;
+        paid_out.state = 4;
+        QuestBits rescue_bits{};
+        quest::set(rescue_bits, RescueQuest::kQuest, 1);
+        constexpr int kPlayer = 7, kOther = 8;
+        const auto heard = paid_out.said(rescue_bits, RescueQuest::kQualKehk, RescueQuest::kReward, kPlayer);
+        assert(heard.runes == 3 && quest::bit(rescue_bits, RescueQuest::kQuest, 0) && !quest::bit(rescue_bits, RescueQuest::kQuest, 1));
+        const auto thanks = paid_out.talk(rescue_bits, RescueQuest::kQualKehk, kPlayer);
+        assert(thanks.size() == 1 && thanks[0].string == 20110 && !thanks[0].greet);    // block 4's, no "!"
+        assert(paid_out.talk(rescue_bits, RescueQuest::kQualKehk, kOther).empty());
+        paid_out.enter(rescue_bits, act5_detail::kHarrogath, act5_detail::kFrigidHighlands, kPlayer);   // a waypoint up: kept
+        assert(!paid_out.talk(rescue_bits, RescueQuest::kQualKehk, kPlayer).empty());
+        paid_out.enter(rescue_bits, act5_detail::kHarrogath, act5_detail::kBloodyFoothills, kPlayer);
+        assert(paid_out.talk(rescue_bits, RescueQuest::kQualKehk, kPlayer).empty());
+    }
+    // Its log line 22624 ("Rescue %d more Soldiers...") prints it (0x4a2016); at 0, 3729 in its place.
+    QuestState arreat_state{};
+    arreat_state.log[36] = 2;
+    arreat_state.arreat_left = 12;
+    const auto arreat_text = quest_text(QuestBits{}, 36, arreat_state);
+    std::printf("Mount Arreat's state 2: string %d, count %d\n", arreat_text.string, arreat_text.count);
+    assert(arreat_text.string == 22624 && arreat_text.count == 12);
+    arreat_state.arreat_left = 0;
+    assert(quest_text(QuestBits{}, 36, arreat_state).string == 3729);
     std::puts("ok");
 } catch (const std::exception& error) {
     std::fprintf(stderr, "test_quests: %s\n", error.what());

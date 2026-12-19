@@ -25,34 +25,22 @@ Ranked by Seen, then by how much play it touches.
 | # | What | Kind | Seen | Where / notes |
 |---|---|---|---|---|
 | 1 | Nobody has played an act end to end by play: the quest tests set each quest up with debug verbs. A play bot (clicks only) would give the real gap list | check | yes | PLAN.md "Checkpoint 2026-10-14 (later)", `tests/play_d2d.py` (planned) |
-| 7 | Council S1: compare built d2d timing, including speed modifiers. The original event is traced; the current source already waits for the action frame. | check | maybe | [council-s1.md](council-s1.md): stock original scheduler/dispatch checked; no built-d2d differential yet |
-| 8 | Skills: every class skill works, fidelity varies by skill | exact | maybe | skills.md, each phase's "gaps" |
-| 9 | Unique monster mods still untraced: the act bosses' deaths (the thief is traced: never applied, monsters.md) | trace | maybe | PLAN.md phase 6, monster-ai.md |
-| 13 | Quests keep one player's lists | build | no | Single player is fine; matters once d2d hosts. Left: quests-act2.md's "one player" ponytails. The Den's clear now reaches the killer's party (quests.md "A monster dies") |
-| 14 | Seed stand-ins: d2d's rng where game.exe rolls a unit's or the game's own seed (same odds, different rolls) | exact | no | ~32 notes, act1-gaps.md. Matters once machines share a game |
-| 48 | `use_warp` takes a warp mid-walk at reach; a single click in game.exe tests when the walk ends (LAB_00580e73), up to 4 subtiles later | exact | hardly | collision.md "The server's pending interact"; world/travel.cpp `use_warp` |
-| 49 | A held button over a warp forgets it after a stop; game.exe clicks again after a stop (LAB_00461fb7; FUN_00462930 stops a held frame while it walks), and refuses warp clicks inside that time | exact | hardly | collision.md "The server's pending interact"; world/commands.cpp `walk_to` |
-| 50 | A held button re-aims each tick, and a joined game sends C->S 0x01 / 0x03 each drawn frame the aim moves to a new subtile (`NetGame::send` drops a repeat within 200 ms, as FUN_00478350); game.exe's walking player sends every 7 client frames, 280 ms (FUN_004623c0) | exact | hardly | collision.md "What a held frame sends"; town/input.cpp, netgame.cpp `move_to` |
-| 51 | A click nearer than 3 subtiles (held 4, a run 5) walks only that far; game.exe's spot goes out to that distance (FUN_004623c0) | exact | hardly | collision.md "What a held frame sends"; world/commands.cpp `walk_to` |
-| 52 | No `/players N`: spawns scale with the real players only. game.exe's chat box sets a count of 1..8 in single player and when hosting (FUN_0047c420, FUN_00535780), and monster life, experience and NoDrop use it when it's larger (FUN_00535790) | build | yes | chat-commands.md; town/update.cpp's Enter; the `players.size()` / `players_in` callers |
+| 37 | Languages other than English: localized folders, UTF-8 text, KAMAP sizing, shared hover metrics and id-9 TCP/IP and character creation labels are in. Left: narrow chat encoding, remaining id-9 moves and localized play checks. Asked by a player on Discord (2026-11-27) | build | yes | language.md "d2d" |
+| 8 | Skills: every class skill works, fidelity varies by skill | exact | maybe | skills.md, each phase's "gaps". The char panel's damage and rating lines follow game.exe's handlers for every classic skill, two hands and throws included (`tools/emu/panel_damage.py`). A two-weapon blow takes its hand's weapon alone (skills.md "Which hand a skill swings"), and the panel's weapon sum is FUN_004e86f0's (run by the same oracle) |
+| 14 | Seed stand-ins: d2d's rng where game.exe rolls a unit's or the game's own seed (same odds, different rolls) | exact | no | Matters once machines share a game. In: the client unit seed (FUN_00465fd0: `client_unit_seed` for objects, the ancient death cloud, a shatter's ice, Lightning's sparks, the Horadric Staff), a made unit's seed off the game seed (FUN_00555230 -> FUN_00650e40) with FUN_00573cb0's rolls on it in its order (life, MonProp, MonEquip: `finish_unit_seed`; a summon's in summons.cpp), the object seed (FUN_00546c60), camp Cain's spot (World::place_camp_cain). A made monster faces 0 and draws nothing for it or a first wait (FUN_00649d00, FUN_005a7e60; `tools/emu/spawn_facing.py`, `test_spawn_facing`), the worm's young too. A missile's own rolls (its damage, element, soft hit) are on its seed, taken off the game seed as it's made (`missile_seed`; the shrine potions' and clouds' blows, the Radament, Mephisto and Ancients' death missiles, a trap's shots). The fallback think for an AI not traced (a safety net no level reaches) draws on the unit's seed. A missile with no owner makes no record (FUN_005ad730); a chest trap's monster is made for its seed (`World::make_trap_monster`), its shots' to-hit on it; Flavie's on hers. The gem, exploding, poison and warping shrines, the quests' objects (`World::quest_object`) and the seal bosses' minions draw on their game.exe seeds. Left (re-checked 2026-12-12): a pet's missile still in flight after d2d drops the pet at its DT's end rolls its to-hit on the game seed, where game.exe still has the corpse unit (missile_flight.hpp's ponytail) |
+| 58 | A monster's missile runs server hit functions 1, 19, 25, 31, 36, 38, 40, 43, 55, 58 and 59 alone (missile_flight.hpp); the other slots of monster-fired rows strike as a plain blow there: 2 (catapult plague ball), 4 (explodingarrow, freezingarrow: cr_archer6..8), 10 (monbonespirit), 12 (chainlightning), 13 (glacialspike, hellmeteordown), 14 (catapult meteor ball, vampiremeteorcenter), 24 (pantherpotorange), 50 (plague vines trail), 56 (diablogeddoncontrol) | build | — | missiles.md "Server hit functions on a monster's missile" and the slot table above it. Not checked one by one whether another path (ai.cpp's casts) already does a slot's work. Hit 4's sub-missiles need their own record (`FUN_0064b860` from the row and skill), which the flight can't build |
 
 ## Sounds
 
 `tools/sound_coverage.py <mpq dir>`: 3,416 of the base install's 3,520
-sounds play, 104 don't (2026-10-29). 97 of the 104 are traced as never
-played by stock 1.14d (rows 16, 18 and 19), so d2d plays 3,416 of the 3,423
-the original does (unit-sounds.md "In d2d").
+sounds play, 104 don't (2026-10-29). All 104 are traced as never played
+by stock 1.14d (unit-sounds.md "In d2d"), so in a game d2d hosts it
+plays every sound the original does; a joined game takes each monster's
+impact from the host's hit class (S->C 0x0c, unit-sounds.md "In d2d").
 Sounds start and mix as game.exe's do (sound.md "Starting a sound",
-"Solo and the game menu"; rules/sound_start.hpp, apps/d2d/audio.hpp):
+"Solo and the game menu"; rules/sound_start.hpp, apps/d2d/audio/audio.hpp):
 Compound, Defer / Stop Inst, one line at a time per unit, the Solo duck
-to 70% and the menu's fade-out.
-
-| # | What | Count | Kind | Seen | Notes |
-|---|---|---|---|---|---|
-| 18 | Code-played one-offs: Andariel's quake loop and fire end, the Hellforge smash, shrine overlays, corpse loot, trap trigger, sewer water, Wanderer's fissure, monster casts, steal impacts | ~30 | build | yes | sound_coverage.py's "code:" buckets; Energy Shield, Barbarian Leap, town-restricted skill, leech, missile ProgSound, classic quest music cues, Andariel's quake, Diablo's arrival taunt and Diablo's death schwing / hit are wired. The monster cast / skeleton cast / Izual taunt_2 rows are never played (unit-sounds.md). |
-| 19 | NPC lines left: Alkor / Asheara / Hratli / Ormus act 3 q4, Cain's act 4 greeting, Tyrael after a4q2, Warriv's act 2 gossip, guard greeting, rogue / Iron Wolf hireling confirms | 21 | build | yes | Cain's act 1 help is wired (the Gibbet's call). As traced, stock 1.14d plays none of the rest: not in the speech table, no client code plays them, and the rogue confirm's C→S 0x46 is never sent (unit-sounds.md). |
-| 20 | Skills' prgsound | — | build | yes | unit-sounds.md; monsters' own stsound is in (FUN_004c6140); dosound a / b are in (only Jab's is ever played); the player's block and kick sounds are in |
-| 21 | Camp floors: DS1 tiles aren't in `room_floors`, so footsteps there are always dirt | — | exact | yes | unit-sounds.md |
+to 70% and the menu's fade-out. Nothing open.
 
 ## Animation and drawing
 
@@ -70,11 +58,6 @@ Known differences in the ones it draws, and what's left to check:
 
 | # | What | Kind | Seen | Where |
 |---|---|---|---|---|
-| 25 | Timings from the COF, where AnimData.d2 is game.exe's | exact | maybe | world_view.hpp:140, fight.hpp:498, fight.hpp:729 |
-| 27 | Kind 8's visible state overlays aren't rotated after 50 ticks; active states draw together | exact | maybe | states.md, town.hpp `StateClock`; Radius is stamped and LoopWaitTime applies only to kind 6 |
-| 30 | Palette blends (additive / multiply missiles, blended shadows, rain) done in RGB, not through the PL2 tables | exact | slightly | deviations.md approximation 1 |
-| 31 | Static lights' shadows (type 2) are read each frame; game.exe caches them (FUN_004750f0), so a later change to the map doesn't re-shade them | exact | hardly | lighting.md, deviations.md approximation 5 |
-| 32 | Light Quality always high; unit shadows darken once; lit tiles per pixel, not per 32-pixel block | exact | hardly | deviations.md approximations 2–4 |
 | 36 | The play tests reach a quarter of the animations; a run (or devctl tour) that gives each class every weapon class, casts every skill, opens every object type and fights every monster would show which ones d2d really never asks for | check | — | tools/anim_coverage.py; `tests/play_d2d.py` (planned, #1) |
 ## Tables
 
@@ -86,6 +69,9 @@ and #6 above. The others the code doesn't name:
   WeaponClass, BodyLocs, ElemTypes, PlayerClass, HireDesc.
 - **Not read by game.exe at runtime**: Arena, CharTemplate, Events,
   CubeMod.
+
+| # | What | Kind | Seen | Where / notes |
+|---|---|---|---|---|
 
 ## Formats read on another project's word
 
@@ -99,19 +85,16 @@ Out of single player's way, listed so they aren't lost: 0x74 corpses,
 0x11 leech, 0x90 party spots and 0x99 skill effects are read but not
 drawn; tooltip stats leave out auras, states and weapon masteries; live
 checks still owed (shrine overheads, leaving a cave, the gold box's
-Backspace, other units' states, a Battle Orders cast vs d2d's maxima).
+Backspace, other units' states, a Battle Orders cast vs d2d's maxima, a
+host monster's impact sounds on GH / KB / DT from S->C 0x0c).
 docs/design/net-join-plan.md, PLAN.md "Checkpoint 2026-10-19".
 
 ## The long tail
 
-437 `ponytail:` notes in components/ and apps/ (2026-10-30), most in
-ai.cpp (58), fight.cpp (45), world.cpp (41) and fight.hpp (40)
-(fight.cpp and world.cpp were split into `components/game/fight/` and
-`components/game/world/` since). Each names
-the game.exe function to trace when it matters. act1-gaps.md sorted them
-on 2026-10-10 (most don't change single-player play); `git grep -n
-ponytail:` lists them. Items here that a player could notice belong in a
-table above.
+`git grep -n ponytail: -- components apps` lists the `ponytail:` notes;
+each names the game.exe function to trace when it matters.
+act1-gaps.md sorted them on 2026-10-10 (most don't change single-player
+play). Items here that a player could notice belong in a table above.
 
 ## Keeping it current
 

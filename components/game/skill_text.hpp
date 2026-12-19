@@ -10,7 +10,9 @@
 #include "gamedata.hpp"
 #include "item_text.hpp"
 
+#include <colour_text.hpp>
 #include <skills.hpp>
+#include <text_units.hpp>
 
 #include <algorithm>
 #include <array>
@@ -34,7 +36,7 @@ inline constexpr std::uint16_t kPercentWord = 0x10b3, kAverage = 0x10e2, kOver =
 inline std::string key_text(const GameData& game_data, std::string_view key) {
     if (key.empty()) return {};
     const auto found = lookup_string(game_data, key);
-    return found ? u16_to_latin1(*found) : std::string{};
+    return found ? u16_to_utf8(*found) : std::string{};
 }
 
 inline std::string signed_number(int value, bool plus) { return (plus && value >= 0 ? "+" : "") + std::to_string(value); }
@@ -44,11 +46,16 @@ inline std::string tenths(int whole, int tenth, bool plus) {
     return signed_number(whole, plus) + (tenth != 0 ? "." + std::to_string(tenth) : std::string{});
 }
 
-// An element's damage label (FUN_004e6f60 by game.exe's EType; d2d's etype
-// order is fire, lightning, cold, poison, magic).
+// A damage label by game.exe's EType (FUN_004e6f60): 1 fire, 2 lightning, 3 magic, 4 cold, 5 poison, 6 0xdc4;
+// another, none (0).
+constexpr std::uint16_t etype_label(int game_etype) {
+    constexpr std::array<std::uint16_t, 6> kLabel{ 0x10a1, 0x10a3, 0x10c3, 0x10a2, 0x10a4, 0xdc4 };
+    return game_etype >= 1 && game_etype <= 6 ? kLabel[std::size_t(game_etype - 1)] : std::uint16_t(0);
+}
+// The same by d2d's etype order (fire, lightning, cold, poison, magic); another, fire's.
 inline std::uint16_t element_label(int etype) {
-    static constexpr std::array<std::uint16_t, 5> kLabel{ 0x10a1, 0x10a3, 0x10a2, 0x10a4, 0x10c3 };
-    return etype >= 0 && etype < 5 ? kLabel[std::size_t(etype)] : std::uint16_t(0x10a1);
+    constexpr std::array<int, 5> kGameEtype{ 1, 2, 4, 5, 3 };
+    return etype_label(etype >= 0 && etype < 5 ? kGameEtype[std::size_t(etype)] : 1);
 }
 
 inline std::string range(int low, int high) { return low == high || (low == 0 && high == 0) ? std::to_string(low) : std::to_string(low) + "-" + std::to_string(high); }
@@ -61,7 +68,7 @@ struct Builder {
     void id(std::uint16_t string) { text += string_id(game_data, string); }
     void key(std::string_view name) { text += key_text(game_data, name); }
     void newline() { id(kNewline); }
-    void colour(int code) { text += "\xff" "c"; text += char('0' + code); }
+    void colour(int code) { text += d2d::tbl::kColourLead; text += 'c'; text += char('0' + code); }
 
     // FUN_004edb30: frames as seconds, "<label>N[.N] second(s)".
     bool seconds(int frames, const std::string& label, bool plus) {
@@ -102,14 +109,12 @@ inline int desc_missile_operand(const GameData& game_data, const d2d::rules::Cal
     return missile ? missile_elem(game_data, *missile, env, skill.id, lvl, max) : 0;
 }
 
-// A misscalc.txt operand of a Missiles.txt row (FUN_0064b340): par1..par4
-// (+0x38..), shp1..3 (sHitPar, +0x4c..), dParam1 / 2 (+0x78 / +0x7c), lvl,
-// edmn / edmx (>> 8), edln, edns / edxs (256ths), Range + LevRange x lvl,
-// and pairs as a + b x (lvl - 1) or dm (FUN_00645b20) by level.
-// ponytail: Param5, CltParam1..5 and cHitPar1..3 (codes 4..9, 13..15 and the
-// pairs 33..36, 39 / 40) aren't loaded, and damn..dmxs (24..27, the physical
-// part, FUN_0064af20 / 0064aff0) isn't built: they read 0. No vanilla
-// SkillDesc miss() line reads them (Royal Strike's wants edns / edxs).
+// A misscalc.txt operand of a Missiles.txt row (FUN_0064b340): par1..par5
+// (+0x38..+0x48), CltParam1..5 (+0x58..+0x68), shp1..3 (sHitPar, +0x4c..),
+// cHitPar1..3 (+0x6c..+0x74), dParam1 / 2 (+0x78 / +0x7c), lvl, edmn /
+// edmx (>> 8), edln, edns / edxs (256ths), Range + LevRange x lvl, and
+// pairs as a + b x (lvl - 1) or dm (FUN_00645b20) by level; codes 24 / 25
+// (>> 8) and 26 / 27 (256ths) its physical part (missile_phys).
 inline int miss_operand(const GameData& game_data, const d2d::rules::CalcEnv& env, int skill_id, int missile_id, int code, int lvl) {
     const auto& names = game_data.skills.names.missiles;
     const auto named = std::ranges::find_if(names, [&](const auto& entry) { return entry.second == missile_id; });
@@ -121,22 +126,33 @@ inline int miss_operand(const GameData& game_data, const d2d::rules::CalcEnv& en
         case 1: return missile->param2;
         case 2: return missile->param3;
         case 3: return missile->param4;
+        case 4: return missile->param5;
+        case 5: case 6: case 7: case 8: case 9: return missile->clt_params[std::size_t(code - 5)];
         case 10: return missile->hit_par1;
         case 11: return missile->hit_par2;
         case 12: return missile->hit_par3;
+        case 13: case 14: case 15: return missile->clt_hit_pars[std::size_t(code - 13)];
         case 16: return missile->dmg_par1;
         case 17: return missile->dmg_par2;
         case 18: return lvl;
         case 19: case 20: return missile_elem(game_data, *missile, env, skill_id, lvl, code == 20) >> 8;
         case 21: return missile->elen + d2d::rules::length_bonus(missile->elen_lev, lvl);
         case 22: case 23: return missile_elem(game_data, *missile, env, skill_id, lvl, code == 23);
+        case 24: case 25: return missile_phys(game_data, *missile, env, skill_id, lvl, code == 25) >> 8;
+        case 26: case 27: return missile_phys(game_data, *missile, env, skill_id, lvl, code == 27);
         case 28: return missile->lev_range * lvl + missile->range;
         case 29: return linear(missile->param1, missile->param2);
         case 30: return d2d::rules::calc_dm(missile->param1, missile->param2, lvl);
         case 31: return linear(missile->param3, missile->param4);
         case 32: return d2d::rules::calc_dm(missile->param3, missile->param4, lvl);
+        case 33: return linear(missile->clt_params[0], missile->clt_params[1]);
+        case 34: return d2d::rules::calc_dm(missile->clt_params[0], missile->clt_params[1], lvl);
+        case 35: return linear(missile->clt_params[2], missile->clt_params[3]);
+        case 36: return d2d::rules::calc_dm(missile->clt_params[2], missile->clt_params[3], lvl);
         case 37: return linear(missile->hit_par1, missile->hit_par2);
         case 38: return d2d::rules::calc_dm(missile->hit_par1, missile->hit_par2, lvl);
+        case 39: return linear(missile->clt_hit_pars[0], missile->clt_hit_pars[1]);
+        case 40: return d2d::rules::calc_dm(missile->clt_hit_pars[0], missile->clt_hit_pars[1], lvl);
         case 41: return linear(missile->dmg_par1, missile->dmg_par2);
         case 42: return d2d::rules::calc_dm(missile->dmg_par1, missile->dmg_par2, lvl);
         default: return 0;
@@ -219,7 +235,7 @@ inline bool desc_line(Builder& out, const d2d::rules::SkillTables& skill_tables,
     };
     // case 18 / 25 / 40: a block of text in colour calc a, then a newline in the line's own colour.
     const auto coloured = [&](std::string block) {
-        if (calc_a > 0) block = "\xff" "c" + std::string(1, char('0' + calc_a)) + block;
+        if (calc_a > 0) block = std::string(d2d::tbl::kColourLead) + 'c' + char('0' + calc_a) + block;
         out.add(block);
         out.colour(line_colour); out.newline();
     };
@@ -405,6 +421,8 @@ inline bool desc_line(Builder& out, const d2d::rules::SkillTables& skill_tables,
             if (low != 0 || high != 0) element_range(text_a.empty() ? string_id(game_data, element_label(missile1->etype)) : text_a, low, high);
             break;
         }
+        // FUN_004e7930 (51) / FUN_004ecc80 (66): text a formatted with calc a. Without a text
+        // 66 writes nothing and 51 a blank line (0xf9e), but every 1.14d kind-51 line has one.
         case 51: case 66: if (!text_a.empty()) { out.add(d2_format(text_a, { std::int64_t(calc_a) })); out.newline(); } break;
         case 53: case 54: case 55: case 56:                   // FUN_004ed3f0: the scroll / tome count, drawn on its own
             // FUN_004a9a90..: its search for the item ends in XOR EAX,EAX, so the count is always 0 (bugs.md).
@@ -441,32 +459,14 @@ inline bool desc_line(Builder& out, const d2d::rules::SkillTables& skill_tables,
     return true;
 }
 
-// Turns game.exe's string into lines top to bottom, each in the colour it
-// starts in (one change mid-line kept, TextLine's split).
+// Turns game.exe's string into lines top to bottom (text_lines), less the
+// empty ones at either end.
 inline std::vector<TextLine> to_lines(const std::string& text) {
-    static constexpr std::array<std::array<std::uint8_t, 3>, 10> kColour{ { kTxtWhite, kTxtRed, kTxtGreen, kTxtBlue, kTxtGold, kTxtGrey,
-                                                                           { 0, 0, 0 }, kTxtGold, kTxtOrange, kTxtYellow } };
-    std::vector<TextLine> lines;
-    auto colour = kTxtWhite;
-    TextLine line{ {}, colour };
-    bool started = false;
-    for (std::size_t at = 0; at < text.size(); ++at) {
-        if (text[at] == '\xff' && at + 2 < text.size() && text[at + 1] == 'c' && text[at + 2] >= '0' && text[at + 2] <= '9') {
-            colour = kColour[std::size_t(text[at + 2] - '0')];
-            if (!started) line.rgb = colour;
-            else if (line.split == std::string::npos) { line.split = line.text.size(); line.tail = colour; }
-            at += 2;
-            continue;
-        }
-        if (text[at] == '\n') { lines.push_back(std::move(line)); line = TextLine{ {}, colour }; started = false; continue; }
-        line.text.push_back(text[at]);
-        started = true;
-    }
-    lines.push_back(std::move(line));
-    while (!lines.empty() && lines.back().text.empty()) lines.pop_back();
-    std::vector<TextLine> top_down(lines.rbegin(), lines.rend());
-    while (!top_down.empty() && top_down.back().text.empty()) top_down.pop_back();
-    return top_down;
+    auto lines = text_lines(text, kTextWhite);
+    const auto blank = [](const TextLine& line) { return d2d::tbl::plain_text(line.text).empty(); };
+    while (!lines.empty() && blank(lines.back())) lines.pop_back();
+    while (!lines.empty() && blank(lines.front())) lines.erase(lines.begin());
+    return lines;
 }
 
 // `env` with the SkillDesc missiles' calc operands (desc_missile_operand).
@@ -489,51 +489,13 @@ inline d2d::rules::CalcEnv with_missiles(const GameData& game_data, const d2d::r
 // level and "You have been granted this skill by an item"; "You have not
 // learned this skill yet" shows while `learned` is false, which game.exe
 // (FUN_004ed480) takes as no points in any of the class's skills.
-inline std::vector<TextLine> skill_tree_tip(const GameData& game_data, const d2d::rules::CalcEnv& env, int skill_id, int lvl, bool maxed,
-                                            bool item_granted, bool learned) {
-    using namespace skill_text;
-    const auto* skill = game_data.skills.get(skill_id);
-    if (!skill) return {};
-    Builder out{ game_data, {}, {} };
-    const auto line_env = with_missiles(game_data, env);
-    const auto block = [&](int from, int end, int step, int at_level) {
-        bool any = false;
-        for (int index = from; index != end; index += step)
-            any = desc_line(out, game_data.skills, *skill, line_env, at_level, skill->desc_lines[std::size_t(index)], 0) || any;
-        return any;
-    };
-    if (block(16, 9, -1, lvl + 1)) out.newline();
-    if (!maxed && block(0, 6, 1, lvl + 1)) { out.id(lvl > 0 ? 0x109d : 0x10ad); out.newline(); out.newline(); }
-    if (lvl > 0 && block(0, 6, 1, lvl)) {
-        out.id(0x109e); out.add(std::to_string(lvl));
-        if (item_granted) out.id(0x1112);
-        out.newline(); out.newline();
-    }
-    if (block(6, 10, 1, lvl + 1)) out.newline();
-    out.add(key_text(game_data, skill->str_long)); out.newline();
-    out.colour(2); out.add(key_text(game_data, skill->str_name));
-    if (item_granted) { out.newline(); out.newline(); out.id(0x1113); }
-    if (!learned) { out.newline(); out.newline(); out.id(0x1114); }
-    return to_lines(out.text);
-}
+std::vector<TextLine> skill_tree_tip(const GameData& game_data, const d2d::rules::CalcEnv& env, int skill_id, int lvl, bool maxed,
+                                            bool item_granted, bool learned);
 
 // The skill buttons' tooltip (FUN_004ef990): lines 0..9 at `lvl`, "Current
 // Skill Level: N", the short description and the name. A scroll's or
 // tome's count goes to `corner` (FUN_004ed3f0's own box).
-inline std::vector<TextLine> skill_button_tip(const GameData& game_data, const d2d::rules::CalcEnv& env, int skill_id, int lvl,
-                                              std::vector<TextLine>* corner = nullptr) {
-    using namespace skill_text;
-    const auto* skill = game_data.skills.get(skill_id);
-    if (!skill) return {};
-    Builder out{ game_data, {}, {} };
-    const auto line_env = with_missiles(game_data, env);
-    bool any = false;
-    for (std::size_t index = 0; index < 10; ++index) any = desc_line(out, game_data.skills, *skill, line_env, lvl, skill->desc_lines[index], 0) || any;
-    if (any) { out.id(0x109e); out.add(std::to_string(lvl)); out.newline(); out.newline(); }
-    out.add(key_text(game_data, skill->str_short)); out.newline();
-    out.add(key_text(game_data, skill->str_name));
-    if (corner) *corner = out.corner.empty() ? std::vector<TextLine>{} : to_lines(out.corner);
-    return to_lines(out.text);
-}
+std::vector<TextLine> skill_button_tip(const GameData& game_data, const d2d::rules::CalcEnv& env, int skill_id, int lvl,
+                                              std::vector<TextLine>* corner = nullptr);
 
 }  // namespace d2d::game

@@ -5,10 +5,16 @@
 // palette::alpha_blend (FUN_00605880, weights 0xbf / 0x7f / 0x3f),
 // additive_blend (FUN_006059b0) or multiply_blend (FUN_00605aa0). Rebuilt
 // for each act's Pal.PL2 and compared with the file, all 65,536 cells of
-// each table. The max-component table is test_pl2_max_blend's.
+// each table. The max-component table is test_pl2_max_blend's. Then the
+// Blender (blend.hpp): each blend drawn is the table's entry for the screen's
+// and sprite's colours found back as indices, an off-palette one by its nearest
+// (through its recent-colour cache or not);
+// none installed, palette::blend is the RGB formula.
+#include <blend.hpp>
 #include <mpq.hpp>
 #include <palette.hpp>
 
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +24,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <utility>
 
 namespace fs = std::filesystem;
 using d2d::palette::Rgba;
@@ -57,7 +64,50 @@ int main() try {
             std::printf("act %d %s: %d of 65536 cells differ\n", act, table.name, differ);
             assert(differ == 0);
         }
+        using d2d::palette::Blend;
+        d2d::palette::Blender blender(pl2);
+        const Blend modes[]{ Blend::kAlpha75, Blend::kAlpha50, Blend::kAlpha25, Blend::kAdditive, Blend::kMultiply, Blend::kMaxComponent };
+        const std::size_t offsets[]{ 0x3500, 0x13500, 0x23500, 0x33500, 0x43500, 0x5b500 };
+        int wrong = 0;
+        // The frame keeps the palette's own colours (the display ramp goes on as it's shown), so each blend
+        // is the table's cell for the ORIGINAL indices, whatever the ramp (the default gamma 155, a flat one,
+        // another): the lookup never sees a ramped colour.
+        for (const auto& [gamma, contrast] : { std::pair{ d2d::palette::kDefaultGamma, d2d::palette::kDefaultContrast }, std::pair{ 100, 100 }, std::pair{ 205, 60 } }) {
+            d2d::palette::Palette::set_ramp(gamma, contrast);
+            for (std::size_t mode = 0; mode < 6; ++mode)
+                for (std::size_t screen = 0; screen < 256; ++screen)
+                    for (std::size_t sprite = 0; sprite < 256; sprite += 7) {
+                        const auto want = entries[std::uint8_t(raw[offsets[mode] + screen * 256 + sprite])];
+                        const auto got = blender.mix(modes[mode], base[std::uint8_t(screen)], base[std::uint8_t(sprite)]);
+                        if (got.r != want.r || got.g != want.g || got.b != want.b) ++wrong;
+                    }
+        }
+        d2d::palette::Palette::set_ramp(d2d::palette::kDefaultGamma, d2d::palette::kDefaultContrast);
+        // What makes the lookup exact: an entry sharing another's colour has its rows and columns.
+        for (std::size_t mode = 0; mode < 6; ++mode)
+            for (std::size_t entry = 0; entry < 256; ++entry) {
+                const std::size_t found = blender.index_of(entries[entry]);
+                for (std::size_t other = 0; other < 256; ++other) {
+                    if (raw[offsets[mode] + entry * 256 + other] != raw[offsets[mode] + found * 256 + other]) ++wrong;
+                    if (raw[offsets[mode] + other * 256 + entry] != raw[offsets[mode] + other * 256 + found]) ++wrong;
+                }
+            }
+        const Rgba off{ 1, 2, 250, 0xFF };                 // no entry's: its nearest
+        assert(blender.index_of(off) == base.nearest(1, 2, 250));
+        // More colours than the recent-colour cache has slots, asked twice: each its own nearest, sharing a slot or not.
+        for (int pass = 0; pass < 2; ++pass)
+            for (int red = 0; red < 256; red += 5)
+                for (int green = 0; green < 256; green += 5)
+                    for (const int blue : { 3, 250 })
+                        if (blender.index_of(Rgba{ std::uint8_t(red), std::uint8_t(green), std::uint8_t(blue), 0xFF })
+                            != base.nearest(std::uint8_t(red), std::uint8_t(green), std::uint8_t(blue))) ++wrong;
+        std::printf("act %d Blender: %d wrong\n", act, wrong);
+        assert(wrong == 0);
     }
+    assert(d2d::palette::installed_blender() == nullptr);
+    const Rgba red{ 200, 10, 10, 0xFF }, grey{ 100, 100, 100, 0xFF };
+    const auto plain = d2d::palette::blend(d2d::palette::Blend::kAdditive, grey, red);
+    assert(plain.r == 255 && plain.g == 110 && plain.b == 110);
     // The weights are game.exe's, not exact quarters: a quarter of black over
     // white keeps 255 * 192 / 255 = 192 of it, where 255 * 3 / 4 is 191.
     const Rgba black{ 0, 0, 0, 0xFF }, white{ 255, 255, 255, 0xFF };

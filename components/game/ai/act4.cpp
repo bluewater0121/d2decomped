@@ -7,9 +7,12 @@
 // The states its skills name on a unit (the knights' armor and curse, the
 // finger mage's 0x54): armor since its cast, the others the foe's.
 #include "ai.hpp"
+#include "ai/units.hpp"
 
 #include "gamedata.hpp"
 #include "internal.hpp"
+#include "level.hpp"
+#include "npc.hpp"
 
 #include <level_ids.hpp>
 #include <monsters.hpp>
@@ -27,16 +30,18 @@ namespace d2d::game {
 namespace {
 
 struct Act4Ai : ThinkCtx {
-    // The nearest other unit `wanted` takes within the squared limit: its
-    // index (-1 none) and squared distance.
+    // The nearest other unit `wanted` takes in near_order (FUN_005dd0b0 mode 1)
+    // within the squared limit: its index (-1 none) and squared distance.
     template <class Wanted>
-    std::pair<int, int> nearest_kin(Wanted&& wanted, int limit_squared) const {
+    std::pair<int, int> nearest_kin(Wanted&& wanted, int limit_squared, bool update_equal = false) const {
         int found = -1, found_squared = std::numeric_limits<int>::max();
-        for (std::size_t i = 0; i < pack.size(); ++i) {
-            const auto& other = pack[i];
-            if (&other == &monster || !wanted(other)) continue;
+        for (const int pack_index : near_order([&](const Monster& other) { return &other != &monster && wanted(other); })) {
+            const auto& other = pack[std::size_t(pack_index)];
             const int off_x = subtile(other.unit.x) - x, off_y = subtile(other.unit.y) - y, squared = off_x * off_x + off_y * off_y;
-            if (squared <= limit_squared && squared < found_squared) { found = int(i); found_squared = squared; }
+            if (squared <= limit_squared && (update_equal ? squared <= found_squared : squared < found_squared)) {
+                found = pack_index;
+                found_squared = squared;
+            }
         }
         return std::pair{ found, found_squared };
     }
@@ -52,10 +57,12 @@ struct Act4Ai : ThinkCtx {
             input.skill_state = !own->auratarget.empty() && std::ranges::contains(target->states, own->auratarget);
     }
     void vile_mother() {
-        const auto young = game_data.monsters.by_id.find(type_info.spawn);
-        for (const auto& other : pack)
-            if (young != game_data.monsters.by_id.end() && other.alive() && other.type == young->second
-                && d2d::rules::ai_distance(subtile(other.unit.x) - x, subtile(other.unit.y) - y) <= 25) ++input.young;
+        input.state69 = monster.align != 0;
+        if (const auto young = game_data.monsters.by_id.find(type_info.spawn); young != game_data.monsters.by_id.end())
+            input.young = int(near_order([&](const Monster& other) {
+                return other.alive() && other.type == young->second
+                    && d2d::rules::near_distance(subtile(other.unit.x) - x, subtile(other.unit.y) - y, type_info.size) <= 25;
+            }).size());
         // FUN_005f9e30: eight tries from the target's eighth (DAT_00745600 of
         // FUN_00621dc0) on, each 3 steps of DAT_006ea998 / DAT_006ea978 by
         // {6, 4, 2, 2, 2, 0, 6, 6}[eighth], the first its young can come out
@@ -69,18 +76,36 @@ struct Act4Ai : ThinkCtx {
             input.lay_ok = input.skill[0] && nest_spot_free(game_data, level, crowd, monster.type, lay_x, lay_y, false);
         }
     }
+    // FUN_005fa690: usable soft (MonStats2 +4 bit 0xc) corpse in DT/DD with
+    // align == 0 (FUN_006259b0) within aip6 squared.
     void regurgitator() {
-        const auto [found, found_squared] = nearest_kin([](const Monster& other) { return other.usable_corpse(); }, input.aip[5] * input.aip[5]);
+        const auto [found, found_squared] = nearest_kin([&](const Monster& other) {
+            return !other.gone && (other.mode == "DT" || other.mode == "DD") && !other.corpse_used && !other.shatter
+                && other.align == 0 && other.type >= 0 && std::size_t(other.type) < game_data.monsters.types.size()
+                && game_data.monsters.types[std::size_t(other.type)].soft;
+        }, input.aip[5] * input.aip[5], true);
         corpse = found;
         input.corpse = found >= 0;
         take(found, found_squared);
-        const auto after = std::ranges::find(pack, monster.ai_state2, &Monster::id);   // FUN_00552f60(state2)
+        const auto after = std::ranges::find_if(pack, [&](const Monster& other) { return other.id == monster.ai_state2 && !other.gone; });   // FUN_00552f60(state2)
         input.command_unit = after != pack.end() && !after->corpse_used;
         input.leader_mode = after != pack.end() && after->mode == "DD" ? 12 : 0;
         if (after != pack.end()) { input.kin_x = subtile(after->unit.x); input.kin_y = subtile(after->unit.y); }
     }
+    // FUN_005fae40: living knight (!DT/!DD via FUN_0063ea40) sharing BaseId
+    // 0x136 (doomknight1), friends and align == 0, within 50.
     void oblivion_knight() {
-        const auto [found, found_squared] = nearest_kin([&](const Monster& other) { return other.alive() && other.type == 0x136; }, 2500);
+        constexpr std::size_t kKnightBinId = 0x136;
+        const int knight_base = kKnightBinId < game_data.mon_bin.size()
+            ? int(game_data.mon_bin[kKnightBinId])
+            : (game_data.mon_bin.empty() ? int(kKnightBinId) : -1);
+        const auto [found, found_squared] = nearest_kin([&](const Monster& other) {
+            const int base = other.type >= 0 && std::size_t(other.type) < game_data.monsters.types.size()
+                           ? game_data.monsters.types[std::size_t(other.type)].base : -1;
+            return !other.gone && other.mode != "DT" && other.mode != "DD"
+                && d2d::rules::friends(monster.align, other.align) && other.align == 0
+                && knight_base >= 0 && base == knight_base;
+        }, 2500);
         kin = found;
         input.kin = found >= 0;
         take(found, found_squared);
@@ -100,7 +125,7 @@ struct Act4Ai : ThinkCtx {
         const bool baal_score = point_far == 0x4b;   // FUN_005fbb00 vs Diablo's FUN_005e8530
         input.has_word = monster.has_point; input.word_x = monster.point_x; input.word_y = monster.point_y;
         input.target = true;
-        input.players_looked = target->pet || target->of ? 0 : 1;
+        input.players_looked = target->pet || target->monster ? 0 : 1;
         const auto& pick = target->pick;
         input.left_skill = pick.left_skill; input.left_level = pick.left_level;
         input.right_skill = pick.right_skill; input.right_level = pick.right_level;
@@ -109,7 +134,8 @@ struct Act4Ai : ThinkCtx {
         const bool point_bonus = d2d::rules::point_apart(x - point_x, y - point_y, (type_info.size >> 1) + 1) > point_far
                               && d2d::rules::point_apart(target_x - point_x, target_y - point_y, (target->size >> 1) + 1) < point_far;
         if (input.players_looked > 0) input.score = d2d::rules::diablo_score(pick, target->life_pct, input.in_melee, input.line_clear, point_bonus, !baal_score);
-        input.stuck = level.blocked(unit.x, unit.y, 0x40);
+        // Stuck: FUN_0064d910 pattern 2 (the 3x3 box), mask 0x40 (0x5e889c, 0x5fc6b5).
+        input.stuck = level.unit_blocked(unit.x, unit.y, UnitShape{ 2, 3, 0x40 });
         input.skill_bonus = d2d::rules::monster_skill_level(0, input.difficulty);   // FUN_00573930 +8
         input.in_chaos = level.id == d2d::rules::level_ids::kChaosSanctuary;
         input.target_light_res = target->fighter.res[1];
@@ -151,7 +177,7 @@ struct Act4Ai : ThinkCtx {
         const int point_x = monster.has_point ? monster.point_x : x, point_y = monster.has_point ? monster.point_y : y;
         const auto value = [&](const Foe& foe) {
             const int foe_x = subtile(foe.x), foe_y = subtile(foe.y);
-            if (!foe.alive && !foe.pet && !foe.of) return 0;
+            if (!foe.alive && !foe.pet && !foe.monster) return 0;
             const bool reach = d2d::rules::unit_distance(foe_x - x, foe_y - y, type_info.size, foe.size) <= type_info.melee_rng + 1;
             const bool line = !d2d::rules::sight_blocked(x, y, type_info.size, foe_x, foe_y, foe.size, wall);
             const bool point_bonus = d2d::rules::point_apart(x - point_x, y - point_y, (type_info.size >> 1) + 1) > point_far
@@ -161,12 +187,12 @@ struct Act4Ai : ThinkCtx {
         Foe* top = nullptr; int top_score = 0;
         Foe* spare = nullptr; int spare_score = 0;
         const bool player_in = std::ranges::any_of(foes, [&](const Foe& foe) {
-            return !foe.pet && !foe.of && d2d::rules::ai_distance(subtile(foe.x) - x, subtile(foe.y) - y) < 0x3fc; });
+            return !foe.pet && !foe.monster && d2d::rules::ai_distance(subtile(foe.x) - x, subtile(foe.y) - y) < 0x3fc; });
         for (auto& foe : foes) {
-            const bool neutral = foe.of && foe.of->align == 1, good = foe.of && foe.of->align == 2;   // list 9; a converted one is a pet
-            if (foe.of && !neutral && !good) continue;
-            if (!foe.of && !player_in) continue;                    // the player failed FUN_005e8eb0: it and its pets skipped
-            if ((foe.of || foe.pet) && !foe.alive) continue;
+            const bool neutral = foe.monster && foe.monster->align == 1, good = foe.monster && foe.monster->align == 2;   // list 9; a converted one is a pet
+            if (foe.monster && !neutral && !good) continue;
+            if (!foe.monster && !player_in) continue;                    // the player failed FUN_005e8eb0: it and its pets skipped
+            if ((foe.monster || foe.pet) && !foe.alive) continue;
             const int score = value(foe);
             if (neutral) { if (score > spare_score) { spare = &foe; spare_score = score; } }
             else if (score > top_score) { top = &foe; top_score = score; }

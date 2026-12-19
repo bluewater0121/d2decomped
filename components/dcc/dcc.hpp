@@ -7,10 +7,10 @@
 // diff against the previous frame, and a 4-way palette mask packs common
 // pixel values.
 //
-// This is a port of the format spec; we do not copy any implementation code.
-// unverified (source: OpenDiablo2's reader, Necrolis' notes): the format as a
-// whole; the data agrees — every character, monster and missile DCC in the
-// MPQs decodes and draws as game.exe shows it. game.exe's decoder not traced.
+// game.exe's decoder is FUN_0060bff0 (SRC/Codec.cpp; cels.md "The DCC decoder
+// as a whole"): every frame of every DCC in the MPQs decodes here as it does
+// there (tools/emu/dcc_direction.py against tools/dcc-dump), but for the
+// directions whose pixel buffer outgrows game.exe's (bugs.md).
 //
 // Format outline (all little-endian, bit-packed after the file header):
 //
@@ -39,9 +39,10 @@
 //       heightBits              height
 //       xOffsetBits             xOffset  (signed)
 //       yOffsetBits             yOffset  (signed)
-//       optionalDataBits        numOptionalBytes  (only 0 supported)
+//       optionalDataBits        numOptionalBytes
 //       codedBytesBits          numCodedBytes
-//       1 bit                   frameIsBottomUp   (only 0 supported)
+//       1 bit                   frameIsBottomUp
+//     Any optional bytes follow from the next byte, each frame's in turn.
 //     If compressionFlags & 2:  20 bits  equalCellsBitstreamSize
 //     20 bits                   pixelMaskBitstreamSize
 //     If compressionFlags & 1:
@@ -216,6 +217,8 @@ private:
 
         // Frame headers.
         std::vector<Frame> frames(frames_per_dir_);
+        std::vector<bool> bottom_up(static_cast<std::size_t>(frames_per_dir_));
+        std::uint32_t optional_bytes = 0;
         std::int32_t minx =  INT32_MAX, miny =  INT32_MAX;
         std::int32_t maxx = INT32_MIN,  maxy = INT32_MIN;
         for (std::int32_t frame_index = 0; frame_index < frames_per_dir_; ++frame_index) {
@@ -225,17 +228,13 @@ private:
             frame.height   = std::int32_t(bitmap.get_bits(heightBits));
             frame.x_offset = bitmap.get_signed(xOffsetBits);
             frame.y_offset = bitmap.get_signed(yOffsetBits);
-            const auto optBytes = bitmap.get_bits(optionalBits);
-            const auto codedBytes = bitmap.get_bits(codedBytesBits);
-            (void)codedBytes;
-            const auto bottomUp = bitmap.get_bit();
-            if (optBytes != 0)
-                throw std::runtime_error("DCC: optional data not supported");
-            if (bottomUp != 0)
-                throw std::runtime_error("DCC: bottom-up frames not supported");
+            optional_bytes += bitmap.get_bits(optionalBits);
+            bitmap.skip(codedBytesBits);                    // the packed length FUN_0060bdb0 checks
+            bottom_up[std::size_t(frame_index)] = bitmap.get_bit() != 0;
 
+            // A bottom-up frame's box starts at its y offset, a top-down one's ends there (FUN_0060b530).
             frame.box_left   = frame.x_offset;
-            frame.box_top    = frame.y_offset - frame.height + 1;
+            frame.box_top    = bottom_up[std::size_t(frame_index)] ? frame.y_offset + 1 : frame.y_offset - frame.height + 1;
             frame.box_right  = frame.box_left + frame.width;
             frame.box_bottom = frame.box_top  + frame.height;
             minx = std::min(minx, frame.box_left);
@@ -243,6 +242,8 @@ private:
             maxx = std::max(maxx, frame.box_right);
             maxy = std::max(maxy, frame.box_bottom);
         }
+
+        if (optional_bytes != 0) bitmap.skip(int((8 - bitmap.pos % 8) % 8 + optional_bytes * 8));
 
         const std::int32_t dir_left = minx, dir_top = miny;
         const std::int32_t dir_w = maxx - minx, dir_h = maxy - miny;
@@ -278,6 +279,15 @@ private:
         constexpr int cells_per_row = 4;
         const int dir_hcells = 1 + (dir_w - 1) / cells_per_row;
         const int dir_vcells = 1 + (dir_h - 1) / cells_per_row;
+        // game.exe clears its cell table (0x94d8a8, 0x14 bytes a cell) right up to the frame records
+        // (0x969020) with no check (0x60c51b): a direction of more cells zeroes their sizes, its frames
+        // walk as empty (FUN_0060b2b0) and no cel comes out (bugs.md 152). The GargoyleTrap's NU and A1.
+        constexpr std::int64_t kCellTableBytes = 0x969020 - 0x94d8a8, kCellBytes = 0x14;
+        if (std::int64_t(dir_hcells) * dir_vcells * kCellBytes > kCellTableBytes) {
+            for (std::int32_t frame_index = 0; frame_index < frames_per_dir_; ++frame_index)
+                frames_[std::size_t(dir_idx) * frames_per_dir_ + frame_index] = Frame{};
+            return;
+        }
         std::vector<Cell> dir_cells(std::size_t(dir_hcells) * dir_vcells);
         for (int cell_y = 0; cell_y < dir_vcells; ++cell_y) {
             for (int cell_x = 0; cell_x < dir_hcells; ++cell_x) {
@@ -486,11 +496,14 @@ private:
             // Blit the frame's region from the shared canvas — every cell in
             // this frame's box was either painted this pass or filled by an
             // EqualCells copy, so the canvas rect is complete.
+            // A bottom-up frame's rows come out last first (FUN_0060bdb0 packs them top down, a cel bottom up).
             const int shift_x = frame.box_left - dir_left;
             const int shift_y = frame.box_top  - dir_top;
+            const bool flip = bottom_up[std::size_t(frame_index)];
             for (int y = 0; y < frame.height; ++y) {
+                const int row = flip ? frame.height - 1 - y : y;
                 for (int x = 0; x < frame.width; ++x) {
-                    out.pixels[y * frame.width + x] =
+                    out.pixels[row * frame.width + x] =
                         canvas[(y + shift_y) * dir_w + x + shift_x];
                 }
             }

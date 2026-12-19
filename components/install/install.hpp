@@ -44,6 +44,9 @@ struct Install {
 bool usable(const Install&);
 // Why it can't be used, or what's off; empty when it's a plain 1.14d.
 std::string problem(const Install&);
+// Why d2d can't read 1.14d's tables from `data_dir`, or "" when it can.
+// `patch_layer` is d2d.cfg's `patch =` (or $D2_PATCH_INSTALLER).
+std::string patch_problem(const std::filesystem::path& data_dir, const std::filesystem::path& patch_layer);
 // "Diablo II: Lord of Destruction 1.14d" and the like.
 std::string title(const Install&);
 
@@ -86,8 +89,10 @@ struct DataDir {
     std::string from;            // "--data", "D2_MPQ_DIR", "drop-in", "d2d.cfg"
     std::string error;           // set when nothing usable: say why and what to do
 };
+// `loose_files` (-direct): a folder given explicitly (--data, D2_MPQ_DIR, d2d.cfg) needs no d2data.mpq,
+// only to exist: game.exe starts on loose files alone then (FUN_004fab90 0x4fac3f).
 auto resolve_data_dir(std::string_view cli, std::string_view env, const std::filesystem::path& exe_dir,
-                      const std::filesystem::path& cwd, std::string_view cfg_data) -> DataDir;
+                      const std::filesystem::path& cwd, std::string_view cfg_data, bool loose_files = false) -> DataDir;
 
 // Pieces, public for tests.
 auto file_version(const std::filesystem::path& exe_path) -> std::optional<std::array<std::uint16_t, 4>>;

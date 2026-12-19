@@ -21,6 +21,28 @@ the rooms round the player and keeps those the hit test
 4. The pixel or box test (per-layer selectable rectangles when the class
    asks for them, else the frame's box).
 
+### The active skill's select proc (`FUN_00464310`)
+
+`FUN_00464310` takes the target in **ESI** and the local player in **EDI**.
+It returns 0 for null or non-monster targets. For a monster it gets the
+player's left skill (`FUN_00620190`), obtains its id through
+`FUN_00643ce0(..., "UNIT\\CUnit.cpp", 0x68a)`, and runs
+`FUN_004642b0(id, target)`. A true left result returns at once; otherwise it
+does the same for the right skill (assert line `0x68e`) and returns that
+result. The runner reads Skills.txt `SelectProc` at record `+0x15` and calls
+one of six callbacks. Their full gates are recorded in collision.md "The
+skill select-proc runner".
+
+For player skills the effects are: Corpse / Poison Explosion require a DD,
+non-hidden `corpseSel` corpse; Raise Skeleton / Skeletal Mage additionally
+require nonzero MonStats `Velocity`; Revive additionally requires a walking,
+SwitchAI, non-MonStats-boss class and no champion/unique/superunique bits.
+`client::corpse_cursor_takes` applies each hand's Skills.txt `SelectProc` and
+these gates to `near_pick`; a corpse no proc passes isn't taken (its +0xc4
+bit 1 is clear). Procs 4 and 6 also require MonStats2 `soft` (`MonType::soft`).
+`tools/emu/skill_select_proc.py` runs the native runner and every callback on
+73 synthetic cases and catches four mutations.
+
 ## May the player interact with it (`FUN_00465c60`)
 
 - **In town** (`FUN_0061ab00` → `FUN_006426a0`: levels 1, 40, 75, 103,
@@ -83,7 +105,26 @@ and each room's units from its list's head (room +0x74, the next at unit
 +0xe8). `FUN_0064c2c0` adds a unit at the head (and `FUN_0064c370` takes
 it out), so a room lists its newest unit first. The 0x20 is a count of
 placed labels (0x7c54a0, `cmp edi, 0x20` at 0x4c08d6): past it the walk
-goes on, placing none. The spot is the item's client position less the
+goes on, placing none. How a room's list comes to be in that order (server
+side `FUN_00537b50`, run when a player's room changes, read from the
+decompile): each room of the new room's near list (`d2d_act5_rooms_near`)
+that is not in the old one's goes through `FUN_0053a8e0`, which walks the
+server room's own list from its head (+0x74, next +0xe8, so newest first,
+`FUN_0064c2c0` heading it the same way) and calls `FUN_00571f90` for each
+unit but the player's; for an item (type 4) that sends the add packet only
+when unit flag `+0xc4` bit 4 is set (`FUN_0053ec00` / `FUN_0053ec90`; what
+the bit means was not traced). Each room only in the old list goes through
+`FUN_0053a9b0`, which calls `FUN_00571600` for each unit of the room (the
+removal packet; the client's side not read). The client heads its room list
+with each arriving item (`FUN_004c1910` modes 3 and 5: `FUN_00620ae0`,
+`FUN_00620a70`, `d2d_unit_link_in`), so a drop made while the room is in
+play lists first, and the items a room brings with it when it comes into play
+list after, oldest first (the reverse of their server order). d2d's client
+keeps that arrival order (`client::GroundArrival`, `test_ground_arrival`): each
+frame a new item in a room already in play arrives alone, the items of a room
+just come into the near list arrive newest first, and a room gone from it drops
+its items; `rank_ground_labels` walks a room's items by it, the last arrived
+first. The spot is the item's client position less the
 view's, 16 up: x = `FUN_00620650` − `FUN_0045afc0`, y = `FUN_006206b0` −
 0x10 − `FUN_0045afd0` (an item's static path +4 / +8). The rect: left =
 x − (w + 8) / 2 (`sar`), right = left + w + 8, top = y − h + 4, bottom =
@@ -97,6 +138,27 @@ the cursor's unit (`FUN_00467a10`). Lit: colour the palette's nearest to
 (0, 64, 128) (`FUN_004fb180`), draw mode 5, kind 0; else colour 0, mode
 1, the kind by quality (`FUN_00627e70`). The labels are drawn
 (`FUN_005023b0`) after the walk, in placing order.
+
+**The draw** (`FUN_005023b0`, read from the decompile and the call at
+0x4c0c8e: ECX the text, EDX the label's left, then its bottom, colour,
+mode, kind). It sizes its own box from the text, not from the placed
+rect: w = the text's width (`FUN_00501840`) + 8, h = `FUN_005019c0` (the
+font's .tbl byte 10 × `DAT_0072e004` / 10 a line; `FUN_00502c60` sets
+`DAT_0072e004` to 0x10 for the Latin languages, so 16 for Font16, whose
+byte 10 is 10). Its bottom is the label's + 2, kept at least h and at
+most the screen height (`FUN_004f59b0`) − 0x1f; its left is kept in
+0..W − w. The box (`FUN_004f6300`) is left, bottom − h, left + w,
+bottom; the text (`FUN_00501a80`, centred in w, so 4 in) sits on a
+baseline byte 10 × 3 / 10 over the box's bottom. So the drawn box runs
+2 above and 2 below the placed rect.
+
+**When in the frame.** `FUN_00456ee0` calls `FUN_004c0810` near its end
+(while `DAT_007a27f4` is set and `FUN_0045ae90` isn't 3), after the
+automap (`FUN_0045ad60`), the side panels' border (`FUN_00499450`) and
+the panels, and before the hover name (`FUN_00503000`). Both names draw
+over the automap. d2d: `render/ingame.cpp` (`paint_names`) paints them
+after the automap and the border but before its panels; the labels stay
+out of an open panel's columns either way.
 
 Oracle: `tools/emu/show_items_walk.py` runs `FUN_004c0810` itself (the
 walk, `FUN_004c0640`, the hover test) on generated rooms and units;
@@ -132,7 +194,7 @@ y, and a fourth, `param_4`. The steps above end with +0xc8 bit 7 and
   and passes.
 
 d2d keeps this as `selectable` / `ally_not_interact` plus its own bounds
-(`town/view.cpp`); the layered test, the object special cases and the
+(`session/view.cpp`); the layered test, the object special cases and the
 MonStats2 box are not ported.
 
 ## Unit flag test (`FUN_00451f30`)
@@ -164,12 +226,15 @@ decompile and the disassembly, no oracle run:
 
 - Nothing when `d2d_automap_scroll_automap_scroll` (the side-panel mode,
   as in the hit test above) is 3, or the unit is null. A type 5 unit
-  further than 100 from the player (`FUN_006416d0`) gets nothing.
+  further than 100 from the player gets nothing (0x454f55..0x454f6b:
+  `FUN_006416d0(unit, local player)` over 0x64, signed; a tile's size is 0
+  and a player's 2, `FUN_00620510`, so `rules::unit_range(dx, dy, 0, 2)`).
 - Position (`0x70f854` / `0x70f858`): the unit's screen x / y
   (`FUN_00620650` / `FUN_006206b0`) less `FUN_0045afc0` / `FUN_0045afd0`;
-  with the automap on (`FUN_004f51d0`), the map point of its precise
-  position (`FUN_004f6760`) with y + 0x10, x shifted by a quarter of
-  `0x71146c` for scroll modes 1 and 2.
+  with perspective on (`FUN_004f51d0`, video-drivers.md "Perspective"; the
+  3D drivers only), the projected point of its precise position
+  (`FUN_004f6760`) with y + 0x10, x shifted by a quarter of `0x71146c` for
+  scroll modes 1 and 2. d2d has no perspective mode.
 - By unit type:
   - 0, a player: its name (`FUN_00452af0`, 0x80 units), drawn 0x48 above
     (`FUN_005022f0`).
@@ -191,16 +256,103 @@ decompile and the disassembly, no oracle run:
   - 5, a tile (a level warp): the destination level id from the room
     (`FUN_00620bb0`, `FUN_0061a1d0` with the tile's class); its Levels row
     `+0x1be` (0x50 bytes after the `+0x16e` name, so a second 40-unit wide
-    string, the entrance text), except level 8: string 0x13de when
-    `FUN_004b92e0(0, 1)` is nonzero (quest 1 open in this game), else
-    0x13dd (0x455444 to 0x45545b). The wide buffer is 199 units; the label
-    sits at the unit's centre (`+0x10 >> 1 + +8`).
+    string: Levels.txt LevelWarp, "To The Cold Plains"), except level 8:
+    string 0x13de "To The Den of Evil" when `FUN_004b92e0(0, 1)` is nonzero
+    (byte 1 of S->C 0x5e's 37 at 0x7c0ea4: the Den's quest open in this
+    game), else 0x13dd "To The Cave Level 1" (0x455444 to 0x45545b). The
+    wide buffer is 199 units. The spot (0x4553ff to 0x45541f): the unit's
+    point plus the middle of its LvlWarp select box (`FUN_00619620` ->
+    `FUN_0066af80`, the box `FUN_00463ee0` hit-tests: x + SelectX +
+    SelectDX >> 1, y + SelectY + SelectDY >> 1, the sizes shifted
+    unsigned), kept by `FUN_00502280(text, x, y, 0, 1)`: colour 0 (white),
+    centred, the text's bottom at y (the hover box, `rules::hover_box`).
   - Other types (3 missiles): nothing.
 
 d2d: `world_view.cpp` (the hover name, `name_offset` = Objects.txt NameOffset
-added to the box) agrees on the object offset; the type 5 label, the Den's
-quest-dependent string and the 0x200 rule are not ported. The strings
-0x13dd / 0x13de were not read.
+added to the box) agrees on the object offset; the 0x200 rule is not
+ported. The type 5 label is `ClientSession::warp_under_cursor`
+(session/view.cpp) with `rules::warp_label_string` / `warp_label_spot` /
+`kWarpLabelRange` (warp_label.hpp), drawn in `render_ingame` on the
+hover box when no unit has the cursor (`test_warp_label`). No oracle run.
+
+## The pick's order (`FUN_00467ac0`) and a warp's lit tiles (`FUN_00466de0`)
+
+Read from the decompile and the disassembly, no oracle run.
+
+**Where the pick looks** (`FUN_00467130`, called first): with the side-panel
+mode (`FUN_0045ae90`) 3 nothing is picked. Otherwise the cursor (`FUN_00468730`
+/ `FUN_00468740`) must be at most H - 0x31 down, and with mode 1 (a right
+panel) left of W/2, with mode 2 (a left one) at W/2 or right of it; a rect
+at 0x7a6a7c..0x7a6a88 (while 0x7a6a9c is set, not traced) is left out too.
+Elsewhere the cursor's unit becomes none (`FUN_00466de0` with null).
+
+**The walk** (`FUN_00467ac0`): the unit already under the cursor
+(`FUN_00467a10`) is kept while it still passes the hit test with pixels
+(`FUN_00466870(x, y, 1)`; an item not while `/nopickup`'s 0x7a6a90 is set).
+Otherwise each unit of the player's room's near list (`FUN_00619790`, each
+room's +0x74 chain through +0xe8), missiles (type 3) and the player
+skipped, that `FUN_00467000` doesn't drop and that passes the hit test is
+weighed against the best so far by the table at 0x711f98 (read_memory: one
+int per type):
+
+| type | 0 player | 1 monster | 2 object | 3 missile | 4 item | 5 tile |
+|---|---|---|---|---|---|---|
+| rank | 0 | 0 | -6 | 0 | -4 | 0 |
+
+A dead player (`FUN_00464820`) ranks 1; a monster in mode 0 or 0xc
+(`FUN_0063ea40`) -8, and a monster for which `FUN_00639df0(unit, 0x8f)`
+holds (not read) is skipped. The higher rank wins. An object against a
+unit of another type goes by `FUN_00621a70` of the object and then
+`FUN_00467310` / `FUN_00467250` (frontier-ring.md) before the ranks; two
+objects, and the other types, by rank. Equal ranks go to the one
+whose screen point is nearer the player's (0x467d7b..0x467d99: EAX the
+player, EBX the candidate then the best, `FUN_004673c0` = squared pixels;
+the candidate only when strictly nearer). So a warp ties with players and
+monsters (nearer the player wins) and beats objects and items.
+
+**A warp dropped** (`FUN_00467000(unit, player y, cursor x, y)`, EDX the
+player's screen x): a type 5 unit whose select box holds both the player's
+screen point and the cursor (`FUN_00463ee0` twice), while the player moves
+(`FUN_00622d00`: mode 2, 3 or 6) and 0x7a0650 (`FUN_0044bf30`, not traced)
+is set: when the click clock 0x7a048c is under 0x7a04c8 (collision.md, the
+warp click's 500 ms) it sets 0x7a04c8 500 on and drops it; else, the first
+time since 0x7a6aa0 was last 0, it sets 0x7a04c8 500 on and 0x7a6aa0 to 1
+and keeps it. 0x7a6aa0 is set when the player's room changes (0x467b56).
+
+**The cursor's unit set** (`FUN_00466de0`, EAX the unit): it must pass the
+hit test without pixels (`FUN_00466870(0, 0)`, else fatal 0x4f). When the
+last one was a tile (0x7a6a8c 5) and this is another unit,
+`FUN_0061ac90(room, its class)` (-> `FUN_0066abe0`) undoes its light, and
+`FUN_00475ff0` (ECX's dword |= 1, frontier-ring.md); then the new one is
+kept (type 0x7a6a8c, id 0x7a6a78). A new tile: `FUN_0061ac50(room, class)`
+(-> `FUN_0066ab90`) and `FUN_00475ff0`. A new monster sets the char panel's
+hover monsters (0x711f90 / 0x711f94); an object whose `FUN_00621a70` holds,
+not in mode 4, at most once each 500 ms ("msg at %d", +0xd4), `FUN_00478680`.
+
+**The lit tiles** (`FUN_0066ab90` / `FUN_0066abe0`, ECX room, EDX LvlWarp
+id): the room's warp records (+0x4c, through +4) by id (record +0x10's
+first word). Lighting: when the lit list (+0x14) isn't empty, every tile on
+it loses flag 8 and every tile on the normal list (+0xc) gets it. Unlit:
+when the normal list isn't empty, its tiles lose flag 8 and the lit ones
+get it. Both lists link through tile +0x20. The lit tiles start with flag
+8 (drlg.md "Tile quirk"): `FUN_0066e360` links its 2x2 lit floor to
+record + 0x14 and flags each 8; `FUN_0066e260` makes the twin wall with
+`FUN_0066dc50`, EDX record + 0x14 (0x66e337), and flags it 8 (0x66e345).
+The draws skip flag 8
+(`FUN_004de410`, `FUN_004dea70`), and so does the automap
+(`FUN_00458f40`). So the warp under the cursor shows its lit version
+(the Den's lit mouth) and goes back when the cursor leaves.
+
+d2d: the room's records are `drlg::BuiltRoom::warp_tiles`; `lay_tiles`
+(gamedata.cpp) tags each pick on a list (`Level::Pick::warp_room` /
+`warp_id` / `warp_lit`) and starts the lit ones hidden; `world_view`
+shows a record lit (`Level::hidden_now`) while the session's cursor warp
+(`g_drawn.warp_glow`) is the one the cursor took last frame and its
+LvlWarp has LitVersion. ponytail: d2d's pick is its own (the drawn unit
+under the cursor first, then a warp; the ranks, the stay-put and
+`FUN_00467000` not ported); a record whose normal list is empty would keep
+its lit tiles after the cursor leaves in game.exe, which d2d doesn't
+model; the light goes on one frame after the cursor arrives.
 
 ## d2d
 
@@ -247,25 +399,43 @@ Read from the code; `FUN_004623c0`, `FUN_00461840`, `FUN_004677b0` and
   keeps re-walking to the spot (with shift, the attack in place). That is
   d2d's "a held attack drops it".
 - `FUN_004621d0` re-picks the target through `FUN_00467880` for skills
-  whose Skills.txt +6 bits are 0x40 (`FUN_00467490`), 0x20 with no target
-  (`FUN_00467660`) or 0x80 (`FUN_004677b0`). `FUN_00467490` and
-  `FUN_00467660` filter candidates with `FUN_00466870(0,0)` (the same
-  rule), and the converted monster stays out of them.
+  whose Skills.txt +6 bits are 0x40 SearchEnemyNear (`FUN_00467490`), 0x20
+  SearchEnemyXY with no target (`FUN_00467660`) or 0x80 SearchOpenXY
+  (`FUN_004677b0`; "The skill's own target search" below). The
+  Skills.txt field table built in `FUN_00613f80`
+  gives TargetableOnly bit 0x14, SearchEnemyXY 0x15, SearchEnemyNear 0x16,
+  SearchOpenXY 0x17 (0x616a21..0x616a9f; TargetableOnly's is EDX, 0x14
+  since 0x6141a7), tested as byte +6 against the
+  masks at 0x6ce268 (0x6ce278 = 0x10, 0x6ce27c = 0x20, 0x6ce280 = 0x40,
+  0x6ce284 = 0x80). `FUN_00467490` filters candidates with
+  `FUN_00466870(0,0)` (the same rule), so the converted monster stays out
+  of it; `FUN_00467660` has no `FUN_00466870` call and asks
+  `FUN_00465c60` only for a TargetableOnly skill whose monster isn't
+  MonStats2 shiftSel.
 - `FUN_004677b0` (0x80) is not a pick and has no `FUN_00466870` call (the
   asm at 004677b0..00467876 calls only the position getters 006488c0 /
   00648900, `FUN_004646a0` (the local player's room), `FUN_0064cb30` and
   `FUN_0064e780`). It takes the current target's subtile x, y (the click's
-  own x, y when the target is null), asks `FUN_0064cb30(room, x, y, 1)`
-  (the collision flags at that spot, mask 1) and `FUN_0064e780(room, &xy,
-  1, 1, 0, 7)` (a thin wrapper over `FUN_0064dea0`'s 50-ring free-spot search,
-  already run for real by `sk_tele_spot.py` / `corpse_spot.py`) and, if both
-  pass, writes the spot back to the click's x, y and returns null: the unit
-  target is dropped for the ground. Else it returns the target as it was. So
+  own x, y when the target is null; an object's, item's or tile's from its
+  static path +0xc / +0x10), asks `FUN_0064cb30(room, x, y, 1)` (the
+  collision word at that spot & 1, a wall; 0x27 off the rooms) and, when it
+  is set, `FUN_0064e780(room, &xy, 1, 1, 0, 7)` (a thin wrapper over
+  `FUN_0064dea0`: size 1, mask 1, no keep flag, limit 7, so rings of radius
+  1 to 6), and, when that finds a spot, writes it back to the click's x, y
+  and returns null: the unit target is dropped for the ground. Else (open
+  ground, or no free subtile within 6) it returns the target as it was. So
   it can only turn a target into a spot; it never adds a unit, and a
   converted monster (null from `FUN_00467a10`) enters it as the click's own
   spot. The whole function (both branches: open ground unchanged, a blocked
   null target or unit target moved or left alone) runs natively on
-  `sk_tele_spot`'s rooms: `tools/emu/click_free_spot.py`.
+  `sk_tele_spot`'s rooms: `tools/emu/click_free_spot.py`. Its `gen` / `game`
+  modes give d2d's `game::search_open_xy` (gamedata.hpp) the same cases:
+  `tests/test_search_open_xy.cpp`, fixture `search_open_xy_cases.inc`
+  (2000). In 1.14d's Skills.txt SearchOpenXY is on Fire Wall, Meteor,
+  Blizzard, Eruption and Volcano, and the monster rows SkeletonRaise,
+  VampireRaise, Resurrect, RegurgitatorEat and Resurrect2 (all but
+  RegurgitatorEat have SearchEnemyNear too, which goes first). d2d: `ClientSession::open_spot`
+  (apps/d2d/session/input.cpp) on each cast from the mouse.
 - The right click (kind 3 of `FUN_00462d00`) with a converted monster is
   the same null target as the left: `FUN_00466fe0` (not `FUN_00467a70`),
   then `FUN_00462ba0`: `FUN_00462930` (a press arms 0x7a526c to 1 for a
@@ -277,8 +447,306 @@ Read from the code; `FUN_004623c0`, `FUN_00461840`, `FUN_004677b0` and
   (`LAB_00462671`) and the same `FUN_004621d0` re-pick. There is no
   separate rule for a converted monster on the right button.
 
+- Each button has a press, a held and a release handler, and each calls
+  `FUN_00462d00`: left `FUN_0044bf40` (state 4) / `FUN_0044c000` (8) /
+  `FUN_0044c060` (0x10), right `FUN_0044c180` / `FUN_0044c2c0` /
+  `FUN_0044c370`. The right press stores the click map's answer in
+  `0x7a0654` (not set for a press on the left or right panel, the
+  `FUN_0045ae90` checks), and the right held handler calls the click map
+  each frame only while `0x7a0654` is set. The click map's kind 4 is
+  `FUN_00462c20`, the held twin of the right press's `FUN_00462ba0`: the
+  same `FUN_00462930` gate, the right skill (`FUN_006201d0`, `Player.cpp`
+  0x9fd where the press has 0x9dd), the same byte +0x14 / flag 0x80 rule and
+  `FUN_004625b0`. It has no walk branch: a held frame `FUN_00462930` lets
+  through hands the right skill to `FUN_004625b0`, at the cursor or the
+  click's target. A held frame reads its hand's skill afresh
+  (`FUN_00620190` left, `FUN_006201d0` right), never the press's; the target
+  is one for both buttons, `0x7a6a94`: a left or right press sets it
+  (`FUN_00467a70`) or, with nothing under the cursor, clears it
+  (`FUN_00466fe0`), and `FUN_00467a10` checks it each frame. d2d:
+  `apps/d2d/input/hand_hold.hpp`, used by `ClientSession::input` for both hands.
+
 Not traced: the byte +0x14 meaning, `FUN_00467a10`, `FUN_00462930`,
-`FUN_00462a20` and `FUN_00462d00` itself (read from the code only).
+`FUN_00462a20` and `FUN_00462d00` itself (read from the code only; that
+kind 4 is the held frame is read from `FUN_00462c20` matching the press, as
+the callers pass the kind through registers the decompiler loses).
+
+## The skill's own target search (`FUN_00467880`)
+
+Read from the disassembly; `FUN_00467660` and the `FUN_00641cb0` under it
+run natively in `tools/emu/search_enemy_xy.py` (below). `FUN_004621d0`
+calls `FUN_00467880(ECX &x, EDX target, &y, flags, near)` with the click
+struct's x, y (+0xc, +0x10), its target (+8), flags (+0) and `near`: flag
+0x20 (shift) or flag 2 with no target (+8 null). The answer is the new
+target (+8).
+
+**The Skills.txt bits.** The skill row's flag dword (+4) is filled from the
+field table built in `FUN_00613f80`, an entry {name, type, bit, ...} each
+(0x616a11..0x616ac5): TargetableOnly bit 0x14 (EDX, set at 0x6141a7), SearchEnemyXY 0x15,
+SearchEnemyNear 0x16, SearchOpenXY 0x17, TargetCorpse 0x18 (the strings at
+0x6e6bbc..0x6e6bec, 0x6e6bac). The tests read byte (bit >> 3) + 4 against
+the mask table at 0x6ce268 (1, 2, 4, ..., 0x80): TargetableOnly +6 & 0x10
+(0x6ce278), SearchEnemyXY +6 & 0x20 (0x6ce27c), SearchEnemyNear +6 & 0x40
+(0x6ce280), SearchOpenXY +6 & 0x80 (0x6ce284), TargetCorpse +7 & 1
+(0x6ce268). Re-check: `read_memory 006ce260 40` and disassemble
+0x616a10..0x616ac5.
+
+**`FUN_00467880`** (0x467880, ret 0x10):
+
+1. A target: a dead player (type 0 and `FUN_00464820`: +0xc4 bit 0x10000,
+   or mode 0 / 0x11; a monster's modes are 0 / 0xc) stays the target. A
+   dead unit with a skill not TargetCorpse becomes the ground at its spot
+   (`FUN_00466de0`, x / y = `FUN_0045adf0` / `FUN_0045ae20`, target null).
+   A click on the player's own subtile calls `FUN_004c51e0`.
+2. A held frame (flag 8) with flag 1 and without shift (0x20), while the player
+   walks or runs (`FUN_00622d00`: mode 2, 3 or 6) keeps the target and runs no
+   search. Flag 1 is the left button's (`FUN_00462d00` ORs 9 for kind 1, 0xa
+   for the right's held kind 4, 5 / 6 for the presses): the right hand's held
+   frame is not gated. d2d: `rules::skill_search_goes` (click_spot.hpp), asked
+   by `ClientSession::input`'s `use_hand` on a held frame; oracle
+   `tools/emu/search_gate.py` runs `FUN_00467880` itself (the searches, the
+   status and the walking test hooked) over every flag byte.
+3. The skill's status (`FUN_004d9fc0`) not 0 keeps it. d2d: the World leaves
+   each hand's status in the View (`World::hand_statuses`,
+   `View::hand_status`), and `ClientSession::input`'s `use_hand` searches only at 0.
+4. SearchEnemyNear: `FUN_00467490`. Else SearchEnemyXY with no target and
+   `near`: `FUN_00467660`. Else SearchOpenXY: `FUN_004677b0` (above).
+   Else the target as it was.
+
+**`FUN_00467660` (SearchEnemyXY)** (EBX the player, the skill row on the
+stack, ret 4): the player's facing (`FUN_006238c0`: its path's +0x65 when
+it stands at its path's target, else the way to that target), its
+eighth `(dir & 0xff) >> 3`, and five turns of it from 0x6d6b34 (0, -1, 1,
+-2, 2). Each turn's spot is the player's subtile plus x 0x6d6b14 {0, -2,
+-3, -2, 0, 2, 3, 2} and y 0x6d6af4 {3, 2, 0, -2, -3, -2, 0, 2} for that
+eighth: about 3 subtiles out, the facing's own first. A spot is taken when
+
+- its collision word has a unit's own bit (`FUN_0064d9b0(room, x, y, 1,
+  0x180)` -> `FUN_0064d450`: 0x80 a player, 0x100 a monster; 0x27 off the
+  rooms);
+- `FUN_00641cb0(room, x, y, LAB_00467640, 0, 1)` finds a unit there: the
+  near rooms (`FUN_00619790`) whose rect is near (`FUN_00641930`), each
+  room's units from its list head (+0x74, next +0xe8), only players not in
+  mode 0 / 0x11, monsters not in 0 / 0xc, and missiles; its size
+  (`FUN_00620510`) taken to 1..3 (under 1: never): 1 its own subtile, 2 the
+  plus round it, 3 the 3 x 3 square; and the first that `LAB_00467640`
+  (0x467640: a monster) passes;
+- that unit has +0xc4 bit 2;
+- with TargetableOnly, it is MonStats2 shiftSel (`FUN_004638a0(class, 6)`:
+  the MonStats2 field table puts shiftSel at bit 6, 0x657f8f; noSel 5,
+  corpseSel 7) or `FUN_00465c60` lets the player interact with it.
+
+A spot that fails any of these moves on to the next turn, not the next
+unit. The first that passes is set as the player's path target
+(`FUN_00620c10` -> `FUN_00648b90`: path +0x58 the unit, +0x5c its type,
++0x60 its id) and returned; none returns null.
+
+In 1.14d's Skills.txt SearchEnemyXY is on Attack, Kick, Left Hand Swing and
+the class melee skills (Jab, Bash, Smite, Zeal, Dragon Claw, Maul and the
+rest; 49 rows, 35 of them class skills), so a shift-click at the ground beside a monster swings at
+it. SearchEnemyNear (`FUN_00467490`, below) is on Raise Skeleton, Corpse
+Explosion, Psychic Hammer, Fist of the Heavens, Taunt and the other corpse
+skills.
+
+**The facing (`FUN_006238c0`, `ret 4`, the unit on the stack)** reads the unit's
+subtile (a player's or monster's dynamic path +2 / +6 through `FUN_006488c0` /
+`FUN_00648900`; a type 2, 4 or 5 unit's static path +0xc / +0x10) and compares
+it with the path's target words (`FUN_00648a00` / `FUN_00648a10`: path +0x10 /
++0x12, SP1, path.md). Both equal: the answer is the path's +0x65
+(`FUN_00648810`, the facing it turns to). Else the way from the unit's subtile
+to that target, `FUN_00621dc0` -> `FUN_0064fdc0` (rules::direction64, 64 ways),
+whatever +0x65 holds (nothing in it asks whether the unit walks). The function
+does not write the unit, path or globals; its only non-fatal effects are the calls
+to the position and target getters and, off target, the direction calculation.
+The only caller is `FUN_00467660`, which uses the returned byte for the
+SearchEnemyXY spot order. Whether the target stays set after a walk ends is not
+traced. `tools/emu/search_facing.py` runs it natively on
+4000 cases (the target on the unit, one off, a few and far away; the model
+matches, and each of its three mutants is caught). d2d: `rules::search_facing`
+(`search_facing.hpp`, fixture `search_facing_cases.inc`, 1500 of them,
+`test_search_facing`). `World::view` sends `Hero::target_x` / `target_y`, d2d's
+SP1, through `View::path_target_x` / `path_target_y`; `ClientSession::shift_pick`
+uses it for standing and walking players alike through `rules::search_facing`.
+`test_search_facing_view` checks that a standing player's off-position SP1
+changes the search facing, while a player on SP1 keeps path +0x65.
+
+**The walk order (`FUN_00641cb0`).** Its `FUN_00619790` near list is the room's
+own array (room +0 the rooms, +0x24 their count: `d2d_act5_rooms_near`), and
+it takes each room in that order, each room's units from the list head
+(+0x74, next +0xe8), the first that covers the spot and passes the filter.
+`tools/emu/search_walk.py` runs `FUN_00467660` natively over a 5 x 5 room level
+with the player near the room edges and units on both sides, each room's list by
+a stamp (the highest first, equal: the later unit first, the order d2d keeps in
+`UnitState::room_stamp`, `rules::room_order`): 6000 cases, 0 differ against
+a model of it, and the view-order and tie-order mutants are caught.
+`rules::search_enemy_xy_walk` (`search_walk.hpp`, fixture
+`search_walk_cases.inc`, 2000; `gen 20000 3`: 9817 picks, no difference;
+`test_search_walk`, which also counts the cases the view order gets wrong) is
+`ClientSession::shift_pick`'s call. Not covered: the order of the near list on a
+real level (d2d's `near_rooms`, not game.exe's room array) and the room stamps,
+which `Fight::restamp` sets only when a server rule asks, so a client's
+copies are as old as that.
+
+Oracle: `tools/emu/search_enemy_xy.py` runs `FUN_00467660` and everything
+under it but the hooks its docstring lists, on generated rooms (units of
+every type, mode and size round the five spots, collision words with and
+without the unit bits); `tests/test_search_enemy_xy.cpp` gives d2d's
+`rules::search_enemy_xy` the same cases (fixture
+`search_enemy_xy_cases.inc`, 2000; `gen 20000 3`: 20000 cases, 4965 picks,
+no difference). d2d: `ClientSession::shift_pick` (apps/d2d/session/input.cpp) runs it on
+a click with stand still held and no unit under the cursor, with the units'
+own bits from the players' and live monsters' collision shapes.
+
+**`FUN_00467490` (SearchEnemyNear)** (EAX the skill row, the skill, the
+target, &x, &y on the stack; ret 0x10; `.\GAME\Select.cpp` 0x301):
+
+1. A target: with TargetCorpse (+7 & 1, 0x6ce268) and dead
+   (`FUN_00464820`) it is returned, x and y untouched. Else x, y become its
+   subtile (`FUN_006488c0` / `FUN_00648900`, or a static path's +0xc / +0x10).
+2. The mask: 0x2003, or 0x3002 with TargetCorpse (`neg`, `sbb`, `and 0xfff`,
+   `add 0x2003` at 0x467524). The skill id (`FUN_00643ce0`: the row's first
+   word) 0x5a, Iron Golem: a target item (type 4) of a base with Items
+   bitfield1 & 2 (`FUN_00629cc0`) is returned; else the mask is 0x20 and the
+   filter `LAB_00467470` (ECX the unit: an item that `FUN_00629cc0` passes).
+3. The unit finder from the local player's room (`FUN_004646a0`), x, y and
+   size 9 (`FUN_0065a950`), the mask also at its +0x14 (0x4675c2), run by
+   `FUN_0065ac70`: the room alone when the square of 9 round x, y lies inside
+   it (`FUN_0065a6b0`), else its near list, rooms of a town skipped when the
+   mask has 0x2000 (`FUN_0061ab00`: room +0x10 → +0x58 → level +0x1d0, then
+   `FUN_006426a0`: 1, 40, 75, 103, 109), every room passing `FUN_0065a710`
+   (bugs.md 23), each room's units from +0x74 (next +0xe8). A unit is kept by
+   the filter when there is one (Iron Golem), else by `FUN_0065aa40` with a
+   struct {mask, 0, the local player 0x7a6a70, x, y, 9}: dx² + dy² ≤ 81;
+   type 0 with mask 1, not mode 0 / 0x11 (0x1000: only 0x11), not the local
+   player; type 1 with mask 2, not mode 0 / 0xc (0x1000: only 0xc); types 2,
+   3, 4 need masks 0x10, 8, 0x20, which neither mask has.
+4. Of those, the one nearest x, y by `FUN_006417f0` (max + min / 2) under 10
+   for which `FUN_00466870(unit, 0, 0, 0)` holds (its `param_4` 0 returns 1
+   once the selectable tests pass, before the box test), the first of
+   equals (`jge`). None returns the target as it came (null for none).
+
+So the corpse skills take only corpses in mode 0xc (not one still falling,
+mode 0), the others only live players and monsters, nothing in town but
+Iron Golem's metal items, and a target is itself a candidate at distance 0.
+In 1.14d's Skills.txt SearchEnemyNear is on Raise Skeleton, Corpse
+Explosion, Raise Skeletal Mage, Poison Explosion, Attract, Bone Prison, Iron
+Golem, Revive, Fist of the Heavens, Find Potion, Taunt, Find Item, Grim
+Ward, Psychic Hammer, Dragon Flight and the monster rows SkeletonRaise,
+VampireRaise, Resurrect, Resurrect2 and NihlathakCorpseExplosion.
+
+Oracle: `tools/emu/search_enemy_near.py` runs `FUN_00467490` and the finder
+natively on generated rooms (the hit test and `FUN_00629cc0` hooked to the
+case's answers); `tests/test_search_enemy_near.cpp` gives d2d's
+`rules::search_enemy_near` the same cases (fixture
+`search_enemy_near_cases.inc`, 2000; `gen 20000 3`: 20000 cases, 9571
+picks, no difference). d2d: `ClientSession::near_pick` (apps/d2d/session/input.cpp) on
+each cast of such a skill from the mouse, with the client's monsters, other
+players and (for Iron Golem) ground items in room-list order.
+
+**Another player as a candidate.** Outside town `FUN_00465c60` (ECX the local
+player, EDX the other) takes the player-versus-player arm when both units are
+type 0 and differ: a live other player (`FUN_00464820` 0: not mode 0 / 0x11,
+no +0xc4 bit 0x10000) answers `FUN_004dc440(local id, other id, 8)`. That
+function reads the local player's roster record (`FUN_0047a310`: ECX into
+EDX, `FUN_004792e0`, its +0x34) and returns the node for the other id's
+flags & 8: the hostile bit, the same flags S->C 0x8c carries (`{0x8c, player,
+toward whom, flags}`, net-packets.md). For a dead other player (unit flag
+`+0xc4 & 0x10000`, or mode 0 / 0x11), `FUN_0047a4f0(local id)` looks up the
+target's roster record. It passes when record `+0x10` is the local id (this is
+our corpse) or the target's relation toward the local id has loot bit 1. In a
+town that is required; outside town its failure falls through to the ordinary
+hostile-bit-8 test, while success returns 1.
+
+`FUN_00466870` also passes a unit `FUN_00465c60` refuses when
+`FUN_00464ec0` or `FUN_00464f70` does. Both read the local player's left and
+right skill. `FUN_00464ec0` needs Skills record byte `+7` bit 2 (`TargetPet`),
+then maps the target monster through `FUN_00479150` and requires its owner id
+to equal the local player's id. A player has no owner mapping, so this arm
+cannot admit another player. `FUN_00464f70` needs byte `+7` bit 4
+(`TargetAlly`), maps a monster target to its owner (a player target stays
+itself), and `FUN_0047a520` requires both roster records' party words `+0x22`
+to be equal and not `0xffff`. With the hit-test argument zero it then returns 1
+after the unit flags (+0xc4 & 0x200000 refuses; +0xc4 & 2 or `FUN_00464310`,
+and +0xc8 & 0x80, pass), before any pixel or box test.
+
+`tools/emu/hostile_player_search.py` runs `FUN_00465c60`, `FUN_004dc440` and
+`FUN_0047a310` natively on two synthetic live type-0 units, the roster lookup
+hooked to give a record only for the local id. Across all low four relation
+bits both answer true exactly when bit 8 is set; the always-not-hostile and
+bit-1 mutants are caught, and the record looked up by the other id differs
+(the lookup goes by the local id).
+
+d2d: `ClientSession::near_pick` takes the other players from
+`add_near_players` (apps/d2d/session/near_players.cpp): each `View::others`
+player is type 0, `hit` its `hostile` (bit 8 of a joined game's S->C 0x8c flags
+toward it, `ClientSession::net_overlay`; the View codec carries it) or, for a
+TargetAlly skill, its same-party result. Joined-game monsters also get the
+TargetPet owner and TargetAlly owner's-party exceptions from the host unit and
+roster records. A player is dead
+(mode 0, dropped unless the skill takes corpses) when a local co-op ghost or,
+joined, after the host's 0x0d command 8 / 9 on it until its 0x15. Local co-op has no
+relation nodes, so its players are never hostile, and a hosted World reads
+`UseSkill::unit` only as a monster. FUN_00465c60's dead-player corpse/loot
+answer cannot affect this search: `FUN_0065aa40`'s player mask rejects mode 0
+and 0x11 before the hit-test result is considered. Local-co-op pets still have
+no unit id/owner in `View`, so they cannot enter this search.
+`test_hostile_player_search` runs `add_near_players`: two non-hostile players
+fail, a hostile one is picked and a dead hostile one isn't, the flag survives
+the View codec, and the cast keeps type 0 through the command codec and the
+C->S packet. `test_near_player_exceptions` covers the TargetAlly player and
+TargetPet/TargetAlly owner rules. `tools/emu/player_cursor_exceptions.py` runs
+the native dead/loot, owner and party arms over 40 cases and catches three
+mutations.
+
+The native send is `FUN_00461700` -> `FUN_00481030` -> `FUN_00480b40` ->
+`FUN_004786a0`: `FUN_00461700` takes the target's +0 as its type and +0xc as
+its id, and `FUN_004786a0` writes the type at packet +1 (after 0x06 or 0x0d)
+and the id at +5, so a player target goes as type 0, a monster as 1.
+`ClientSession::send` resolves `UseSkill::unit_type` 0 against `View::others`
+and passes it to `NetGame::skill_on`.
+
+**The finder's walk order (`FUN_0065ac70`).** `tools/emu/search_walk_near.py` runs
+`FUN_00467490` natively on the 5 x 5 room level of `search_walk.py` with the
+local player near the room edges and units on both sides: the finder takes
+the near list of the player's room (`FUN_0065a6b0` picks the room alone when
+the square of 9 lies inside it, which gives the same units), each room's units
+from its list head, and the first of equally near units wins. 6000 cases, 0
+differ against a model of it; the view-order and tie-order mutants are caught.
+`rules::search_enemy_near_walk` (`search_walk.hpp`, fixture
+`search_walk_near_cases.inc`, 3000; `gen 20000 3`: 9407 picks, no difference;
+`test_search_walk_near`, which counts the cases the view order gets wrong) is
+`ClientSession::near_pick`'s call; a unit outside the near rooms stays only as
+the click's target. Not covered: the near list's order on a real level, and the
+items' places in their room's list.
+
+**Pets in both searches.** A merc or a summon is a monster on the client's
+owner list (`FUN_00479150`, ECX its id: the owner's id, or -1). `FUN_00465c60`
+with one: in town (`0x465d0c`) a pet is refused unless `FUN_00464ec0` passes
+(a TargetPet hand, the pet the local player's); elsewhere (`0x465d82`) the owner
+stands in for the pet, so the player's own is refused (same type and id,
+`0x465dc4`) and another player's goes to `FUN_004dc440(local, owner, 8)`, the
+hostile flag (`0x465df8`), never the monster arm. `tools/emu/pet_interact.py`
+runs it natively on 24 cases (town or not, ours / another's / no owner,
+hostile, TargetPet) against `client::pet_interact` and catches two mutants. d2d:
+`client::near_pets` gives both searches the View's merc and summons and the
+party's (`View::Pet::owner`, `::type`), a joined game's monsters with an owner
+go the same way, and `client::pet_hit` adds `FUN_00464ec0` / `FUN_00464f70`.
+
+**The units' order in the client's room lists** (both searches' walk). A unit
+heads its room's list when it arrives (the packets: a room coming into play
+newest first from the server's list, so oldest first on the client) and when
+the client moves it into another room: `FUN_00465aa0`'s single-player sync
+(`FUN_00465070` over the players' table 0x7a5e70, then the monsters'
+0x7a6070, each `FUN_00463c90`: buckets 0..0x7f, each chain highest id first)
+gives a unit whose subtile changed the server's path (`FUN_00650c20` ->
+`FUN_00650aa0` -> `FUN_0064fb90` -> `FUN_0064fad0`, which unlinks it
+(`FUN_0064c370`) and links it at the new room's head when the subtile left the
+room). d2d: `client::UnitFiling` (session/unit_filing.hpp, `test_unit_filing`),
+stepped each frame beside `GroundArrival`.
+
+Not traced: the click flag 2, `FUN_004c51e0`, the complete
+pixel/box arms of `FUN_00466870` for a player (the search passes hit-test
+argument zero).
 
 ## The label helpers of `FUN_00454f30`
 
@@ -433,9 +901,9 @@ local player's mercenary:
    the table at 0x7a5e70 + 0x200 per type, slot id & 0x7f); none: nothing.
 5. Position (0x70f854 / 0x70f858): screen x / y less the view's
    (`FUN_00620650` / `FUN_006206b0` less `FUN_0045afc0` / `FUN_0045afd0`),
-   or with the automap on (`FUN_004f51d0`) the map point of its precise
-   position (`FUN_004f6760`; nothing when `FUN_004f66e0` says it is off the
-   map), y + 0x10, x ∓ a quarter of the screen width (0x71146c) for scroll
+   or with perspective on (`FUN_004f51d0`, video-drivers.md) the projected
+   point of its precise position (`FUN_004f6760`; nothing when
+   `FUN_004f66e0` returns 0, not read), y + 0x10, x ∓ a quarter of the screen width (0x71146c) for scroll
    modes 1 / 2. The same code as `FUN_00454f30`'s.
 6. `FUN_00452be0(1)`: the name and life bar are kept (0x7a2c80, 0x7a2d20..)
    for a later draw, not set as the hover text.
@@ -447,7 +915,7 @@ cursor's unit. Who draws the kept text was not read. d2d: not ported.
 
 Not a label either (neighbour address). `FUN_00453100()` is the last
 call of the frame's `FUN_00456ee0` but one (0x4572ce, unconditional).
-Read from the disassembly against `apps/d2d/town/view.cpp:292`, no
+Read from the disassembly against `apps/d2d/session/view.cpp:292`, no
 oracle run:
 
 1. No local player (`FUN_00463dd0`): nothing. Not dead (`FUN_00464820`:
@@ -479,7 +947,7 @@ ids and their conditions, the colour (red) and font match line for line.
 Differences, none of which d2d shows: the
 game's "dead" test also takes +0xc4 bit 16 and a monster's modes
 (d2d: `pmode == kModeDD` only; d2d plays its death animation as mode 0
-while `pmode` is DD, `town/draw.cpp:229`, so the screen shows during
+while `pmode` is DD, `session/draw.cpp:229`, so the screen shows during
 the animation as in the game, but when `pmode` becomes DD was not
 checked); d2d keeps the images for ENG only (`load.cpp:210`); and it has
 no 0x7a2890 (who reads it was not traced). The `ghost` / `all_dead`
@@ -528,6 +996,6 @@ counter n that runs on through all four runs (starting 0, `++n` before use):
 | corners | 0, 1, 8, 9 | (x0, y0 + 12), (R − 12, y0 + 12), (x0, B + 1), (R − 12, B + 1) |
 
 d2d reads the same, cited from the decompile, no oracle run:
-`apps/d2d/controls.cpp` (the `box` lambda at line 434) has the same runs,
+`apps/d2d/panels/controls.cpp` (the `box` lambda at line 434) has the same runs,
 steps, limits, frame formulas and corners (the draw call is the cel getter,
 and the frame choice is plain arithmetic).

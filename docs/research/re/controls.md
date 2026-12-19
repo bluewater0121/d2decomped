@@ -2,9 +2,9 @@
 
 The key config (`.\UI\CmdTbl.cpp`, 0x469000..0x46ad00) and its screen,
 Configure Controls (UI 0xb, 0x4a43e0..0x4a6800), which the game menu's
-Options → CfgOptions (`0x47f400`) opens. d2d: `apps/d2d/keyconfig.hpp`
+Options → CfgOptions (`0x47f400`) opens. d2d: `apps/d2d/input/keyconfig.hpp`
 (the table, its rules, the files), `apps/d2d/controls.{hpp,cpp}` (the
-screen), wired in `town/`. d2d's two extra rows for the left and right
+screen), wired in `session/`. d2d's two extra rows for the left and right
 buttons' functions are deviations.md improvement 15 (`click_keys`). Checked against game.exe's own code:
 `tools/emu/keys.py` against `tests/test_keyconfig --dump`. Every
 assignment from the defaults (57 functions × 2 slots × keys 0..0x104)
@@ -32,9 +32,47 @@ a release handler. 0x38 is Esc (the game menu). It isn't on the screen
 and can't be assigned. `keyconfig.hpp`'s `Action` names them all.
 
 The defaults are the static table at `0x712220` (`keys::defaults()`,
-byte for byte). `FUN_004698d0` tries `DATA\LOCAL\CMD\<lang>\default.key`
-from the MPQs first, but 1.14d's is version 0x24 / size 0x466 and the
-header check (`WS`, 0x25, 0x47a) refuses it.
+byte for byte). `FUN_004698d0(1)` tries `DATA\LOCAL\CMD\<lang>\default.key`
+from the MPQs first through two gates, each on its own dead end (neither
+falls to the other): it must read back exactly 0x47a bytes (1.14d's copy
+is only 0x466, read with `mpq-cat`, so this gate alone already refuses
+it without reaching the header), and whatever it does read must start
+`WS`, version 0x25, size 0x47a (the real file's own header gives version
+0x24 and size 0x466 instead, so even a copy padded out to 0x47a bytes
+would fail here too). Only past both does it copy the remaining 0x474
+bytes over the table. Short of 0x47a bytes, or no MPQ copy at all, it instead tries
+`<save dir>\default.key` (same two gates). Run for real —
+`tools/emu/controls_default_key.py`, which uses the reference install's
+own MPQ copy as one of its cases — confirms both gates refuse that file,
+and that a correct one of either kind replaces the table.
+
+## Installing the callback slots (`FUN_004694a0`)
+
+After the table changes, the eight control callback slots are reset and
+reinstalled from it: `DAT_007a6b10`/`DAT_007a740c` (key `0x100`),
+`DAT_007a7414`/`DAT_007a6b14` (`0x101`), `DAT_007a7410`/`DAT_007a6f8c`
+(`0x102`) take the press and release fields of the function's handler
+triple, and `DAT_007a7404`/`DAT_007a7408` (`0x103`/`0x104`, the sign
+callbacks of [sign-callback-dispatch.md](sign-callback-dispatch.md))
+take the press field when the triple's release field is null — a set
+release field resets that record's key to `0xffff` instead. Records with
+a key of `0xdf` or less, a function index of `0x39` or more (signed) or
+a key past `0x104` are left alone. The walk covers the 114 records at
+`0x7a6f90` and makes no calls.
+
+Oracle: `tools/emu/keyconfig_install_callbacks.py` (model of
+`FUN_004694a0`). Each case writes a handler-region mirror around
+`0x712698`, the 114-record key table (a no-zero pattern with the case's
+records over it) and distinct decoys for the eight slots; the
+observables are the eight slot values and the key table image after the
+call. 17 fixed cases take the three pair keys, both sign keys with a
+null and a set release field, the `0x39` bound, a negative index, the
+114th record, an empty table, two records on one key and the out-of-range
+keys; 15 planted model faults, caught at `--count 60` and `--count 1`.
+Run `cd tools/emu && .venv/bin/python keyconfig_install_callbacks.py --exe
+<game.exe> --mutation-check`: `ok: 60 cases for FUN_004694a0
+keyconfig_install_callbacks` with 15 `caught` lines and `mutants ok`; the same
+15 at `--count 1` (`ok: 17 cases`). Trace 2026-12-16.
 
 ## Files
 
@@ -159,6 +197,12 @@ A local game pauses while UI 0xb is up (menu.md).
     nothing, since d2d's mini map box never moves;
   - Run (`0x469000` / release `0x4691c0`): runs while held, back to a
     walk on release unless the toggle runs (C→S 0x53 / 0x54).
+  - Toggle Run (`0x469060`): flips the run toggle (`0x7a0660`,
+    `FUN_0044be80` / `FUN_0044be90`); Run's held key sets its own flag
+    (`0x7a065c`). A game's end writes the toggle to the registry's
+    "Always Run" (`FUN_0047e750`, from `FUN_00453de0`) and the next
+    game's start reads it back, 0 when there's none (`FUN_0047e720`, from
+    `FUN_00453d90`). d2d keeps it in d2d.cfg's `always_run`.
   - Stand Still (`0x469080`): a flag (`0x7a0664`). While it's held, a
     click on the ground uses the left skill there and doesn't step.
   - Clear Screen (`FUN_0044c6b0`): every closable panel and the automap
@@ -176,7 +220,8 @@ A local game pauses while UI 0xb is up (menu.md).
     client plays the class's voice (`FUN_004cb9c0`): the class sound
     table at `0x72a008`, +0x20 (amazon_chat_a_1, 2937), `- 0x32 +
     phrase * 2`, one of its group's two takes. English shows no text
-    (`FUN_004a0200` only does for languages 6, 7 and 9).
+    (`FUN_004a0200` only does for languages 6, 7 and 9; language.md
+    "Voice subtitles").
 - Default is the static table. game.exe's is whatever `0x712220`
   holds, which the save dir's default.key overwrites when a character's
   own file was refused (`FUN_004698d0(1)`).

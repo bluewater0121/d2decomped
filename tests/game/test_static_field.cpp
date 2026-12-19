@@ -12,6 +12,8 @@
 //   inner  the arithmetic alone (static_field_fine + resisted_fine, or `skip`).
 
 #include <ai.hpp>
+#include <ai/units.hpp>
+#include <case_input.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
 #include <combat.hpp>
@@ -19,6 +21,7 @@
 #include <fight.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <level.hpp>
 #include <level_ids.hpp>
 #include <rules.hpp>
 #include <skills.hpp>
@@ -49,9 +52,11 @@ int main(int argc, char** argv) try {
     const char* patch = std::getenv("D2_PATCH_INSTALLER");
 
     auto data = load_game_data(data_dir, patch ? fs::path(patch) : fs::path{}, 0x1234);
-    assert(data && data->town.id == 1 && !data->town.walk.empty());
+    if (!data || !data->patched) { std::printf("SKIP: the oracle is 1.14d's game.exe: set D2_PATCH_INSTALLER\n"); return D2D_TEST_SKIPPED; }
+    assert(data->town.id == 1 && !data->town.walk.empty());
 
-    std::uint32_t state = std::uint32_t(std::atoi(argv[2]));
+    std::uint32_t state = d2d::test::arg_in<std::uint32_t>(argv[2]);
+    const int cases = d2d::test::arg_in(argv[3], 0, d2d::test::kMaxCases);
     if (state == 0) state = 1;
     const auto next = [&state] { state ^= state << 13; state ^= state >> 17; state ^= state << 5; return state; };
     d2d::rules::Rng rng{ 3 };
@@ -138,7 +143,7 @@ int main(int argc, char** argv) try {
         for (const int res : { -150, -100, -99, -50, -1, 0, 1, 33, 50, 99, 100, 101, 150 })
             for (int max_hp = 1; max_hp <= 6; ++max_hp)
                 for (int life = 1; life <= max_hp << 8; ++life) run("B" + std::to_string(id++), max_hp, life, res, 0, floor_pct, 25, 0);
-    for (int i = 0; i < std::atoi(argv[3]); ++i) {
+    for (int i = 0; i < cases; ++i) {
         const std::uint32_t wide = next(), which = next();
         const int max_hp = 1 + int(wide % (which % 4 == 0 ? 3000u : 300u));
         const int life = 1 + int(next() % std::uint32_t(max_hp << 8));

@@ -10,7 +10,7 @@ AI distance, melee), the AI control's +0x14 / +0x18 / +0x1c, MonStats aip1..8,
 Skill1..5, Velocity / Run, the unit seed, the frame. Every helper it calls is
 hooked at its entry: the acts (FUN_005ddf90 a mode, FUN_005de080 stand,
 FUN_005de0f0 wait, FUN_005de130 event, FUN_005dead0 skill, FUN_005de000 its
-sequence, FUN_005dec80 walk, FUN_005ded40 / FUN_005defb0 run, FUN_005def80 approach,
+sequence, FUN_005dec80 / FUN_005ded40 walk, FUN_005defb0 run, FUN_005def80 approach,
 FUN_005defe0 back off, FUN_005df7d0 circle, FUN_005de200 wander,
 FUN_005df530 about the target, FUN_005de190 pace), the effects (states,
 overlays, stats set, the leader's command) and the answers the scene gives
@@ -302,7 +302,7 @@ def install(e):
             return 1
         return go
     e.hook(0x5dec80, walk("walk"), 2)
-    e.hook(0x5ded40, walk("run"), 2)
+    e.hook(0x5ded40, walk("walk"), 2)                                  # FUN_005deb60 mode 2 (WL) after path type 13 (FUN_005a6260)
     e.hook(0x5def80, walk("approach"), 2)
     e.hook(0x5defb0, walk("run"), 2)                                   # a run of n subtiles (FUN_005deb60 mode 0xf)
     def away(e):
@@ -547,7 +547,12 @@ def install(e):
     e.hook(0x5fbdd0, baal_pick, 5)
     e.hook(0x5fc860, lambda e: out("clone") or 1, 2)                   # FUN_005fc860: a Vile Effigy (World's)
     e.hook(0x6416d0, lambda e: cur["s"]["dist"], 2)                    # FUN_006416d0: him to the target
-    e.hook(0x54dc40, lambda e: 1, 4)                                   # a free spot there (ponytail: d2d's nearest_free)
+    def room_spot(e):                                                  # FUN_0054dc40(ECX game, EDX room; unit, class, &x, &y, flag): a spot in the room
+        spot = cur["s"]["free"][1]                                      # Baal's teleport rides in free spot 1 (ThinkIn::room_spot)
+        if not spot: return 0
+        e.w32(e.arg(2), spot[0] & MASK); e.w32(e.arg(3), spot[1] & MASK)
+        return 1
+    e.hook(0x54dc40, room_spot, 5)
     e.hook(0x647280, lambda e: 0, 6)
     def word(e):                                                       # FUN_0058eef0(ECX unit, EDX kind; 0): his kept point
         spot = cur.get("word") if diablo() else None
@@ -708,7 +713,7 @@ def outcome(s, out):
         elif k == "away":
             asks.append((item[2], item[4]))
             if item[4]: to("none")
-            elif not item[3] and s["ai"] in ("Terror", "Vampire"): to("idle", s["aidel"])   # flags 0: FUN_005a73e0's think aidel on
+            elif not item[3] and s["ai"] in ("Terror", "Vampire", "Arach"): to("idle", s["aidel"])   # flags 0: FUN_005a73e0's think aidel on
         elif k == "circle":
             if s["ai"] in ACT3_AIS or s["ai"] == "BloodRaven": asks.append((item[2], item[5]))
             to("circle", item[2], item[4], item[3], item[1])
@@ -787,7 +792,7 @@ def dump_case(s, act, pace, effects, asks, ctrl, seed):
     if s["ai"] in LATE_AIS: nums += [s["trap_kind"]]
     nums += list(s["seed"])
     kinds = {"state": 0, "overlay": 1, "stat": 2, "rally": 3, "command_done": 4, "summoner_open": 5, "aura": 6, "land": 7, "takeoff": 8,
-             "toggle": 9, "unset": 10, "set_word": 11, "bless": 12, "greet": 13, "mark": 14, "mount": 15, "retarget": 16, "clone": 17}
+             "toggle": 9, "unset": 10, "set_word": 11, "bless": 12, "greet": 13, "mark": 14, "mount": 15, "retarget": 16, "clone": 17, "strike": 18}
     keep = lambda x: int(x[0] == "toggle" and s["ai"] == "SandMaggotOther")          # it puts the third word back after
     eff = [f"{kinds[x[0]]} {x[1] if len(x) > 1 else 0} {x[2] if len(x) > 2 else keep(x)}" for x in effects]
     tail = [ACTS.index(act[0])] + act[1:] + pace + ctrl[:3] + list(seed) + ctrl[3:4]   # the SandMaggot's command word after, last
@@ -803,7 +808,7 @@ def check(e, ai, cases, rng, dumped):
         act, pace, effects, asks = outcome(s, out)
         kinds[act[0]] = kinds.get(act[0], 0) + 1
         if dumped is not None:
-            key = (act[0], act[1] if act[0] == "skill" else 0, tuple(x[0] for x in out), len(asks))   # each skill slot its own
+            key = (act[0], act[1] if act[0] == "skill" else 0, act[4], int(act[2] != 0 and act[3] == 2), tuple(x[0] for x in out), len(asks))   # each skill slot, unit, and portal target its own
             rows = dumped.setdefault(ai, {})
             if len(rows) < 40 or key not in rows: rows.setdefault(key, []).append(dump_case(s, act, pace, effects, asks, ctrl, seed))
     print(f"{ai} ok: {cases} cases, {kinds}")

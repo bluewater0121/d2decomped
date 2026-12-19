@@ -73,7 +73,12 @@ by its own draw, so a cell's floors and walls come in apart:
   `FUN_00476000` sets it to `{-0x50, -0x50, W + 0x50, H - 0x2f}` (W, H:
   `0x71146c`, `0x711470`); the 3D modes (`FUN_004f51d0` != 0) take 0x2d
   more off the left and 0x1e off the top, 0x1e onto the right.
-- walls and lower walls (`FUN_004df1c0`, `FUN_004dedf0`): when the
+- walls and lower walls (`FUN_004df1c0`, `FUN_004dedf0`; `FUN_004df1c0` draws the
+  view's grid slots in memory order, row by row, each its walls chain (+0x14) then its
+  units chain (+0x18); `FUN_004dd7c0` puts a wall in its own cell's slot, its record's
+  px (`FUN_0066dde0`: `FUN_00643310` of (x, y + 1), y + 0x28) one row up, and a unit in
+  the slot of the cell it stands in; d2d: `world_view.cpp`'s wall pass,
+  `rules::wall_slot`, `test_automap_scroll`): when the
   driver's wall draw (`+0xa0`, DirectDraw / GDI `FUN_005130a0`) drew a
   block: a 32 px block whose top left is in x `[-0x20, W)`, y
   `(-0x21, H + 0x20)` (`0x7c9138`, `0x7c913c`: the draw buffer's W
@@ -145,7 +150,7 @@ layer's cel file, and adds a grid of cells to list 3:
 |---|---|---|---|---|---|
 | 0x28 Lut Gholein | 1 | 5 × 4 | 160, 100 | 0x35, -0x51 | 0 with file 1, else 20 |
 | 0x67 the Pandemonium Fortress | 2 | 2 × 2 | 136, 90 | -3, -0x32 | 0 |
-| 0x6d Harrogath | 3 | 2 × 2 | 180, 170 | -0x14, -0x9b | 0 |
+| 0x6d Harrogath | 3 | 3 × 2 | 180, 170 | -0x14, -0x9b | 0 |
 
 - The middle goes to client px (`FUN_00643310`: (x − y)·80,
   (x + y)·80 >> 1) and over 10.
@@ -270,9 +275,10 @@ the three pushed arguments for the draw `FUN_00502320`, `ret 0xc`) less 0x10;
 `FUN_0045a190` draws nothing for difficulty 0 and for 1 / 2 formats 0x1057
 with 0x1423 / 0x1422 (`FUN_00526800` its lengths, 299 or more is the assert
 at 0xb2a). The string table, the difficulty read and the two text calls are
-stubbed; d2d's lines (`town/view.cpp`) agree. `FUN_0045a050` (the level
-name) and `FUN_0045a120` (the host's IP) are not traced beyond the callees
-above.
+stubbed; d2d's lines (`session/view.cpp`) agree. `tools/emu/automap_hud_helpers.py
+--exe /path/to/Game.exe --mutation-check` checks `FUN_0044b7c0`, `FUN_0044b7f0`,
+`FUN_00453e70`, `FUN_00459150`, `FUN_0045a050` and `FUN_0045a120` on synthetic
+state with callees hooked (20 cases, 14 mutations; no d2d parity claim).
 
 ## Saved maps (`Name.map`, `Name.ma0`..`ma3`)
 
@@ -370,6 +376,9 @@ dropped, otherwise the cel decides.
 
 **Reading** (`FUN_00458750`):
 - head short: nothing. Otherwise from head[layer] along `next`:
+  - each 32-byte record header is zeroed, then read as eight unchecked
+    4-byte words; EOF leaves any missing trailing words zero, so a header
+    cut after `cel_file` still applies that value and ends at its zero `next`;
   - a record of another layer cuts the chain (`FUN_004586e0`: the previous
     record's next, or head[layer], set to 0) and stops;
   - list 2 is read only if the record's object seed is the game's (game
@@ -414,7 +423,9 @@ dropped, otherwise the cel decides.
   `camp_rooms` lays the camp beside the Blood Moor). Each tile is picked
   from the preset's Dt1Mask files (`GameData::prest_automap_dt1s`, the
   level's LvlTypes row, loaded with the act's tables) by `pick_tile`, as
-  `FUN_0066d820`, and the automap reads the picked tile's header. In
+  `FUN_0066d820`, on the room's DRLG seed (`generate_preset`, as the camp
+  draws: `test_preset_room_seeds`), and the automap reads the picked
+  tile's header. In
   1.14d every floor and wall word of the camp has a tile of its own, so
   none falls back to (10, 0, 0) (`test_preset_room_picks`).
   `automap_whole` brings the Rogue Encampment and the Kurast Docks in
@@ -444,7 +455,7 @@ dropped, otherwise the cel decides.
     within an octagon of 150 round the centre draw mode 2 / 1 / 0 (from
     100 / 50 in). Everything is mode 1. Auto is 2 in town (mini: 1).
     Mini takes Centre as Everything.
-  - Marks (`Town::automap_frame`) as the table above: the player's
+  - Marks (`ClientSession::automap_frame`) as the table above: the player's
     corpses, our merc and pets (PetType automap), interacting NPCs with
     their names in gold (Names on), town portals and red ones, the other
     players. Party names (Names and Party on) are in font6, centred, 10
@@ -474,7 +485,7 @@ dropped, otherwise the cel decides.
   - The top right's lines (above), but the game name / password and the
     game type 6 / 8 line.
 - The town miniatures: `rules::automap_miniature` (test_automap_miniature)
-  and `automap_town` (panels.cpp). Each frame (`Town::automap_frame`), a
+  and `automap_town` (panels.cpp). Each frame (`ClientSession::automap_frame`), a
   town on the current layer adds its grid to list 3 once its level is
   built, as game.exe adds it when the level comes up. Lut Gholein's
   preset file is `drlg::lut_gholein_file`. The layer's cel file goes

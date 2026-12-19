@@ -6,21 +6,28 @@
 // beside them (Baal's tentacles).
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
 #include <combat.hpp>
 #include <d2s_items.hpp>
+#include <ds1.hpp>
 #include <fight.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <item_price.hpp>
+#include <level.hpp>
 #include <level_ids.hpp>
+#include <missile_flight.hpp>
 #include <missiles.hpp>
 #include <monster_ids.hpp>
 #include <monsters.hpp>
 #include <protocol.hpp>
 #include <rules.hpp>
 #include <skills.hpp>
+#include <spawning.hpp>
 #include <uniques.hpp>
+#include <wear.hpp>
 #include <world.hpp>
 
 #include <algorithm>
@@ -66,16 +73,26 @@ int main() try {
         d2d::rules::Rng breath_rng{ 5 };
         Level here{};
         here.id = d2d::rules::level_ids::kBloodMoor;
+        here.ds1 = d2d::ds1::Map(16, 16, 1, 1);
+        here.walk.assign(80 * 80, 0);
         std::vector<Monster> pack{ make_monster(*data, int(shaman_row->second), 10.f, 10.f, breath_rng, 0) };
         pack[0].breath = breath->second; pack[0].breath_until = 4000; pack[0].breath_next = 0;
         std::array<Foe, 1> foes{};
-        foes[0].x = 12.f; foes[0].y = 10.f;
+        foes[0].x = 12.f; foes[0].y = 10.f; foes[0].id = 1;
+        pack[0].chase = foes[0].id;                    // its target (FUN_0056d2c0's point): the breath aims there
         const Crowd crowd;
         std::vector<Missile> missiles;
         monster_update(*data, here, pack[0], foes, breath_rng, 40, 0.04f, crowd, missiles, pack);
         assert(missiles.size() == 1 && missiles[0].info->param2 == 7 && missiles[0].info->range == 30);
         assert(missiles[0].dies - 40 == std::uint32_t(7 - 1 + lvl) * 40);
         std::printf("OK: a breath's flame lasts Param2 + lvl - 1 frames\n");
+        // No target and no route planned: FUN_0056d2c0 finds no point, no flame, the breath ends.
+        std::vector<Monster> lost{ make_monster(*data, int(shaman_row->second), 10.f, 10.f, breath_rng, 0) };
+        lost[0].breath = breath->second; lost[0].breath_until = 4000; lost[0].breath_next = 0;
+        std::vector<Missile> none;
+        monster_update(*data, here, lost[0], foes, breath_rng, 40, 0.04f, crowd, none, lost);
+        assert(none.empty() && lost[0].breath < 0);
+        std::printf("OK: a breath with no point ends\n");
     }
 
     {
@@ -87,6 +104,8 @@ int main() try {
         d2d::rules::Rng bolt_rng{ 9 };
         Level here{};
         here.id = d2d::rules::level_ids::kBloodMoor;
+        here.ds1 = d2d::ds1::Map(16, 16, 1, 1);
+        here.walk.assign(80 * 80, 0);
         std::vector<Monster> pack{ make_monster(*data, int(mephisto_row->second), 10.f, 10.f, bolt_rng, 0) };
         pack[0].skill = bolt_skill->second;
         set_mode(*data, pack[0], "A2", 0);                           // its Sk2mode
@@ -98,7 +117,7 @@ int main() try {
             monster_update(*data, here, pack[0], foes, bolt_rng, frame * 40, 0.04f, crowd, missiles, pack);
         assert(!missiles.empty());
         for (std::size_t k = 0; k < missiles.size(); ++k)
-            assert(missiles[k].bolt == int(k) && missiles[k].to && std::abs(missiles[k].to->first - foes[0].x) < 0.01f && std::abs(missiles[k].to->second - foes[0].y) < 0.01f);
+            assert(missiles[k].bolt == int(k) && missiles[k].aim_at && std::abs(missiles[k].aim_at->first - foes[0].x) < 0.01f && std::abs(missiles[k].aim_at->second - foes[0].y) < 0.01f);
         std::printf("OK: a monster's charged bolts wander by their index\n");
     }
 
@@ -175,6 +194,8 @@ int main() try {
         d2d::rules::Rng raise_rng{ 3 };
         Level here{};
         here.id = d2d::rules::level_ids::kBloodMoor;
+        here.ds1 = d2d::ds1::Map(16, 16, 1, 1);
+        here.walk.assign(80 * 80, 0);
         std::vector<Monster> pack{ make_monster(*data, int(shaman_row->second), 10.f, 10.f, raise_rng, 0),
                                    make_monster(*data, int(fallen_row->second), 11.f, 10.f, raise_rng, 0) };
         pack[1].hit_points = 0;
@@ -208,67 +229,95 @@ int main() try {
     world.enter(character);
     for (std::uint32_t tick = 1; tick <= 25; ++tick) world.tick({}, tick * kTickMs, (tick - 1) * kTickMs);
 
-    // A monster's Hydra (FUN_005ca910 -> FUN_0056d940 -> FUN_005b2f20, radius -1): three heads on
-    // the target's subtile; hydra1 is SizeX 0, so none blocks another.
+    // A monster's Hydra (FUN_005ca910, the player's: rules::hydra): none when the target's room is a
+    // town's; else head k of hydra1 + k at the target plus (-1, -1), (0, 0), (1, -1), each through
+    // FUN_0056d940 at radius -1, then 4 (hydra1..3 are SizeX 0, so none blocks another).
     {
         Spawning::LevelState camp;
         bool kept = false;
         for (int tries = 0; tries < 200 && !(kept = keep_camp_seeds(*data, data->town, camp)); ++tries) std::this_thread::sleep_for(std::chrono::milliseconds(10));
         assert(kept);
-        camp.up.assign(camp.room_seeds.size(), true);
+        camp.rooms_up.assign(camp.room_seeds.size(), true);
         const auto council_row = data->monsters.by_id.find("councilmember1");
         const auto hydra_skill = data->skills.by_name.find("Hydra");
-        assert(council_row != data->monsters.by_id.end() && hydra_skill != data->skills.by_name.end());
-        const float foe_x = world.actor->player.x, foe_y = world.actor->player.y;
-        d2d::rules::Rng hydra_rng{ 11 };
-        std::vector<Monster> pack{ make_monster(*data, int(council_row->second), foe_x - 2, foe_y, hydra_rng, 0) };
-        pack[0].skill = hydra_skill->second;
-        set_mode(*data, pack[0], "S1", 0);                                // its Sk1mode
-        std::array<Foe, 1> foes{};
-        foes[0].x = foe_x; foes[0].y = foe_y;
+        const auto hydra1 = data->monsters.by_id.find("hydra1");
+        assert(council_row != data->monsters.by_id.end() && hydra_skill != data->skills.by_name.end() && hydra1 != data->monsters.by_id.end());
+        const auto cast_hydra = [&](const Level& where, Spawning::LevelState& rooms, float foe_x, float foe_y) {
+            d2d::rules::Rng hydra_rng{ 11 };
+            std::vector<Monster> pack{ make_monster(*data, int(council_row->second), foe_x - 2, foe_y, hydra_rng, 0) };
+            pack[0].skill = hydra_skill->second;
+            set_mode(*data, pack[0], "S1", 0);                            // its Sk1mode
+            std::array<Foe, 1> foes{};
+            foes[0].x = foe_x; foes[0].y = foe_y;
+            const Crowd crowd;
+            std::vector<Missile> missiles;
+            std::vector<Monster> born;
+            for (std::uint32_t frame = 1; frame <= 100 && born.empty(); ++frame)
+                monster_update(*data, where, pack[0], foes, hydra_rng, frame * 40, 0.04f, crowd, missiles, pack, &born, nullptr, nullptr, &rooms);
+            return born;
+        };
+        assert(cast_hydra(data->town, camp, world.actor->player.x, world.actor->player.y).empty());
+        std::printf("OK: a monster's Hydra makes no head in a town\n");
+
+        const auto* plains = data->level(d2d::rules::level_ids::kBloodMoor);
+        assert(plains && !plains->rooms.empty());
+        Spawning::LevelState plains_rooms;
+        plains_rooms.rooms_up.assign(plains->rooms.size(), true);
+        for (std::size_t room = 0; room < plains->rooms.size(); ++room) plains_rooms.room_seeds.push_back(d2d::rules::Rng{ std::uint32_t(room + 1) });
+        const auto& centre_room = plains->rooms[plains->rooms.size() / 2];
+        const auto [foe_x, foe_y] = plains->nearest_free(float(centre_room.x) + float(centre_room.width) / 2, float(centre_room.y) + float(centre_room.height) / 2);
+        const auto heads = cast_hydra(*plains, plains_rooms, foe_x, foe_y);
+        const auto subtile = [](float cells) { return int(std::floor(cells * 5)); };
+        constexpr std::array<std::pair<int, int>, 3> kOff{ { { -1, -1 }, { 0, 0 }, { 1, -1 } } };   // 0x6e312c / 0x6e3120
+        assert(heads.size() == 3);
+        for (std::size_t head = 0; head < heads.size(); ++head) {
+            assert(heads[head].type == int(hydra1->second) + int(head));
+            const int spot_x = subtile(foe_x) + kOff[head].first, spot_y = subtile(foe_y) + kOff[head].second;
+            assert(std::abs(subtile(heads[head].unit.x) - spot_x) <= 4 && std::abs(subtile(heads[head].unit.y) - spot_y) <= 4);
+        }
+        std::printf("OK: a monster's Hydra: hydra1, hydra2, hydra3 round the target, as the player's\n");
         const Crowd crowd;
         std::vector<Missile> missiles;
         std::vector<Monster> born;
-        for (std::uint32_t frame = 1; frame <= 100 && born.empty(); ++frame)
-            monster_update(*data, data->town, pack[0], foes, hydra_rng, frame * 40, 0.04f, crowd, missiles, pack, &born, nullptr, nullptr, &camp);
-        const auto subtile = [](float cells) { return int(std::floor(cells * 5)); };
-        assert(born.size() == 3);
-        assert(std::ranges::all_of(born, [&](const Monster& head) { return subtile(head.unit.x) == subtile(foe_x) && subtile(head.unit.y) == subtile(foe_y); }));
-        std::printf("OK: a monster's three hydras stand on the target's subtile\n");
 
         // Teleportation (mod 26, FUN_005b11f0, the driver's step 3): under 30 % life it casts
-        // MonTeleport (S1) at a spot FUN_0054dc40 found in its room, and lands there (FUN_005ccc80).
+        // MonTeleport (S1) at a spot FUN_0054dc40 found in its room, and lands there (FUN_005ccc80) on S1's
+        // event frame. A zombie's ZMS1HTH has none (tools/emu/mode_no_marker.py): it casts and never lands;
+        // a Sand Raider's SRS1HTH has one.
         // The Blood Moor with every room up (monsters take no target in town).
         const auto* moor = data->level(d2d::rules::level_ids::kBloodMoor);
         assert(moor && !moor->rooms.empty());
         Spawning::LevelState moor_rooms;
-        moor_rooms.up.assign(moor->rooms.size(), true);
+        moor_rooms.rooms_up.assign(moor->rooms.size(), true);
         for (std::size_t room = 0; room < moor->rooms.size(); ++room) moor_rooms.room_seeds.push_back(d2d::rules::Rng{ std::uint32_t(room + 1) });
         const auto& middle = moor->rooms[moor->rooms.size() / 2];
         const auto [zombie_x, zombie_y] = moor->nearest_free(float(middle.x) + float(middle.width) / 2, float(middle.y) + float(middle.height) / 2);
-        const auto zombie_row = data->monsters.by_id.find("zombie1");
-        assert(zombie_row != data->monsters.by_id.end());
         std::array<Foe, 1> near_foe{};
         near_foe[0].x = zombie_x + 3; near_foe[0].y = zombie_y;
-        bool cast = false, landed = false;
-        for (std::uint32_t seed = 1; seed <= 40 && !landed; ++seed) {
-            d2d::rules::Rng zombie_rng{ seed };
-            std::vector<Monster> zombies{ make_monster(*data, int(zombie_row->second), zombie_x, zombie_y, zombie_rng, 0) };
-            auto& zombie = zombies[0];
-            zombie.boss = d2d::rules::Boss::unique;
-            zombie.mods = { d2d::rules::umod::teleport };
-            zombie.seed = d2d::rules::Rng{ seed * 7 };
-            zombie.hit_points = std::max(zombie.stats.hit_points / 5, 1);
-            for (std::uint32_t frame = 1; frame <= 400 && !landed; ++frame) {
-                monster_update(*data, *moor, zombie, near_foe, zombie_rng, frame * 40, 0.04f, crowd, missiles, zombies, &born, nullptr, nullptr, &moor_rooms);
-                if (zombie.at_point && zombie.skill == data->skills.by_name.at("MonTeleport")) {
-                    cast = true;
-                    landed = std::abs(zombie.unit.x - (float(zombie.skill_x) + 0.5f) / 5) < 0.01f && std::abs(zombie.unit.y - (float(zombie.skill_y) + 0.5f) / 5) < 0.01f;
+        for (const auto& [row_id, lands] : { std::pair{ "zombie1", false }, std::pair{ "sandraider1", true } }) {
+            const auto zombie_row = data->monsters.by_id.find(row_id);
+            assert(zombie_row != data->monsters.by_id.end());
+            bool cast = false, landed = false;
+            for (std::uint32_t seed = 1; seed <= 40 && !landed; ++seed) {
+                d2d::rules::Rng zombie_rng{ seed };
+                std::vector<Monster> zombies{ make_monster(*data, int(zombie_row->second), zombie_x, zombie_y, zombie_rng, 0) };
+                auto& zombie = zombies[0];
+                zombie.boss = d2d::rules::Boss::unique;
+                zombie.mods = { d2d::rules::umod::teleport };
+                zombie.seed = d2d::rules::Rng{ seed * 7 };
+                zombie.hit_points = std::max(zombie.stats.hit_points / 5, 1);
+                for (std::uint32_t frame = 1; frame <= 400 && !landed; ++frame) {
+                    monster_update(*data, *moor, zombie, near_foe, zombie_rng, frame * 40, 0.04f, crowd, missiles, zombies, &born, nullptr, nullptr, &moor_rooms);
+                    if (zombie.at_point && zombie.skill == data->skills.by_name.at("MonTeleport")) {
+                        cast = true;
+                        landed = std::abs(zombie.unit.x - (float(zombie.skill_x) + 0.5f) / 5) < 0.01f && std::abs(zombie.unit.y - (float(zombie.skill_y) + 0.5f) / 5) < 0.01f;
+                    }
                 }
             }
+            std::printf("%s: MonTeleport cast %d, landed %d\n", row_id, int(cast), int(landed));
+            assert(cast && landed == lands);
         }
-        assert(cast && landed);
-        std::printf("OK: a teleporting unique casts MonTeleport at its room's spot and lands there\n");
+        std::printf("OK: a teleporting unique casts MonTeleport at its room's spot; it lands there on S1's event frame alone\n");
     }
 
     // A chill (FUN_0057af80) rolls state 107 (shatter) on the monster's own seed: under 20 of
@@ -378,8 +427,13 @@ int main() try {
         assert(world.fight.pending.size() == 64);
         for (std::size_t way = 0; way < 64; ++way) {
             const auto [aim_x, aim_y] = d2d::rules::kNovaRing[way];
-            const auto& shot = world.fight.pending[way];
+            auto& shot = world.fight.pending[way];
             assert(std::abs(shot.velocity_x * float(aim_y) - shot.velocity_y * float(aim_x)) < 1e-4f && shot.velocity_x * float(aim_x) + shot.velocity_y * float(aim_y) > 0);
+            const int from_x = world.level->world_x * 5 + int(std::floor(shot.x * 5));
+            const int from_y = world.level->world_y * 5 + int(std::floor(shot.y * 5));
+            const auto expected = d2d::rules::MissileFlight::launch(from_x, from_y, from_x + aim_x, from_y + aim_y, 0, 0, 0);
+            missile_fly(*world.level, shot, [](float, float) { return std::vector<std::array<int, 4>>{}; });
+            assert(shot.flight.aim_x == expected.aim_x && shot.flight.aim_y == expected.aim_y);
         }
         world.fight.pending.clear();
         std::printf("OK: Nova aims at game.exe's ring\n");
@@ -398,15 +452,69 @@ int main() try {
             world.fight.out_of_ammo(items.size() - 2);
             assert(std::ranges::count_if(items, [](const d2d::d2s::Item& item) { return item.code == "tkf" && item.location == d2d::d2s::item_location::kEquipped; }) == (dex >= 21 ? 1 : 0));
         }
-        // An empty quiver in hand: the shot is refused and the inventory's quiver swapped in (FUN_005da8b0 -> FUN_00580310).
+        // An item on the cursor: FUN_00560cd0 refuses (FUN_0063c1e0), the spent stack stays in its slot
+        // and the reload finds it full (0x5801a3).
+        items = kept_items; dexterity = 21;
+        std::erase_if(items, [](const d2d::d2s::Item& item) { return item.location == d2d::d2s::item_location::kEquipped && item.slot == d2d::d2s::body_location::kRightArm; });
+        items.push_back({ .code = "tkf", .location = d2d::d2s::item_location::kEquipped, .slot = d2d::d2s::body_location::kRightArm, .identified = true, .quantity = 1 });
+        items.push_back({ .code = "tkf", .location = d2d::d2s::item_location::kStored, .panel = d2d::d2s::item_panel::kInventory, .identified = true, .quantity = 9 });
+        world.actor->held = d2d::d2s::Item{ .code = "hp1", .identified = true };
+        world.fight.out_of_ammo(items.size() - 2);
+        assert(std::ranges::count_if(items, [](const d2d::d2s::Item& item) {
+                   return item.code == "tkf" && item.location == d2d::d2s::item_location::kEquipped && item.slot == d2d::d2s::body_location::kRightArm && item.quantity == 0; }) == 1);
+        assert(std::ranges::count_if(items, [](const d2d::d2s::Item& item) { return item.code == "tkf" && item.location == d2d::d2s::item_location::kStored && item.quantity == 9; }) == 1);
+        world.actor->held.reset();
+        // ReEquip (0x5801bb -> FUN_0057ff70): knives put on over a wielded short sword keep it (ToBody's
+        // swap, FUN_00560f00 -> FUN_006233a0); the last one thrown and none in the pack, the sword, put
+        // in the pack, goes back on (FUN_0055d710 mode 0, FUN_00562a30) and the kept id is cleared.
+        namespace body = d2d::d2s::body_location;
+        const auto in_hands = [](const d2d::d2s::Item& item) { return item.location == d2d::d2s::item_location::kEquipped && (item.slot == body::kRightArm || item.slot == body::kLeftArm); };
+        const auto knives_on_sword = [&] {
+            items = kept_items;
+            std::erase_if(items, in_hands);
+            std::erase_if(items, [](const d2d::d2s::Item& item) { return item.code == "tkf"; });
+            items.push_back({ .code = "ssd", .location = d2d::d2s::item_location::kEquipped, .slot = body::kRightArm, .identified = true });
+            items.back().id = 9101;
+            d2d::rules::wield_settle(data->rules, items);
+            world.actor->kept_weapon = 0;
+            world.actor->held = d2d::d2s::Item{ .code = "tkf", .identified = true, .quantity = 1 };
+            world.actor->held->id = 9102;
+            world.apply(d2d::game::cmd::ToBody{ body::kRightArm }, 5000 * kTickMs);
+            assert(world.actor->kept_weapon == 9101 && world.actor->held && world.actor->held->id == 9101);
+            auto sword = std::move(*world.actor->held);
+            world.actor->held.reset();
+            sword.location = d2d::d2s::item_location::kStored; sword.panel = d2d::d2s::item_panel::kInventory;
+            items.push_back(std::move(sword));
+            return std::size_t(std::ranges::find(items, 9102, &d2d::d2s::Item::id) - items.begin());
+        };
+        const auto sword_at = [&] { return std::ranges::find(items, 9101, &d2d::d2s::Item::id); };
+        world.fight.out_of_ammo(knives_on_sword());
+        assert(sword_at()->location == d2d::d2s::item_location::kEquipped && sword_at()->slot == body::kRightArm && sword_at()->wielded);
+        assert(world.actor->kept_weapon == 0 && std::ranges::none_of(items, [](const d2d::d2s::Item& item) { return item.code == "tkf"; }));
+        // Out of the pack (the stash): not put on, the id cleared all the same (0x58001d).
+        auto spent = knives_on_sword();
+        sword_at()->panel = d2d::d2s::item_panel::kStash;
+        world.fight.out_of_ammo(spent);
+        assert(sword_at()->location == d2d::d2s::item_location::kStored && world.actor->kept_weapon == 0);
+        // With an item on the cursor the spent stack stays in the right hand, and ReEquip still runs: a
+        // Barbarian's sword goes with it (rules::hands_ok), into the left.
+        spent = knives_on_sword();
+        world.actor->held = d2d::d2s::Item{ .code = "hp1", .identified = true };
+        world.fight.out_of_ammo(spent);
+        assert(items[spent].code == "tkf" && items[spent].slot == body::kRightArm && items[spent].quantity == 0);
+        assert(sword_at()->location == d2d::d2s::item_location::kEquipped && sword_at()->slot == body::kLeftArm && world.actor->kept_weapon == 0);
+        world.actor->held.reset();
+        dexterity = kept_dexterity;
+        // An empty quiver in hand: the client's gate refuses Attack (FUN_00643d90: the other hand's ammunition at
+        // quantity 0, status 2; weapon_gate.py), so srvstfunc 4's swap (FUN_005da8b0 -> FUN_00580310) isn't reached.
         items = kept_items;
         std::erase_if(items, [](const d2d::d2s::Item& item) { return item.location == d2d::d2s::item_location::kEquipped && (item.slot == d2d::d2s::body_location::kRightArm || item.slot == d2d::d2s::body_location::kLeftArm); });
         items.push_back({ .code = "sbw", .location = d2d::d2s::item_location::kEquipped, .slot = d2d::d2s::body_location::kLeftArm, .identified = true });
         items.push_back({ .code = "aqv", .location = d2d::d2s::item_location::kEquipped, .slot = d2d::d2s::body_location::kRightArm, .identified = true, .quantity = 0 });
         items.push_back({ .code = "aqv", .location = d2d::d2s::item_location::kStored, .panel = d2d::d2s::item_panel::kInventory, .identified = true, .quantity = 50 });
         assert(!world.fight.cast_missile(0, world.actor->player.x + 3, world.actor->player.y, 5000 * kTickMs));
-        assert(std::ranges::count_if(items, [](const d2d::d2s::Item& item) { return item.code == "aqv"; }) == 1 && world.fight.ammo_index() >= 0);
-        // FUN_00580380 after it: a worn weapon with durability (the switch hand's sword) at 0 breaks; a bow has none.
+        assert(std::ranges::count_if(items, [](const d2d::d2s::Item& item) { return item.code == "aqv"; }) == 2 && world.fight.ammo_index() < 0);
+        // No quiver: refused there too, so srvstfunc 4's FUN_00580380 (a worn weapon at 0 durability breaks) isn't run.
         items = kept_items;
         std::erase_if(items, [](const d2d::d2s::Item& item) { return item.location == d2d::d2s::item_location::kEquipped && (item.slot == d2d::d2s::body_location::kRightArm || item.slot == d2d::d2s::body_location::kLeftArm || item.slot == d2d::d2s::body_location::kRightArmSwitch); });
         items.push_back({ .code = "sbw", .location = d2d::d2s::item_location::kEquipped, .slot = d2d::d2s::body_location::kLeftArm, .identified = true });
@@ -415,13 +523,14 @@ int main() try {
         assert(!world.fight.cast_missile(0, world.actor->player.x + 3, world.actor->player.y, 5000 * kTickMs));
         const auto sword = std::ranges::find(items, std::string("ssd"), &d2d::d2s::Item::code);
         const auto bow = std::ranges::find(items, std::string("sbw"), &d2d::d2s::Item::code);
-        assert(sword != items.end() && d2d::rules::broken(*sword) && bow != items.end() && !d2d::rules::broken(*bow));
+        assert(sword != items.end() && !d2d::rules::broken(*sword) && bow != items.end() && !d2d::rules::broken(*bow));
         // Double Throw (FUN_005d88b0 -> FUN_0056ecb0 last argument 1 -> FUN_0056c3f0): each hand's
         // throw spends one; the hand that runs out is swapped as any spent stack.
         items = kept_items;
         std::erase_if(items, [](const d2d::d2s::Item& item) { return item.location == d2d::d2s::item_location::kEquipped && (item.slot == d2d::d2s::body_location::kRightArm || item.slot == d2d::d2s::body_location::kLeftArm); });
         items.push_back({ .code = "tkf", .location = d2d::d2s::item_location::kEquipped, .slot = d2d::d2s::body_location::kRightArm, .identified = true, .quantity = 1 });
         items.push_back({ .code = "tkf", .location = d2d::d2s::item_location::kEquipped, .slot = d2d::d2s::body_location::kLeftArm, .identified = true, .quantity = 5 });
+        items.back().max_durability = 20; items.back().durability = 3;   // FUN_0056c310: each shot puts it back at 20
         world.fight.pending.clear();
         world.actor->cast_x = world.actor->player.x + 3; world.actor->cast_y = world.actor->player.y;
         const int double_throw = data->skills.by_name.at("Double Throw");
@@ -432,7 +541,7 @@ int main() try {
         // ... each at the skill's toht (stat 19, FUN_006449f0): ToHit 20 + LevToHit 10 a level past 1.
         assert(std::ranges::all_of(world.fight.pending, [](const Missile& thrown) { return thrown.ar_pct == 20 + 10 * 2; }));
         assert(std::ranges::none_of(items, [](const d2d::d2s::Item& item) { return item.location == d2d::d2s::item_location::kEquipped && item.slot == d2d::d2s::body_location::kRightArm; }));
-        assert(std::ranges::any_of(items, [](const d2d::d2s::Item& item) { return item.location == d2d::d2s::item_location::kEquipped && item.slot == d2d::d2s::body_location::kLeftArm && item.quantity == 4; }));
+        assert(std::ranges::any_of(items, [](const d2d::d2s::Item& item) { return item.location == d2d::d2s::item_location::kEquipped && item.slot == d2d::d2s::body_location::kLeftArm && item.quantity == 4 && item.durability == 20; }));
         world.fight.pending.clear();
         items = kept_items; dexterity = kept_dexterity;
         std::printf("OK: a spent stack is swapped for a wearable next, on running out or a refused shot\n");
@@ -455,7 +564,7 @@ int main() try {
         assert(!world.fight.pending.empty());
         for (std::size_t k = 0; k < world.fight.pending.size(); ++k) {
             const auto& bolt = world.fight.pending[k];
-            assert(bolt.bolt == int(k) && bolt.to && subtile(bolt.to->first) == to_x && subtile(bolt.to->second) == to_y);
+            assert(bolt.bolt == int(k) && bolt.aim_at && subtile(bolt.aim_at->first) == to_x && subtile(bolt.aim_at->second) == to_y);
         }
         world.fight.pending.clear();
         world.fight.monsters.pop_back();
@@ -465,14 +574,32 @@ int main() try {
         Monster enchanted = std::move(struck);
         enchanted.boss = d2d::rules::Boss::unique;
         enchanted.mods = { d2d::rules::umod::lightning };
-        enchanted.last_hp = 100; enchanted.hit_points = 90;
+        enchanted.hit_points = 90;
         world.fight.monsters.push_back(enchanted);
+        // A drop in life with no hit (a poison's) raises no event 4: nothing.
+        world.fight.monsters.back().hit_points = 80;
+        world.fight.boss_events({}, 5990 * kTickMs);
+        assert(world.fight.pending.empty());
+        world.fight.monsters.back().hit_points = 90;
+        // A landed hit, even one of no damage, too small for a get-hit (FUN_0057cee0's flag 4): event 4.
+        {
+            // A monster foe's two blows in one tick: the small one's event 4 stays though
+            // the big one after it puts it in GH (FUN_0057cee0 runs once a record).
+            Monster twice = enchanted;
+            twice.stats.hit_points = twice.hit_points = 90;
+            Foe blows;
+            blows.blows = { d2d::rules::StruckBlow{ .damage = 1 }, d2d::rules::StruckBlow{ .damage = 80 } };
+            assert(!world.fight.take_blows(twice, blows, 6000 * kTickMs));
+            assert(twice.mode == "GH" && twice.struck_event);
+        }
+        world.fight.land(world.fight.monsters.size() - 1, d2d::rules::Blow{ .hit = true }, true, 6000 * kTickMs, -1);
+        assert(world.fight.monsters.back().struck_event && world.fight.monsters.back().mode != "GH");
         world.fight.boss_events({}, 6000 * kTickMs);
         assert(world.fight.pending.size() == 8);
         for (std::size_t k = 0; k < 8; ++k) {
             const auto& bolt = world.fight.pending[k];
             const auto [dir_x, dir_y] = std::array<std::pair<int, int>, 4>{ { { 0, -1 }, { 1, 0 }, { 0, 1 }, { -1, 0 } } }[k / 2];
-            assert(bolt.bolt == int(k % 2) && bolt.to && subtile(bolt.to->first) == subtile(enchanted.unit.x) + dir_x && subtile(bolt.to->second) == subtile(enchanted.unit.y) + dir_y);
+            assert(bolt.bolt == int(k % 2) && bolt.aim_at && subtile(bolt.aim_at->first) == subtile(enchanted.unit.x) + dir_x && subtile(bolt.aim_at->second) == subtile(enchanted.unit.y) + dir_y);
         }
         world.fight.pending.clear();
         world.fight.monsters.pop_back();
@@ -496,10 +623,14 @@ int main() try {
         // A soft hit while in GH: hook 4 (FUN_005a2ba0) tests mode 3 at the hit and
         // does nothing, even when GH is over by the events; nothing is queued.
         const d2d::rules::MissileDamage flame{ .etype = 0, .elo = 1, .ehi = 1 };   // under a point: no drop
-        in_gh.last_hp = in_gh.hit_points;
+        GameData::MissileInfo soft_row;
+        soft_row.dmg_func = 3; soft_row.dmg_par1 = 0x80;           // pSrvDmgFunc 3 under 0x80: the soft hit always passes
+        Missile soft_burner;
+        soft_burner.info = &soft_row;
+        soft_burner.seed = d2d::rules::Rng{ 5 };
         in_gh.bolts_at = 0;
         world.fight.monsters.push_back(std::move(in_gh));
-        world.fight.burn(world.fight.monsters.size() - 1, flame, 8000 * kTickMs, true);
+        world.fight.burn(world.fight.monsters.size() - 1, flame, 8000 * kTickMs, soft_burner);
         world.fight.monsters.back().mode = world.fight.monsters.back().fx_mode = "NU";
         world.fight.boss_events({}, 8000 * kTickMs);
         assert(world.fight.pending.empty() && world.fight.monsters.back().bolts_due == 0);
@@ -507,13 +638,29 @@ int main() try {
 
         // A soft hit out of GH, then a hit into GH before the events: the bolts at once
         // (event 4 at the hit), and GH's event 7 two frames on is inside the 10 frames.
-        world.fight.burn(world.fight.monsters.size() - 1, flame, 9000 * kTickMs, true);
+        world.fight.burn(world.fight.monsters.size() - 1, flame, 9000 * kTickMs, soft_burner);
         world.fight.monsters.back().mode = "GH";
         world.fight.boss_events({}, 9000 * kTickMs);
         assert(world.fight.pending.size() == 8 && world.fight.monsters.back().bolts_due == 9002 * kTickMs);
         world.fight.pending.clear();
         world.fight.boss_events({}, 9002 * kTickMs);
         assert(world.fight.pending.empty());
+
+        // A burner's flame (FUN_005adf10): its element first, min + rand(max - min) on the missile's own seed
+        // (FUN_005a8910), then its pSrvDmgFunc 3 soft hit's step of the same seed.
+        {
+            GameData::MissileInfo burner_row;
+            burner_row.dmg_func = 3; burner_row.dmg_par1 = 0x80;    // the soft hit always passes
+            Missile burner;
+            burner.info = &burner_row;
+            burner.seed = d2d::rules::Rng{ 99 };
+            d2d::rules::Rng replay{ 99 };
+            replay.next();                                          // the element's rand(max - min)
+            replay.next();                                          // the soft hit
+            world.fight.burn(world.fight.monsters.size() - 1, d2d::rules::MissileDamage{ .etype = 0, .elo = 256, .ehi = 512 }, 9100 * kTickMs, burner);
+            assert(burner.seed->low == replay.low && burner.seed->high == replay.high);
+            std::printf("OK: a burner's element on its own seed, then the soft hit's step\n");
+        }
         world.fight.monsters.pop_back();
         std::printf("OK: Lightning Enchanted's soft hit then GH lets off its bolts at once, once\n");
 
@@ -647,7 +794,7 @@ int main() try {
             frozen.stats.hit_points = frozen.hit_points = 1000000;
             frozen.whirl = whirling;
             world.fight.monsters.push_back(std::move(frozen));
-            world.fight.strike(missile, world.fight.monsters.size() - 1, 6000, 100);
+            world.fight.strike(missile, world.fight.monsters.size() - 1, 6000, { .freeze = 100 });
             assert((world.fight.monsters.back().stun_until > 6000) == !whirling);
             world.fight.monsters.pop_back();
         }
@@ -739,8 +886,11 @@ int main() try {
         assert(row.pierce && row.collide_kill);
         d2d::rules::Rng pierce_rng{ 3 };
         world.fight.monsters.push_back(make_monster(*data, int(data->monsters.by_id.at("fallen1")), world.actor->player.x + 3, world.actor->player.y, pierce_rng, 0));
-        const std::size_t fallen = world.fight.monsters.size() - 1;
-        world.fight.monsters[fallen].hit_points = world.fight.monsters[fallen].stats.hit_points = 1 << 20;   // the hits leave it standing
+        world.fight.monsters.push_back(make_monster(*data, int(data->monsters.by_id.at("fallen1")), world.actor->player.x + 3, world.actor->player.y, pierce_rng, 0));
+        // Two monsters struck in turn: a missile passes the unit it struck last (FUN_005a8730, LastCollide on every
+        // Pierce row), so the same one twice running isn't a hit.
+        const std::array<std::size_t, 2> fallen{ world.fight.monsters.size() - 2, world.fight.monsters.size() - 1 };
+        for (const auto index : fallen) world.fight.monsters[index].hit_points = world.fight.monsters[index].stats.hit_points = 1 << 20;   // the hits leave them standing
         const auto psum = world.actor->psum;
         world.actor->psum[d2d::d2s::kSkillPierce] = 40;
         world.actor->psum[d2d::d2s::kItemPierce] = 20;
@@ -748,12 +898,14 @@ int main() try {
         Missile arrow = world.fight.launch(row, skill, 1, world.actor->player.x, world.actor->player.y, 1.f, 0.f, row.range, 7000);
         world.fight.pending.pop_back();
         assert(arrow.pierce == 3 && d2d::rules::pierce_charges(60, 1) == 3);
-        for (int left = 2; left >= 0; --left) assert(!world.fight.skill_missile_hits(arrow, fallen, 7000) && arrow.pierce == left);
-        assert(world.fight.skill_missile_hits(arrow, fallen, 7000));
+        for (int left = 2; left >= 0; --left) assert(!world.fight.skill_missile_hits(arrow, fallen[std::size_t(left & 1)], 7000) && arrow.pierce == left);
+        assert(!world.fight.skill_missile_hits(arrow, fallen[0], 7000) && arrow.pierce == 0);   // struck last: passed, nothing spent
+        assert(world.fight.skill_missile_hits(arrow, fallen[1], 7000));
         world.actor->psum[d2d::d2s::kSkillPierce] = world.actor->psum[d2d::d2s::kItemPierce] = 0;   // none: the charges stay unspent
         arrow.pierce = 2;
-        assert(world.fight.skill_missile_hits(arrow, fallen, 7000) && arrow.pierce == 2);
+        assert(world.fight.skill_missile_hits(arrow, fallen[0], 7000) && arrow.pierce == 2);
         world.actor->psum = psum;
+        world.fight.monsters.pop_back();
         world.fight.monsters.pop_back();
         world.fight.pending.clear(); world.fight.missiles.clear();
         world.level = before;
@@ -777,13 +929,23 @@ int main() try {
     {
         auto kept = world.actor->character.items;
         world.actor->held = d2d::d2s::Item{ .code = "hp1", .location = d2d::d2s::item_location::kCursor, .slot = 4 };
-        world.make_corpse();
+        world.make_corpse(0);
         const auto& corpse = world.actor->corpses.back();
         assert(!world.actor->held && !corpse.items.empty() && corpse.items[0].code == "hp1");
         assert(corpse.items[0].location == d2d::d2s::item_location::kStored && corpse.items[0].panel == d2d::d2s::item_panel::kInventory && corpse.items[0].slot == 0);
         world.actor->corpses.pop_back();
         world.actor->character.items = std::move(kept);
         std::printf("OK: the item in hand lies in the corpse's grid\n");
+    }
+
+    // Mephisto's death rows: the control's CltSubMissile1 / 2 (+0x1e / +0x20) and the maker's fire, each
+    // loaded as a sub of a row loaded (the dependency pass reads both client columns).
+    {
+        const auto& control = data->missiles.at("mephistodeathcontrol");
+        assert(control.clt_do == 26 && control.clt_sub_info && control.clt_sub2_info);
+        assert(control.clt_sub_info->name == "mephistofirewallmaker" && control.clt_sub2_info->name == "mephistoflyingrocksbig");
+        assert(control.clt_sub_info->clt_sub_info && control.clt_sub_info->clt_sub_info->name == "mephistofirewall");
+        std::printf("OK: Mephisto's death control loads its maker, rocks and fire\n");
     }
     return 0;
 } catch (const std::exception& error) {

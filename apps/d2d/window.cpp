@@ -2,17 +2,20 @@
 // Definitions for window.hpp: SDL events.
 #include "window.hpp"
 
-#include "controls.hpp"
+#include "panels/controls.hpp"
 
 #include "d2d_icon.hpp"
 #include "platform.hpp"
 #include "ui.hpp"
 
 #include <log.hpp>
+#include <text_units.hpp>
 #include <userdir.hpp>
 
 #include <atomic>
+#include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace d2d::client {
@@ -43,8 +46,10 @@ void handle_sdl_events(SDL_Event& event, Mouse& mouse, Screen& current_screen,
     // Alt+Enter: borderless fullscreen <-> window, kept in d2d.cfg once the
     // window manager has made the switch (the request is asynchronous and
     // can be denied). Only a switch asked for here is kept: one the system
-    // makes (Gamescope) leaves the setting alone.
+    // makes (Gamescope) leaves the setting alone. A phone or tablet stays
+    // fullscreen (Window::open): no toggle there.
     static bool toggled = false;
+#if !defined(SDL_PLATFORM_ANDROID) && !defined(SDL_PLATFORM_IOS)
     if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
         (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER) && (event.key.mod & SDL_KMOD_ALT)) {
         if (SDL_Window* window = SDL_GetWindowFromEvent(&event)) {
@@ -54,6 +59,7 @@ void handle_sdl_events(SDL_Event& event, Mouse& mouse, Screen& current_screen,
         }
         return;
     }
+#endif
     if (toggled && (event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || event.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN)) {
         toggled = false;
         if (!d2d::userdir::save_cfg(d2d::userdir::user_dir("d2d") / "d2d.cfg", { { "fullscreen", event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN ? "1" : "0" } }))
@@ -85,10 +91,13 @@ void handle_sdl_events(SDL_Event& event, Mouse& mouse, Screen& current_screen,
             keys.push_back(event.key.key);   // per-screen key handling
         }
     } else if (event.type == SDL_EVENT_TEXT_INPUT) {
-        // ev.text.text is UTF-8; keep the printable Latin-1 subset.
-        for (const char* cursor = event.text.text; *cursor; ++cursor) {
-            const auto letter = static_cast<unsigned char>(*cursor);
-            if (letter >= 0x20 && letter <= 0x7e) text_input.push_back(char(letter));
+        // ev.text.text is UTF-8, as d2d's text (tbl text_units.hpp): keep each printable 16-bit unit; a
+        // character past 0xffff (4 bytes) has none, game.exe's text being wchar.
+        const std::string_view typed = event.text.text;
+        for (std::size_t at = 0; at < typed.size();) {
+            const auto [unit, length] = d2d::tbl::unit_at(typed, at);
+            if (unit >= 0x20 && unit != 0x7f && (length > 1 || unit < 0x80)) text_input.append(typed.substr(at, length));
+            at += length;
         }
     } else if (event.type == SDL_EVENT_MOUSE_MOTION) {
         mouse.x = int(event.motion.x);
@@ -101,6 +110,7 @@ void handle_sdl_events(SDL_Event& event, Mouse& mouse, Screen& current_screen,
             mouse.press_this_frame = true;
         } else if (event.button.button == SDL_BUTTON_RIGHT) {
             mouse.rpress_this_frame = true;
+            mouse.rdown = true;   // let go: main's loop, once no source holds it
         } else if (current_screen == Screen::InGame && (event.button.button == SDL_BUTTON_MIDDLE || event.button.button == SDL_BUTTON_X1 || event.button.button == SDL_BUTTON_X2)) {
             // The key config's Mouse 3..5 (SDL's right button, 3, sits between middle and X1).
             keys.push_back(kMouseKey + SDL_Keycode(event.button.button == SDL_BUTTON_MIDDLE ? 0 : event.button.button == SDL_BUTTON_X1 ? 1 : 2));
@@ -118,6 +128,8 @@ void handle_sdl_events(SDL_Event& event, Mouse& mouse, Screen& current_screen,
         if (event.button.button == SDL_BUTTON_LEFT) {
             mouse.down = false;
             mouse.release_this_frame = true;
+        } else if (event.button.button == SDL_BUTTON_RIGHT) {
+            mouse.rrelease_this_frame = true;
         }
     }
 }

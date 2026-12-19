@@ -11,6 +11,7 @@
 //   uv run python freeze_rules.py compare cases.tsv game.tsv d2d.tsv
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
 #include <combat.hpp>
@@ -18,6 +19,7 @@
 #include <fight.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
+#include <level.hpp>
 #include <montypes.hpp>
 #include <rules.hpp>
 #include <uniques.hpp>
@@ -50,8 +52,8 @@ int main(int argc, char** argv) try {
     const char* patch = std::getenv("D2_PATCH_INSTALLER");
 
     auto data = load_game_data(data_dir, patch ? fs::path(patch) : fs::path{}, 0x1234);
-    assert(data && data->town.id == 1 && !data->town.walk.empty());
-    if (!data->patched) { std::printf("SKIP: the oracle is 1.14d's game.exe: set D2_PATCH_INSTALLER\n"); return D2D_TEST_SKIPPED; }
+    if (!data || !data->patched) { std::printf("SKIP: the oracle is 1.14d's game.exe: set D2_PATCH_INSTALLER\n"); return D2D_TEST_SKIPPED; }
+    assert(data->town.id == 1 && !data->town.walk.empty());
     d2d::rules::Rng rng(7);
     constexpr int kSorceress = 1;
     auto made = new_character(*data, kSorceress, "Headless", false, true, rng);
@@ -109,7 +111,7 @@ int main(int argc, char** argv) try {
         missile.skill = int(spike->second);
         missile.fixed = roll;
         missile.friendly = true;
-        world.fight.strike(missile, 0, now, freeze);
+        world.fight.strike(missile, 0, now, { .freeze = freeze });
         const auto& struck = world.fight.monsters.back();
         const auto ticks = [&](std::uint32_t until) { return until > now ? std::to_string((until - now) / kTickMs) : std::string("-"); };
         std::printf("%d %s %s%s\n", id, ticks(struck.chill_until).c_str(), ticks(struck.stun_until).c_str(), target.res[4] == res ? "" : " RESFAIL");

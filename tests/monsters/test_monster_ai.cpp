@@ -76,6 +76,14 @@ int main() try {
                 const auto pick = search_pick(entry.foes, entry.best, entry.sight);
                 assert(pick.target == entry.target && (entry.target >= 0 ? pick.best : pick.nearest) == entry.distance);
             }
+            // List 9's nearest goes back with a best found (FUN_005dd510's input): the row above with one.
+            const auto with_nine = search_pick(cases[8].foes, cases[8].best, cases[8].sight);
+            assert(with_nine.target == 1 && with_nine.nine == 7 && with_nine.nine_best == 13);
+            // FUN_005dd510's path test: a type 2 (toward) path with a point off its own subtile; none to its own
+            // subtile or over 100 off; a wall all round leaves none.
+            const auto open = [](int, int) { return false; };
+            assert(d2d::rules::path_found(0, 0, 4, 0, 5, open) && !d2d::rules::path_found(0, 0, 0, 0, 5, open) && !d2d::rules::path_found(0, 0, 101, 0, 5, open));
+            assert(!d2d::rules::path_found(0, 0, 4, 0, 5, [](int at_x, int at_y) { return std::abs(at_x) + std::abs(at_y) == 1 || (std::abs(at_x) == 1 && std::abs(at_y) == 1); }));
         }
         // A move's path (FUN_00679c80) and its chase check (FUN_006503f0 ->
         // FUN_00650350; tools/emu/moves.py --dump): to, steps, near, points,
@@ -95,6 +103,20 @@ int main() try {
             };
             for (const auto& route : paths)
                 assert(toward_path(0, 0, route.to_x, route.to_y, route.steps, route.nearby, [&](int x, int y) {
+                    return std::ranges::contains(route.walls, std::pair(x, y)); }) == route.points);
+            // A circle's side walk (path types 5 / 6: FUN_00679c80 -> FUN_00679b30, moves.py --dump):
+            // to, steps, offset, points (the start among them), walls.
+            struct Side { int to_x, to_y, steps, offset; std::vector<std::pair<int, int>> points, walls; };
+            const std::vector<Side> sides{
+                { -2, -1, 3, 2, { {0, 0}, {0, -3} }, {} },
+                { 1, -2, 5, -2, { {0, 0}, {-1, 0}, {-1, -4} }, { {-2, -1} } },
+                { 2, 0, 6, -2, { {0, 0}, {2, -2}, {4, -2}, {5, -1} }, { {0, -1} } },
+                { 3, 2, 6, -2, { {0, 0}, {1, -1}, {1, -2}, {2, -1}, {5, -1} }, { {2, -3}, {2, -2} } },
+                { 8, -6, 3, 2, { {0, 0}, {2, 2} }, { {3, 3} } },
+                { -2, -2, 5, 2, { {0, 0}, {1, 0}, {2, -1} }, { {0, -1}, {1, -1}, {2, -2}, {3, -2}, {3, -1} } },
+            };
+            for (const auto& route : sides)
+                assert(d2d::rules::side_path(0, 0, route.to_x, route.to_y, route.steps, route.offset, [&](int x, int y) {
                     return std::ranges::contains(route.walls, std::pair(x, y)); }) == route.points);
             // A player's path (type 7, FUN_00679ed0; its search leg FUN_0067b850,
             // moves.py --dump): to, near, to a unit, points, walls.
@@ -418,6 +440,7 @@ int main() try {
 #include "mon_ais_late_cases.inc"
 #include "mon_ais_pace_cases.inc"
 #include "mon_ais_uber_cases.inc"
+#include "mon_ais_unplaced_cases.inc"
                 };
                 // The AIs a case's first number indexes (mon_ais.py ORDER): its name,
                 // whether it's an other think, whether its scene has Act 3's / Act 4's / Act 5's / the late ones' fields.
@@ -442,6 +465,7 @@ int main() try {
                     d2d::rules::ThinkIn input;
                     input.difficulty = read(); input.frame = read(); input.target = read() != 0;
                     input.dist = read(); input.in_melee = read() != 0; input.got_hit = read() != 0; input.life_pct = read();
+                    input.target_life_pct = input.life_pct;   // the oracle's FUN_00621f20 answers one life for any unit (Act 5's scene reads its own)
                     for (auto& value : ctrl) value = read();
                     for (auto& value : input.aip) value = read();
                     for (auto& value : input.skill) value = read() != 0;
@@ -461,6 +485,7 @@ int main() try {
                         if (found) spot = std::pair{ spot_x, spot_y };
                     }
                     input.dying = ai_of(which) == "Fallen" && dying_word != 0;
+                    input.room_spot = [&] { return input.free_spot[1]; };   // Baal's teleport spot rides in free spot 1 (mon_ais.py's FUN_0054dc40)
                     if (ai_of(which) == "BloodRaven") {   // her home point rides in free spot 0 (none: her own spot); both distances are FUN_005dc480's, units of size 2
                         const int home_x = input.free_spot[0] ? input.free_spot[0]->first : input.self_x, home_y = input.free_spot[0] ? input.free_spot[0]->second : input.self_y;
                         input.home_dist = d2d::rules::point_apart(home_x - input.self_x, home_y - input.self_y, 2);
@@ -476,11 +501,11 @@ int main() try {
                     if (kAis[std::size_t(which)].act4_scene) { input.skill_state = read() != 0; input.young = read(); input.lay_ok = read() != 0; input.kin_x = read(); input.kin_y = read();
                                                                input.kin_id = 4;     // the harness's kin (units +0xc)
                                                                if (ai_of(which) == "Diablo" || ai_of(which) == "BaalCrab" || ai_of(which) == "BaalCrabClone") {
+                                                                   if (ai_of(which) == "Diablo") input.kin_id = 7;   // FUN_005353f0 -> FUN_00552f60(game, 2, 7)
                                                                    input.target = read() != 0; input.score = read(); input.players_looked = read(); input.has_word = read() != 0;
                                                                    input.word_x = read(); input.word_y = read(); input.stuck = read() != 0; input.reach = read() != 0;
                                                                    input.left_skill = read(); input.right_skill = read(); input.target_state_b = read() != 0; input.skill_bonus = read();
                                                                    input.in_chaos = read() != 0; input.target_light_res = read(); input.target_player = read() != 0;
-                                                                   input.target_life_pct = input.life_pct;   // FUN_00621f20 answers one life for any unit
                                                                    input.left_level = input.right_level = input.skill_level;   // FUN_006442a0 answers one level for any skill
                                                                } }
                     if (kAis[std::size_t(which)].act5_scene) {
@@ -516,6 +541,10 @@ int main() try {
                         assert(asked < asks.size() && asks[asked].first == reach);
                         return asks[asked++].second != 0;
                     };
+                    // A circle's walk (asked by its count) and a walk to a point (-1) answer from the same asks.
+                    const std::function<bool(int, int)> circles = [&](int, int count) { return away(count, false); };
+                    const std::function<bool(int, int)> reaches = [&](int, int) { return away(-1, false); };
+                    input.circles = &circles; input.reaches = &reaches;
                     std::vector<std::function<Think()>> otherwise;        // a walk asked whether it set off: its next act when not
                     input.otherwise = &otherwise;
                     const auto& think = kAis[std::size_t(which)];
@@ -571,14 +600,19 @@ int main() try {
                 }
                 assert(checked > 300);
             }
-            // The AI toggle (FUN_005b0e00): a curse's think, then back; the
-            // other think only by toggling 0 on the monster's own think (two
-            // AI-swapping states, the first ending while the second is on).
+            // The AI toggle (FUN_005b0e00): on its own think, a row with an
+            // other think swaps to that for any special, ctrl[0] the new one
+            // (0x5b0e7d..0x5b0e99); its other think's toggle to ctrl[0] is a
+            // full one. A row without one toggles in full.
             {
                 int special = 0, state = 5, state2 = 6, state3 = 7;
                 bool other = false;
                 auto toggle = [&](int next, bool has_other) { return d2d::rules::ai_toggle(special, other, { &state, &state2, &state3 }, next, has_other); };
-                assert(toggle(11, true));                          // Terror on: a full toggle (FUN_0058ede0 frees the commands)
+                const bool terror_on = toggle(11, true);           // Terror on: its other think first, the words and commands kept
+                assert(!terror_on);
+                assert(special == 11 && other && state == 5 && state2 == 6 && state3 == 7);
+                const bool terror_full = toggle(11, true);         // that think's toggle: Terror's, in full (FUN_0058ede0 frees the commands)
+                assert(terror_full);
                 assert(special == 11 && !other && state == 0 && state2 == 0 && state3 == 0);
                 state = 3;
                 toggle(10, true);                                  // Cloak on: its own special, the words cleared
@@ -586,11 +620,15 @@ int main() try {
                 toggle(0, true);                                   // one ends: its own think
                 assert(special == 0 && !other);
                 state = 4;
-                assert(!toggle(0, true));                          // the other ends: the other think, the words (and commands) kept
+                const bool other_ends = toggle(0, true);           // the other ends: the other think, the words (and commands) kept
+                assert(!other_ends);
                 assert(special == 0 && other && state == 4);
                 toggle(0, true);                                   // it toggles back
                 assert(special == 0 && !other && state == 0);
-                toggle(0, false);                                  // a row without one stays on its own think
+                const bool plain_terror = toggle(11, false);       // a row without one: Terror's think at once
+                assert(plain_terror);
+                assert(special == 11 && !other);
+                toggle(0, false);                                  // and back on its own
                 assert(special == 0 && !other);
             }
             // AI control and pack minion management (FUN_0058f530 / FUN_0058f6c0).
@@ -939,19 +977,26 @@ int main() try {
             assert(confuse_align(1, false) == 0 && confuse_align(1, true) == 2 && confuse_align(0, true) == 2 && confuse_align(2, true) == 0 && confuse_align(0, false) == 0);
         }
         assert(direction64(0, 0, 5, 0) == 56 && direction64(0, 0, 0, 5) == 7 && direction64(0, 0, 3, 3) == 0 && direction64(9, 9, 6, 6) == 32);
+        // Each spray roll only with a Skill1, the bolt only with a Skill2 (FUN_005f5830).
         const std::array<int, 8> aip{ 30, 10, 30, 50 };
-        for (const bool in_melee : { true, false })
-            for (std::uint32_t seed = 1; seed < 50; ++seed) {
-                Rng roll{ seed }, mirror{ seed };
-                const auto act = andariel_think(in_melee, aip, roll);
-                AndarielAct want = AndarielAct::walk;
-                if (in_melee) want = mirror(100) < 30 ? AndarielAct::spray : AndarielAct::melee;
-                else if (mirror(100) < 10) want = AndarielAct::idle;
-                else if (mirror(100) < 30) want = mirror(100) < 50 ? AndarielAct::spray : AndarielAct::bolt;
-                assert(act == want && roll.low == mirror.low);
-            }
+        constexpr std::array<std::array<bool, 3>, 4> kSkills{ { { true, true, false }, { false, true, false }, { true, false, false }, { false, false, false } } };
+        for (const auto& skill : kSkills)
+            for (const bool in_melee : { true, false })
+                for (std::uint32_t seed = 1; seed < 50; ++seed) {
+                    Rng roll{ seed }, mirror{ seed };
+                    const auto act = andariel_think(in_melee, skill, aip, roll);
+                    AndarielAct want = AndarielAct::walk;
+                    if (in_melee) want = skill[0] && mirror(100) < 30 ? AndarielAct::spray : AndarielAct::melee;
+                    else if (mirror(100) < 10) want = AndarielAct::idle;
+                    else if (mirror(100) < 30) {
+                        if (skill[0] && mirror(100) < 50) want = AndarielAct::spray;
+                        else if (skill[1]) want = AndarielAct::bolt;
+                    }
+                    assert(act == want && roll.low == mirror.low);
+                }
         Rng roll{ 3 };
-        assert(andariel_think(false, { 0, 0, 100, 0 }, roll) == AndarielAct::bolt && andariel_think(true, { 100 }, roll) == AndarielAct::spray);
+        const std::array<bool, 3> both{ true, true, false };
+        assert(andariel_think(false, both, { 0, 0, 100, 0 }, roll) == AndarielAct::bolt && andariel_think(true, both, { 100 }, roll) == AndarielAct::spray);
         // Facing +x+y: frame 4 aims 3 across the ring point, 8 at it, 12 3 the other way.
         assert(andariel_spray_aim(0, 4) == std::pair(0, 6) && andariel_spray_aim(0, 8) == std::pair(3, 3) && andariel_spray_aim(0, 12) == std::pair(6, 0));
         assert(andariel_spray_aim(56, 8) == std::pair(3, 0) && andariel_spray_aim(0, 0) == andariel_spray_aim(0, 4));

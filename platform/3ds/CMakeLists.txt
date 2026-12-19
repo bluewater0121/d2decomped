@@ -71,7 +71,10 @@ file(CONFIGURE OUTPUT "${generated}/build_info.hpp" CONTENT
 
 set(d2d_dir "${D2D_ROOT}/apps/d2d")
 file(GLOB d2d_sources CONFIGURE_DEPENDS
-    "${d2d_dir}/*.cpp" "${d2d_dir}/devctl/*.cpp" "${d2d_dir}/scene/*.cpp" "${d2d_dir}/town/*.cpp")
+    "${d2d_dir}/*.cpp"
+    "${d2d_dir}/devctl/*.cpp" "${d2d_dir}/frontend/*.cpp" "${d2d_dir}/input/*.cpp" "${d2d_dir}/input/touch/*.cpp"
+    "${d2d_dir}/items/*.cpp" "${d2d_dir}/panels/*.cpp" "${d2d_dir}/render/*.cpp" "${d2d_dir}/scene/*.cpp"
+    "${d2d_dir}/session/*.cpp" "${d2d_dir}/skills/*.cpp")
 file(GLOB port_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 
 add_executable(d2d ${d2d_sources} ${port_sources})

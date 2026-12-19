@@ -7,6 +7,7 @@
 // single-element blows against the same arithmetic written out here.
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <character.hpp>
 #include <character_store.hpp>
 #include <combat.hpp>
@@ -255,6 +256,35 @@ int main() try {
                         assert((life >> 8) == (want.life >> 8) && mana_left == want.mana);
                         ++cases;
                     }
+    // Two records, the first with a 40-point mana drain: FUN_0057c6c0 runs a record whole before the next, so the first
+    // record's shield charge, then its drain, then the second's charge on what is left (the drain finds the first's left).
+    {
+        Foe foe = fight.player_foe(now);
+        foe.fighter.dr_pct = 0; foe.fighter.dr_flat = 0; foe.fighter.mdr = 0;
+        for (auto& resistance : foe.fighter.res) resistance = 0;
+        rules::MonStats attacker;
+        attacker.level = 1;
+        for (auto& element_row : attacker.elements) element_row.type = -1;
+        rules::Rng rng(12345);
+        attacker.a1_min = attacker.a1_max = 20;
+        foe.take(rules::monster_blow(foe.fighter, 1, rules::Motion::running, attacker, false, rng, false, true, true), 500);
+        foe.blows.back().mana_drain_fine = 40 << 8;
+        foe.mana_burn += 40 << 8;
+        attacker.a1_min = attacker.a1_max = 80;
+        foe.take(rules::monster_blow(foe.fighter, 1, rules::Motion::running, attacker, false, rng, false, true, true), 501);
+        hero.self_states = states;
+        hero.absorb_pool = 0; hero.absorb_skill = -1;
+        hero.self_states.push_back({ es_id, 40, ~0u });
+        hero.character.stats.values[d2d::d2s::kMana] = std::int64_t{ 100 } << 8;
+        const int pct = fight.calc(*es_skill, es_skill->calc[0], 40), per16 = std::max(fight.calc(*es_skill, es_skill->calc[1], 40), 1);
+        (void)fight.absorb(foe, now);
+        const std::int64_t found = expected(0, 0, 20, pct, per16, std::int64_t{ 100 } << 8).mana;
+        std::int64_t second = found - (40 << 8);
+        if (second < 0x100) second = 0;
+        assert(foe.blows[0].mana_found == found && foe.blows[1].mana_found == -1 && foe.mana_burn == 0);
+        assert(hero.character.stats.values[d2d::d2s::kMana] == expected(0, 0, 80, pct, per16, second).mana);
+    }
+
     // Bone Armor and Energy Shield together: the state cast later takes from the record first (FUN_005c0ad0, 0x5c0ad0, puts
     // its event node at the head of the unit's list; a re-cast, FUN_005c9480 / FUN_005c9c10, re-registers it there).
     {
@@ -294,8 +324,50 @@ int main() try {
         std::printf("Bone Armor and Energy Shield (%d %%): shield last %d life %d pool, armor last %d life %d pool\n", pct, shield_life, shield_pool, bone_life, bone_pool);
         assert(bone_life > 0 && bone_life < 30 && bone_pool == 0);
     }
-    hero.self_states = std::move(states);
+    hero.self_states = states;
     std::printf("OK: Energy Shield through the real Fight::absorb, %d cases, life and mana as game.exe's order\n", cases);
+
+    // Frozen Armor (event 2, damagedinmelee) reads the record's physical after the absorbs (FUN_0057c6c0 raises
+    // 0xb first): a 10-point blow against 5 flat reduction freezes its striker; with Energy Shield taking 95 %
+    // first, what's left reduces to nothing, so it doesn't (Fight::absorb prunes damaged_by).
+    {
+        int fa_id = -1;
+        for (int id = 0; id < 400 && fa_id < 0; ++id)
+            if (const auto* skill = data->skills.get(id); skill && skill->aurastate == "frozenarmor") fa_id = id;
+        assert(fa_id >= 0);
+        const auto fallen = data->monsters.by_id.find("fallen1");
+        assert(fallen != data->monsters.by_id.end());
+        rules::Rng spawn_rng(5);
+        fight.monsters.clear();
+        fight.add_monster(d2d::game::make_monster(*data, int(fallen->second), hero.player.x + 1.f, hero.player.y, spawn_rng, 0));
+        const int striker = fight.monsters.back().id;
+        auto freezes = [&](int es_level) {
+            auto& struck = fight.monsters.back();
+            struck.chill_until = struck.stun_until = 0;
+            rules::MonStats attacker;
+            attacker.level = 1;
+            for (auto& element_row : attacker.elements) element_row.type = -1;
+            attacker.a1_min = attacker.a1_max = 10;
+            Foe foe = fight.player_foe(now);
+            foe.fighter.dr_pct = 0; foe.fighter.dr_flat = 5; foe.fighter.mdr = 0;
+            rules::Rng rng(12345);
+            const auto taken = rules::monster_blow(foe.fighter, 1, rules::Motion::running, attacker, false, rng, false, true, true);
+            assert(taken.hit && taken.physical_fine > 0);
+            foe.take(taken, striker);
+            foe.melee_by.push_back(striker);
+            foe.damaged_by.push_back(striker);                         // as a monster's swing files it (ai.cpp)
+            hero.self_states = states;
+            hero.absorb_pool = 0; hero.absorb_skill = -1;
+            hero.self_states.push_back({ fa_id, 1, ~0u });
+            if (es_level > 0) hero.self_states.push_back({ es_id, es_level, ~0u });
+            hero.character.stats.values[d2d::d2s::kMana] = 1000 << 8;
+            (void)fight.absorb(foe, now);
+            fight.frozen_armor_events(foe, now);
+            return struck.chill_until > now || struck.stun_until > now;
+        };
+        assert(freezes(0) && !freezes(60));
+        std::puts("OK: Frozen Armor's freeze reads the blow after Energy Shield took its share");
+    }
     return 0;
 } catch (const std::exception& error) {
     std::printf("FAIL: %s\n", error.what());

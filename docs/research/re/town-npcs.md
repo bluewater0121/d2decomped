@@ -69,7 +69,7 @@ AI control +0x20 is a circular list of commands, found by type
 1. FUN_005e6800: command 10 with no home yet: home = the unit's spot,
    stand 20 (FUN_005de080: the next think 20 frames on).
 2. Classes 0x109, 0x200, 0xff, 0xc9, 0xfe have their own steps first
-   (Cain in Act 5, Larzuk, Ormus, Jerhyn, Alkor): none in Act 1.
+   (Cain in Act 5, Anya, Ormus, Jerhyn, Alkor): none in Act 1.
    - 0x109 (Cain, A1Q4): `Q04_GetCainPortalCoordinates`; over 2 off, walk
      there; else `Q04_SetTristramActiveFlag`.
    - 0x200 (A5Q4): `Q34_NpcSpawnPortalInAct5`, then falls through to the
@@ -142,7 +142,7 @@ with `GAME_EXE` pointing to stock 1.14d:
 ```sh
 mkdir -p build/ai-town-path
 uv run --no-sync --project tools/emu python tools/emu/ai_town_path_actions.py --cpp > build/ai-town-path/cases.cpp
-c++ -std=c++20 -Icomponents -Icomponents/d2s -Icomponents/txt build/ai-town-path/cases.cpp -o build/ai-town-path/cases
+c++ -std=c++20 -Icomponents -Icomponents/d2s -Icomponents/txt build/ai-town-path/cases.cpp build/components/rules/librules.a -o build/ai-town-path/cases
 build/ai-town-path/cases > build/ai-town-path/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_town_path_actions.py --cases build/ai-town-path/cases.txt --exe "$GAME_EXE"
 ```
@@ -164,20 +164,26 @@ not checked; distance and command allocation are hooked.
 ```sh
 mkdir -p build/ai-town-home
 uv run --no-sync --project tools/emu python tools/emu/ai_town_return_home.py --cpp > build/ai-town-home/cases.cpp
-c++ -std=c++20 -Icomponents -Icomponents/d2s -Icomponents/txt build/ai-town-home/cases.cpp -o build/ai-town-home/cases
+c++ -std=c++20 -Icomponents -Icomponents/d2s -Icomponents/txt build/ai-town-home/cases.cpp build/components/rules/librules.a -o build/ai-town-home/cases
 build/ai-town-home/cases > build/ai-town-home/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_town_return_home.py --cases build/ai-town-home/cases.txt --exe "$GAME_EXE"
 ```
 
 `tools/emu/ai_town_linger.py` compares the active-linger branch of
 FUN_005e6ae0 with `npc_think` over 85 horizontal distances and remaining
-counts. Command lookup, distance and movement are hooked; later branches of
-the function are not checked.
+counts, and each walk's path type: game.exe's count of linger walks
+(0x88cadc, read at 0x5e6b24, one for every NPC, from 0) a multiple of 4
+gives the side walk (FUN_005de190(5) at 0x5e6b42), else a player's path (1
+as 7, 0x5e6b56); it goes up after each walk (0x5e6b6c). d2d keeps the count
+in `World::npc_linger_walks`. Command lookup, distance and movement are
+hooked; later branches of the function are not checked. The NPCs' other
+walks (the visitor's, FUN_005e68f0 at 0x5e69bf; a special mode's, 0x5e6c9f;
+a path point's, FUN_005e6de0 at 0x5e6e1c) are all a player's path.
 
 ```sh
 mkdir -p build/ai-town-linger
 uv run --no-sync --project tools/emu python tools/emu/ai_town_linger.py --cpp > build/ai-town-linger/cases.cpp
-c++ -std=c++20 -Icomponents -Icomponents/d2s -Icomponents/txt build/ai-town-linger/cases.cpp -o build/ai-town-linger/cases
+c++ -std=c++23 $(for d in components/rules components/rules/*/ components/d2s components/txt; do printf -- "-I%s " "${d%/}"; done) build/ai-town-linger/cases.cpp build/components/rules/librules.a -o build/ai-town-linger/cases
 build/ai-town-linger/cases > build/ai-town-linger/cases.txt
 uv run --no-sync --project tools/emu python tools/emu/ai_town_linger.py --cases build/ai-town-linger/cases.txt --exe "$GAME_EXE"
 ```
@@ -212,7 +218,10 @@ word heads the list FUN_00572c10 adds a talking player to).
   NPC over 2 off (+0x18, +0x1c), a walk there (FUN_005ded90; bugs.md 16:
   no path, the think comes aidel on); else with +0x14 > 0 its path stopped
   (FUN_00648730) and stand 8. +0x14 then counts down (below 0: reset to 0).
-  With +0x14 at 0 nothing is scheduled.
+  With +0x14 at 0 nothing is scheduled (it returns 1 with no FUN_005de080).
+  NU has no end event (mode table 0x6e2260, monster-ai.md) and the talk's
+  end (FUN_0054b9f0 -> FUN_00572f20) schedules no think, so the NPC stands
+  till a talk with it starts (FUN_00548b00 case 1 thinks next frame).
 - **Else**, with a visitor that isn't the NPC:
   - under 3 off (or over 23): path stopped; AI control +0x18 at 0 → 60
     and the player gets unit sound 0x12 (FUN_00553380: the client's
@@ -233,22 +242,70 @@ you 2 off and every 60 thinks after, and doesn't stray past 16 from
 home; talked to, it stands. Nothing on the server turns it: it faces you
 because it walked to you. (Read from the code; npcs.py has no player.)
 
+## The talker list
+
+The list behind monster data +0x30 (the visitor above reads it) is a chain
+of 12-byte nodes {talker, state, next}, the newest at the head (monsters.md
+has each function's registers). Run for real by `tools/emu/npc_talkers.py`
+on one stream of operations; `rules::NpcTalkers`
+(components/rules/ai/npc_talkers.hpp) replays it (test_npc_talkers).
+
+- **Join** (FUN_00572c10, from a talk's start, FUN_00548b00 case 1 through
+  FUN_00573020): no one is added while the talker is with a unit already
+  (FUN_00554d00: its +0x6c set and the unit at +100 found), to an NPC in
+  mode 0 or 0xc, or for a talker FUN_00535060 calls busy (exactly 1: an
+  interaction by FUN_00554100, FUN_0063c1e0 of its inventory, or player
+  data +0x4c, whose other non-zero values don't refuse). An NPC whose class
+  lacks MonStats' interact bit (FUN_00457490(class, 9)) answers 1 and adds
+  no one; Tristram's Cain (class 0x92) adds no one once a1q4's +0x93 is
+  set (FUN_00594610); a talker listed already answers 1. Else {talker,
+  state 0} goes on the head, then the hire list's roll (FUN_00576770), the
+  quest hook FUN_00543d10 and the NPC's info message (0x27). +0x93 is set
+  when a talk with Tristram Cain closes (FUN_005921b0). d2d: the item in
+  the hand and +0x93 are asked (`TalkGate::busy` / `cain_done`); its World
+  keeps no interaction or +0x4c.
+- **Chat** (FUN_00572e60, C->S 0x2f through FUN_0054b930): the talker's
+  node goes from state 0 to 1.
+- **End** (FUN_00572f20, C->S 0x30 through FUN_0054b9f0): after the quests'
+  "talk closed" (FUN_00543d50), the talker's first node in state 1 or more
+  is unlinked and its interaction reset (FUN_00554190, when FUN_00554100
+  calls it one); with the list then empty the vendor's gamble list for
+  that player goes (FUN_00537190, store.md "Gambling"). A node in state 0
+  is unlinked and reset, no gamble list touched.
+- **Gone** (FUN_00573180, from the quests that take an NPC away: Anya's
+  return FUN_005890b0, Nihlathak's leave FUN_00589340 / FUN_005893e0,
+  Jerhyn's move FUN_0059ef70 / FUN_0059f0c0, Tristram's Cain
+  FUN_005928c0, which queues FUN_00592880 instead while FUN_00572dc0 says
+  anyone's listed): every talker told (FUN_0053d6d0, DL 0x62) and reset
+  (with the flag byte 0; set, only one whose interaction FUN_00554100
+  names this NPC), the list emptied.
+- FUN_00579130 resets a talker, then unlinks its node (FUN_00572e00);
+  what its callers FUN_005350f0 / FUN_005351c0 are isn't traced.
+
 ## Checked
 
 `tools/emu/npcs.py <seed>` runs game.exe's FUN_005e7130 on the camp's
 NPCs (the game made, the camp populated), its effects hooked; `drlg-dump
 ... npcs` runs `rules::npc_think` the same way. `THINKS=150 uv run python
 diff_drlg.py 1-40 0 npcs`: 40/40.
+npcs.py's game has no quest records (objgroups.py `QUEST_STUBS` answers
+0x5448b0 and 0x5448e0 with 0), so Lut Gholein's palace InitFns 18
+and 19 make no Jerhyn and no guard there; `drlg-dump ... npcs` turns
+`Spawning::quest_records` off to match. `diff_drlg.py 1-20 40 npcs`: 20/20
+(2026-12-17).
 
 ## In d2d
 
-`rules::npc_think` (components/rules/town_npcs.hpp) is the think;
+`rules::npc_think` (components/rules/ai/town_npcs.hpp) is the think;
 `npc_patrol` (components/game/ai.cpp) drives it: stands as frames, walks
 along its path (`follow_path`) at Velocity, the special modes as S1 / S2 for their
 animation's length. The visitor: `NpcVisitor` (`npc_patrol` fills it
 from the player and the NPC's `alert`). Not here (ponytails): the greeting
-sound, the think once +0x14 runs out mid-talk, game.exe's pathers for the
-walk.
+sound, game.exe's pathers for the walk. The talker list is `World::npc_talkers`
+(by level and NPC): joined at the talk start (World::tick), chatting and ended
+by cmd::Chat, dropped on a trip or a leave (World::drop_talker); `npc_patrol`
+reads each NPC's own (`NpcHeed`), and a closed store keeps a gamble list while
+someone else is still listed.
 
 ## Act 2's town AIs — Towner and Vendor
 
@@ -295,6 +352,59 @@ Checked: `THINKS=30 diff_drlg.py 1-20 40 npcs` (npcs.py with level 40:
 act 2 made for it, the Jerhyn markers stubbed, each unit's MonAI think):
 20/20.
 
+## Flavie — MonAI Navi (58), FUN_005e7e20
+
+Flavie (navi, MonStats 266; made by FUN_006664a0 at the Blood Moor's way
+to the Cold Plains, MonPreset Act 1 row 20) is an NPC (MonStats `npc`), so
+d2d keeps her out of the fight and runs her think with the town NPCs'
+(`npc_patrol`). ECX game, EDX unit, the driver's block on the stack; AI
+control is block [0].
+
+1. Monster data +0x30 holds a talking player (FUN_00572dc0): stand 10.
+2. FUN_005ddf20(&flag) picks the player she heeds (the visitor search
+   above, FUN_005dde80; none hands back Flavie herself). That a player
+   (type 0), not busy (FUN_00535060), rand(3) on her unit seed not 0
+   (drawn only here, after the busy test) and the flag set: her greeting
+   timer (AI control +0x18) at 0 becomes 60 and she greets
+   (FUN_00553380(unit, 0x12, player): the unit sound the town NPCs'
+   heeding plays); a negative timer goes to 0, a positive one counts down
+   by 1. Stand 20.
+3. Else `FUN_005ddc30` asks the ordinary target search (`FUN_005dd610`,
+   then `d2d_unit_search` and `FUN_005dd510`) for her second hostile target.
+   It writes the target's unit distance through `FUN_00622c40`; below 25,
+   `FUN_005ddf90(4, target)` builds a mode context (`FUN_005a7e60`) and
+   starts A1 (`FUN_005a7c20`). With no target, or one at least 25 away, she
+   stands 50 frames (`FUN_005de080`). The think has no direct global write;
+   its effects are Flavie's AI-control greeting timer and unit seed, the
+   unit sound call, or the mode/event state changed by those callees. The
+   search callees read the game's unit lists and target state.
+
+- **The flag word is not set before the search** (0x5e7e62..0x5e7e66: `lea eax, [ebp-4]`,
+  `push eax`, with no store to [ebp-4] before). FUN_005ddf20 writes it only
+  when the player is under 4 off, so past 4 the gate reads whatever the
+  stack held there. Which value that usually is was not traced (the
+  driver's earlier calls at that depth). A bug, confidence high for the
+  read, the effect unknown; not yet in bugs.md. d2d takes the evident
+  intent: the flag only under 4.
+- **Her A1** (`FUN_005a7670`, the A1 mode's server function): with no skill
+  set, `FUN_005a6d50` fires her MonStats MissA1 (`rogue1`) at the mode's
+  target through `FUN_0056ecb0`, skill 0 at MonsterSkillBonus + 1, as any
+  monster's MissA1; nothing there tests for an NPC. The arrow is hers
+  (alignment 2, MonStats Align 1), so it strikes the monsters hostile to her,
+  and a kill by it is no player's (`FUN_0057e7b0`): no experience. Its blow is
+  rogue1's own 1 plus her A1 damage (0) at SrcDamage 128 / 128.
+- **d2d:** `rules::navi_think`, `TownAi::navi`. `npc_patrol` asks
+  `second_target` (`ai/search.cpp`, the merc's `FUN_005ddc30` search) for her
+  pick and starts A1 when its unit distance is below 25. A nearer secondary
+  doesn't stand in for a primary out of reach. At A1's action frame the
+  arrow is due (`NpcShot`), and `World::tick` fires it before the fight's
+  frame (`Fight::npc_shot`).
+- **Checked:** `tools/emu/navi.py` runs FUN_005e7e20 natively on 3000
+  random scenes, the stale flag word a scene input written at [ebp-4]
+  before the call; `--dump tests/navi_cases.inc` is replayed by
+  test_monster_thinks. `tools/emu/ai_good_npc.py` checks eight hand-made
+  cases of the same think.
+
 ## The Kurast Docks (level 75)
 
 The docks' DS1 holds Cain, Asheara, Alkor, Ormus and Meshif with paths
@@ -326,8 +436,24 @@ Unrelated to the town: when a room's seed step (FUN_0054f060) has its low
 than 3 made in the game's region (+0x2c4), FUN_0054ef50 makes one of the
 act's wandering monsters (table 0x731b2c by act, 0x731b30 {first, count})
 at a free spot (FUN_0054dc40, FUN_005b2f20) and adds it to list 8
-(FUN_005b1990). About 1 room in 1.1 million; d2d steps the draw only
-(objgroups.cpp ponytail). The table: 0x731b2c holds one id, 270 (rogue2, RogueScout,
+(FUN_005b1990). About 1 room in 1.1 million. The table: 0x731b2c holds one id, 270 (rogue2, RogueScout,
 GoodNpcRanged), and only act 0 has a non-zero count ({0, 1} at 0x731b30;
 acts 1..4 {0, 0}): the wanderer is always that rogue scout, only in Act 1
-(emu dump).
+(emu dump). FUN_0054ef50 draws rand(count) on the room's seed (`ECX` room
++0x6c at 0x54ef7e), one step for a count of 1, then FUN_0054dc40 with no
+unit and no entrance test, FUN_005b2f20 radius -1 mode 1.
+
+Its think, GoodNpcRanged (MonAI 60, 0x73ca18 + 60 x 16: search type 0, no
+init, think FUN_005e7ac0; ai-control.md): no target is looked for; out of
+NU it stands 5; out of town with the second target (FUN_005ddc30) under 20,
+30 % A1 at it (class 0x10f would cast Skill1: roguehire, whose AI is
+Hireable), 30 % circles 4 round it (FUN_005df7d0), else stands 10; else 20 %
+wanders 5, else stands 10. Evil monsters find it in list 8.
+
+d2d: `rules::wanderer_due`, `ObjectRooms::wanderer` (objgroups.cpp),
+`Act1Thinks::good_npc_ranged`, the `GoodNpcRanged` row (game/ai/act1.cpp,
+`no_search`); `tests/test_wanderer.cpp`, `tests/game/test_wanderer_fight.cpp`.
+Its arrows strike the monsters hostile to it and pass the players' side by: FUN_005a8730
+strikes only a unit hostile to the missile's owner (FUN_00554200) unless CollideFriend
+(missiles.md). Its A1 at the second target goes at that unit though it searched for none
+(ai.cpp's `at_second` makes the act targeted, so `ThinkCtx::use` chases it).

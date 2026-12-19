@@ -4,33 +4,46 @@
 #include "world.hpp"
 
 #include "ai.hpp"
+#include "ai/units.hpp"
 #include "character.hpp"
 #include "cues.hpp"
 #include "fight.hpp"
 #include "gamedata.hpp"
 #include "internal.hpp"
 #include "inventory.hpp"
+#include "level.hpp"
 #include "log.hpp"
+#include "loot.hpp"
+#include "npc.hpp"
 #include "npc_talk.hpp"
 #include "protocol.hpp"
+#include "spawning.hpp"
 
 #include <ambient_dip.hpp>
 #include <combat.hpp>
 #include <d2s_items.hpp>
+#include <ground_expiry.hpp>
 #include <hud_globe.hpp>
 #include <light.hpp>
 #include <melee_reach.hpp>
 #include <monster_ids.hpp>
 #include <monsters.hpp>
+#include <npc_talkers.hpp>
 #include <object_ids.hpp>
+#include <player_relations.hpp>
+#include <points.hpp>
 #include <quest_clock.hpp>
 #include <quests.hpp>
+#include <quests_act3.hpp>
+#include <quests_act5.hpp>
+#include <replenish.hpp>
 #include <rules.hpp>
 #include <shrines.hpp>
 #include <skills.hpp>
 #include <sound_ids.hpp>
 #include <town_npcs.hpp>
 #include <unit_size.hpp>
+#include <wear.hpp>
 
 #include <algorithm>
 #include <array>
@@ -40,6 +53,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <format>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -64,7 +78,7 @@ int object_op_ticks(const Npc& npc) {
     int client = -1;
     if (npc.frames[1] != 1) {
         const int need = (int(npc.frames[1]) - 1 - int(npc.loop_from[1])) * 256;
-        const int rate = object_frame_delta(npc, 1);
+        const int rate = object_frame_delta_peek(npc, 1);
         if (need <= 0) client = 0;
         else if (rate) client = (need + rate - 1) / rate;
     }
@@ -73,7 +87,7 @@ int object_op_ticks(const Npc& npc) {
     int server = 0;
     switch (npc.operate_fn) {
     case kCasket: case kShrine: case kUrn: case kChest: case kBarrel: case kExplodingBarrel: case kCorpse: case kPortal: case kSecretDoor:
-    case kWaypoint: case kSlimeDoor: case kTrapObject: case kWirtBody: case kSanctuaryPortal: case kStairs: case kBurningSoul: case kGate: case kEvilUrn:
+    case kWaypoint: case kSlimeDoor: case kTrapObject: case kWirtBody: case kSanctuaryPortal: case kStairs: case kBurningSoul: case kGate: case kEvilUrn: case kJungleStash:
         server = npc.op_frames + 1;
         break;
     case kMoldyTome: case kGibbet: case kGidbinnAltar: case kJournal: case kSewerLever: case kHellforge: case kCompellingOrb: case kAncientsDoor:
@@ -88,6 +102,37 @@ int object_op_ticks(const Npc& npc) {
     return client < 0 ? server : std::min(server, client);
 }
 
+// Who killed a player, as the slain message names it (FUN_0049eb10's by +7): "" for none.
+auto World::killer_name(const Fight::Hero::Striker& killer) const -> std::string {
+    if (killer.kind == 0) {                                  // a player: their name (FUN_0054d8a0, 0x54d91f)
+        const auto found = std::ranges::find(players, killer.id, [](const auto& player) { return player->id; });
+        return found != players.end() ? (*found)->character.name : std::string{};
+    }
+    if (killer.kind == 1) {
+        // FUN_0054d8a0 puts a monster killer owned by a player on that player (FUN_0058f0d0, 0x54d8a0..0x54d8d6).
+        if (const auto* owner = fight.pet_owner(killer.id)) return owner->character.name;
+        const auto found = std::ranges::find(fight.monsters, killer.id, &Monster::id);
+        if (found == fight.monsters.end()) return {};
+        if (found->super >= 0 && std::size_t(found->super) < game_data->superuniques.size()) return game_data->superuniques[std::size_t(found->super)].name;
+        if (found->type < 0 || std::size_t(found->type) >= game_data->monsters.types.size()) return {};
+        const auto& key = game_data->monsters.types[std::size_t(found->type)].name_key;
+        const auto text = lookup_string(*game_data, key);
+        return text ? u16_to_utf8(*text) : key;
+    }
+    if (killer.kind == 2 && game_data->builder) {
+        if (killer.id == d2d::rules::object_ids::kExplodingBarrel) return string_id(*game_data, 0xc98);
+        const auto& builder = *game_data->builder;
+        if (const auto row = builder.obj_row.find(std::to_string(killer.id)); row != builder.obj_row.end()) {
+            const std::string key(builder.objects.get(row->second, "Name"));
+            const auto text = lookup_string(*game_data, key);
+            return text ? u16_to_utf8(*text) : key;
+        }
+    }
+    return {};
+}
+
+// A town NPC's greeting row (FUN_004e0590, `kind` as rules::greeting_row), never the
+// one it said last (twenty draws), 0 none.
 auto World::greet_sound(const Npc& npc, int kind) -> int {
         const auto* greeting = d2d::rules::sound_ids::greeting_of(npc.hc_idx);
         if (!greeting) return 0;
@@ -116,25 +161,54 @@ auto World::greet_sound(const Npc& npc, int kind) -> int {
 // goes OP till event 1 at FrameCnt1 + 1 frames takes it ON (FUN_00581490);
 // one that comes while it's still OP queues nothing more (bugs.md #52).
 // Event 1 first when both fall on a frame. Only on the player's level.
-// ponytail: the object seed's steps fall in d2d's order of the game's object
-// rolls (levels built on demand), and the first is timed from the player's
-// first tick on the level, not the room's coming up.
-auto World::fissure_frame(std::uint32_t now_ms) -> void {
-        for (std::size_t index = 0; index < level->npcs.size() && index < npc_states.size(); ++index) {
-            const auto& npc = level->npcs[index];
+// A fissure is made as its room comes up (a preset unit, FUN_005559a0), and
+// its init queues the first eruption then: its clock starts on the first
+// frame its room is up (a level no rooms are kept for: at once).
+// The eruptions due in one frame go in the order they were filed: FUN_005414d0
+// walks the frame's bucket from its head, and FUN_005416b0 puts a timer at
+// the tail (game-frontier.md "The event lists"), so each draw of the object
+// seed falls to the fissure filed first, not the first in the level's list.
+// They come after the frame's commands and the players' and monsters' turns:
+// the server loop dispatches every queued packet (FUN_0052cfe0 -> FUN_0053f3d0
+// -> FUN_0054d750) before the frame (FUN_0052fc20 -> FUN_0052d870), whose
+// FUN_005414d0 runs the objects' class (3) after the players' (0) and the
+// monsters' (1), so an operate's draw of the object seed (a walk's arrival, a
+// click) goes first. A level over the edge with rooms in play runs its own.
+auto World::fissure_frame(const Level& fissure_level, std::vector<UnitState>& states, bool kept, std::uint32_t now_ms) -> void {
+        const auto in_play = fight.spawning.levels.find(&fissure_level);
+        const auto room_up = [&](const Npc& fissure_npc) {
+            if (in_play == fight.spawning.levels.end()) return kept;
+            const auto& up_rooms = in_play->second.rooms_up;
+            const int room = room_of(fissure_level, fissure_npc.x, fissure_npc.y);
+            return room < 0 || (std::size_t(room) < up_rooms.size() && up_rooms[std::size_t(room)]);
+        };
+        std::vector<std::pair<std::uint64_t, std::size_t>> due;   // (filed, its index) of each eruption due now
+        for (std::size_t index = 0; index < fissure_level.npcs.size() && index < states.size(); ++index) {
+            const auto& npc = fissure_level.npcs[index];
             if (npc.erupts < 0) continue;
-            auto [entry, fresh] = fissures.try_emplace({ level, int(index) });
+            if (!fissures.contains(std::pair{ &fissure_level, int(index) }) && !room_up(npc)) continue;
+            auto [entry, fresh] = fissures.try_emplace({ &fissure_level, int(index) });
             auto& fissure = entry->second;
-            auto& state = npc_states[index];
-            if (fresh) fissure.next_ms = now_ms + std::uint32_t(npc.erupts) * kTickMs;
-            if (fissure.on_ms && now_ms >= fissure.on_ms) {
+            auto& state = states[index];
+            if (fresh) {
+                fissure.next_ms = now_ms + std::uint32_t(npc.erupts) * kTickMs;
+                fissure.filed = ++timers_filed;
+            }
+            if (fissure.on_ms && now_ms >= fissure.on_ms) {   // event 1 before the eruption it was filed before
                 state.mode = "ON";
                 state.mode_ms = std::exchange(fissure.on_ms, 0);
             }
-            if (fissure.stopped || now_ms < fissure.next_ms) continue;
+            if (!fissure.stopped && now_ms >= fissure.next_ms) due.emplace_back(fissure.filed, index);
+        }
+        std::ranges::sort(due);
+        for (const auto& [filed, index] : due) {
+            const auto& npc = fissure_level.npcs[index];
+            auto& fissure = fissures[{ &fissure_level, int(index) }];
+            auto& state = states[index];
             if (state.mode == "OP") { fissure.stopped = true; continue; }
             const std::uint32_t at_ms = fissure.next_ms;
             fissure.next_ms = at_ms + std::uint32_t(fight.spawning.objects.next() % 250 + 25) * kTickMs;
+            fissure.filed = ++timers_filed;
             fissure.on_ms = at_ms + std::uint32_t(npc.op_frames + 1) * kTickMs;
             state.mode = "OP";
             state.mode_ms = at_ms;
@@ -151,7 +225,8 @@ auto World::footstep_frame(std::uint32_t tick_ms) -> void {
         const bool run_on = actor->running && actor->character.stats.values[d2d::d2s::kStamina] > 0;   // RN as drawn, in town too
         const bool run = run_on && !in_town(level);
         const auto& anim = fight.player_anim(run_on ? kModeRN : in_town(level) ? kModeTW : kModeWL);
-        const int rate = std::max(d2d::rules::moving_anim_rate(run_on, walk_percent(*actor, tick_ms)), 1);
+        const auto look = fight.player_disguise(run_on ? kModeRN : kModeWL);
+        const int rate = std::max(d2d::rules::moving_anim_rate_base(game_data->move_anim_base(look, run_on), walk_percent(*actor, tick_ms)), 1);
         const int length = int(anim.frames ? anim.frames : anim.cof_frames) * 256, count = 2;
         const int pos = int((tick_ms - actor->walk_from_ms) / 40) * rate % std::max(length, 1);
         if (!footfall(pos, rate, length, count, 0)) return;
@@ -177,7 +252,8 @@ auto World::walk_percent(const GameData& data, int save_class, bool run, int frw
 
 auto World::walk_percent(const Player& player, std::uint32_t now_ms) const -> int {
         const bool run = player.running && player.character.stats.values[d2d::d2s::kStamina] > 0;
-        return walk_percent(*game_data, player.character.character_class, run, player.player_combat.frw, now_ms < player.chilled, player.player_combat.velocity_pct);
+        const int slowed = now_ms < player.slow_until ? player.slow_speed : 0;   // state 0x18's -velocitypercent (Hero::slow_speed)
+        return walk_percent(*game_data, player.character.character_class, run, player.player_combat.frw, now_ms < player.chilled, player.player_combat.velocity_pct - slowed);
     }
 
 // A frame's stamina (FUN_00580c20 / FUN_00580810 event 3): a run outside
@@ -209,6 +285,128 @@ auto World::life_update_frame(std::uint32_t tick_ms) -> void {
         d2d::rules::life_update_frame(actor->life_sent, int(values[d2s::kLife] >> 8), int(values[d2s::kMaxLife] >> 8), life_percent, mana_percent);
     }
 
+// The floors' items' time (items-lifecycle.md "Ground items' time"). An item
+// takes its deadline as it lands (FUN_00558aa0 / FUN_00554a30 ->
+// FUN_00558a10): here, on the first pass after. When the room holding it is released (FUN_0052d240 ->
+// FUN_005433f0 -> FUN_00542e10: sweep_idle_rooms) it is kept as a record
+// with a fresh one (FUN_00541b10); when the room comes up again
+// (FUN_0052d160 -> FUN_00542b40 -> FUN_00541ac0 / FUN_00541990) it is gone if
+// that ran out, else lies on with at least 15000 frames. Every 1500th frame
+// (FUN_0052d310) the sweep takes the items in rooms that are up whose time
+// has come (FUN_00558b90) and the kept ones past theirs (FUN_00542ac0). A
+// game joined on a game.exe host is that host's to sweep.
+// `rooms_came_up`: the pass right after rooms come up (ground_rooms_up):
+// new items take their deadline and kept ones in rooms now up wake or go,
+// before anyone can pick them up; no item sleeps and nothing is swept.
+// A woken item is a new unit (FUN_00541990 -> d2d_item_from_record): the
+// game's next item id (FUN_00558cb0). A room's come back oldest first: its
+// unit list is pushed at the head (0x533784), its release walks it from
+// there and pushes each record at the kept list's head (FUN_00541b10), and
+// FUN_00541ac0 walks that from its head; d2d's floor is in drop order.
+auto World::ground_expiry_frame(std::uint32_t frame, bool rooms_came_up) -> void {
+        if (fight.remote_monsters) return;
+        const bool sweep = !rooms_came_up && d2d::rules::ground_sweep_frame(frame);
+        const auto sweep_floor = [&](const Level* floor_level, std::vector<Loot::GroundItem>& items) {
+            if (!floor_level) return;
+            const auto state = fight.spawning.levels.find(floor_level);
+            // A level with no rooms brought up (none populated) has none to release: all up.
+            const std::vector<bool>* live = state != fight.spawning.levels.end() && !state->second.live.empty() ? &state->second.live : nullptr;
+            std::erase_if(items, [&](Loot::GroundItem& lying) {
+                const auto deadline = [&] { return d2d::rules::ground_deadline(d2d::rules::ground_life(game_data->rules, lying.item, lying.gold), frame); };
+                if (!lying.timed) { lying.expires = deadline(); lying.timed = true; }
+                if (lying.room == -2) lying.room = room_of(*floor_level, lying.x, lying.y);
+                const bool room_up = !live || (lying.room >= 0 && std::size_t(lying.room) < live->size() && (*live)[std::size_t(lying.room)]);
+                if (lying.asleep && room_up) {
+                    const auto woke = d2d::rules::ground_wake(lying.expires, frame);
+                    if (!woke) return true;
+                    lying.expires = *woke;
+                    lying.asleep = false;
+                    lying.id = lying.item.id = loot.next_id++;
+                } else if (!lying.asleep && !room_up && !rooms_came_up) {
+                    lying.expires = deadline();
+                    lying.asleep = true;
+                }
+                if (!sweep) return false;
+                return lying.asleep ? d2d::rules::asleep_due(lying.expires, frame) : d2d::rules::ground_due(lying.expires, frame);
+            });
+        };
+        sweep_floor(loot.ground_level, loot.ground);
+        for (auto& [kept_level, items] : loot.kept) sweep_floor(kept_level, items);
+    }
+
+// A client makes its player on S->C 0x59 (FUN_00466200) after the act's rooms
+// and units (FUN_0053a2f0): at a game's start (a joiner's on its join) and in
+// each new act, the old act freed (FUN_0044e100). Its unit seed is any client
+// unit's (FUN_00465fd0): {1, 666}, then its room's seed stepped once.
+auto World::make_client_players() -> void {
+        for (const auto& player : players)
+            if (here(*player) && !player->player.client_seeded) {
+                player->player.client_seed = client_unit_seed(*level, room_of(*level, player->player.x, player->player.y));
+                player->player.client_seeded = true;
+            }
+    }
+
+// game.exe brings rooms up inside a server frame (FUN_0052d870 -> FUN_0052d160),
+// after its count: this tick's last frame, or the next one when the tick has
+// stepped none.
+auto World::ground_rooms_up() -> void {
+        ground_expiry_frame(day_frames.empty() ? quest_clock.frame + 1 : quest_clock.frame, true);
+    }
+
+// The items' timers, kind 3 (FUN_00541320 -> FUN_00562da0 -> FUN_00562d30): one
+// due this frame gives its item a point of durability or quantity. A point
+// that mends a broken item (FUN_0055f900) puts its stats back on
+// (FUN_0055d970 -> FUN_0063d1d0, then FUN_0055dbc0).
+// The merc's items run too (game.exe's timer is on any item unit), never
+// mended: an item's owner id (item data +0xc) is its inventory's owner only
+// when that's a player (FUN_0063afd0), else -1.
+auto World::replenish_frame(std::uint32_t tick_ms) -> void {
+        const auto& tables = game_data->rules;
+        bool mended = false;
+        const auto due = [&](d2d::d2s::Item& item, bool owned) {
+            return item.replenish_in > 0 && --item.replenish_in == 0 && d2d::rules::replenish_fire(tables, item, owned);
+        };
+        for (auto& item : actor->character.items)
+            if (due(item, true)) { d2d::rules::wield_enters(tables, actor->character.items, item); mended = true; }
+        bool held_mended = false;
+        if (actor->held) held_mended = due(*actor->held, true);
+        for (auto& item : actor->character.merc_items) (void)due(item, false);
+        for (auto& page : actor->store.tabs) for (auto& item : page) (void)due(item, false);   // the vendor's window: its stock
+        if (mended) settle_requirements(*game_data, actor->character);
+        if (mended || held_mended) hand_skills(tick_ms);   // FUN_0055f900 -> FUN_0055c5c0, an owner's item
+    }
+
+// The same for what lies on the floors, every level's, never mended: an
+// item leaving its inventory gets owner id -1 (FUN_0063aaf0 -> FUN_00629ed0).
+// And the vendors' stock kept between trades, their gamble lists too (the
+// NPC's inventory: owner id -1, as the merc's).
+auto World::replenish_ground_frame() -> void {
+        const auto due = [&](d2d::d2s::Item& item) {
+            if (item.replenish_in > 0 && --item.replenish_in == 0) (void)d2d::rules::replenish_fire(game_data->rules, item, false);
+        };
+        for (auto& lying : loot.ground) due(lying.item);
+        for (auto& [floor, items] : loot.kept) for (auto& lying : items) due(lying.item);
+        for (auto& [vendor, stock] : stocks) for (auto& page : stock.tabs) for (auto& item : page) due(item);
+        for (auto& [vendor, stock] : kept_gambles) for (auto& page : stock.tabs) for (auto& item : page) due(item);
+    }
+
+auto World::drop_new_gold() -> void {
+        for (auto& [floor, state] : fight.spawning.levels) {
+            if (fight.remote_monsters) state.gold.clear();
+            for (const auto& [at_x, at_y, coins] : state.gold) {
+                Loot::GroundItem pile;
+                pile.item.code = "gld";
+                pile.gold = coins;
+                pile.label = std::to_string(coins) + " Gold";
+                pile.x = (float(at_x) + 0.5f) / 5;
+                pile.y = (float(at_y) + 0.5f) / 5;
+                loot.number(pile);
+                (floor == loot.ground_level ? loot.ground : loot.kept[floor]).push_back(std::move(pile));
+            }
+            state.gold.clear();
+        }
+    }
+
 auto World::stamina_frame() -> void {
         using namespace d2d::d2s;
         if (fight.dead()) return;
@@ -229,14 +427,29 @@ auto World::stamina_frame() -> void {
 
 // Runs one game frame with these orders; it also steps the day and the environment's
 // intensity for the player's act and level (FUN_0061bb80).
+// The client runs the look for its own player's level only (split levels: a lead elsewhere looks at nothing here).
+auto World::look_viewer() const -> const UnitState* { return here(lead()) ? &lead().player : nullptr; }
+
 auto World::tick(std::span<const Order> orders, std::uint32_t now_ms, std::uint32_t last_ms) -> void {
         // The day moves a frame a tick (40 ms); a stall doesn't fast-forward it.
         if (now_ms - day_at > 1000) day_at = now_ms;
         day_frames.clear();
         for (; now_ms - day_at >= kTickMs; day_at += kTickMs) day_frames.push_back(day_at);
+        auto sweep_rooms = [&] {
+            std::vector<RoomPosition> room_positions;
+            room_positions.reserve(players.size());
+            for (const auto& player : players)
+                room_positions.push_back({ level_of(*player), player->player.x, player->player.y });
+            for (std::size_t at = 0; at < day_frames.size(); ++at) {
+                sweep_idle_rooms(*game_data, fight.spawning, room_positions);
+                step_client_ring(*game_data, fight.spawning, room_positions);   // each active act's client frame (FUN_0044c790 -> FUN_0061b920)
+                ground_expiry_frame(quest_clock.frame - std::uint32_t(day_frames.size() - 1 - at));   // FUN_0052d310, last in the frame
+            }
+        };
         first_turn = true;
         if (!split_levels) {
             tick_level(orders, now_ms, last_ms);
+            sweep_rooms();
             gidbinn_due = false;                             // a3q3's one look (FUN_005b9a30): this tick's turns only
             hand_out_announced();
             if (turn_done) turn_done();
@@ -262,6 +475,7 @@ auto World::tick(std::span<const Order> orders, std::uint32_t now_ms, std::uint3
             for (const auto slot : slots) { ticked[slot] = true; fight.heroes.push_back(everyone[slot].get()); players.push_back(std::move(everyone[slot])); }
             elsewhere.clear();
             for (const auto& other : everyone) if (other) elsewhere.push_back(other.get());
+            fight.players_elsewhere = int(elsewhere.size());   // game_players: the whole game's, not this level's
             swap_to(turn);
             if (turn == lead_level) fight.kills.insert(fight.kills.begin(), between.begin(), between.end());
             act_as(*players.front());
@@ -271,20 +485,41 @@ auto World::tick(std::span<const Order> orders, std::uint32_t now_ms, std::uint3
             first_turn = false;
         }
         elsewhere.clear();
+        fight.players_elsewhere = 0;
         gidbinn_due = false;                                 // a3q3's one look (FUN_005b9a30): on the altar's level's turn, or none
         players = std::move(everyone);
         fight.heroes = std::move(all_heroes);
         act_as(lead());
         swap_to(lead().on_level);                                  // the host's screen: where its player is now
+        sweep_rooms();
         hand_out_announced();                                // the joiners have them in their next View
     }
 
+// A player's chat line skips a listener who squelched them (the
+// listener's flag 4 toward the speaker) and one the speaker set "not
+// heard" (the speaker's flag 2 toward the listener): C->S 0x15's callback
+// FUN_0054a470 (FUN_0055b300 at 0x54a4bc and 0x54a4cb), before S->C 0x26.
+// Its third skip (FUN_0054a420, asked of both: interacting with a player
+// other than the one asked, FUN_00554100's type 0) never comes in d2d: a
+// type-0 interaction is only FUN_00566e60's (two players in town, from
+// FUN_00548b00 case 0), the start of a trade, and d2d has no trade between
+// players (player-frontier.md, FUN_00566b30).
 auto World::hand_out_announced() -> void {
         if (announced.empty()) return;
-        for (auto& player : players) for (const auto& message : announced) player->events.push_back(message);
+        for (auto& player : players)
+            for (const auto& message : announced) {
+                if (message.speaker >= 0 && message.speaker != player->id) {
+                    const Player* speaker = player_by_id(message.speaker);
+                    if (player->relations.get(player->id, message.speaker, d2d::rules::kRelationSquelched) != 0) continue;
+                    if (speaker && speaker->relations.get(message.speaker, player->id, d2d::rules::kRelationNotHeard) != 0) continue;
+                }
+                player->events.push_back(message);
+            }
         announced.clear();
     }
 
+// Runs one server frame for the current level: commands, NPCs, combat,
+// quests, objects, travel, drops, sounds and the resulting player events.
 auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std::uint32_t last_ms) -> void {
         const float elapsed = float(now_ms - last_ms) / 1000.f;
         now = now_ms;
@@ -301,9 +536,11 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
         let_far_levels_go(now_ms);                       // a handheld's heap: a level far behind goes (travel.cpp)
         if (!in_town(level)) each_player([](Player& player) { player.greeted.clear(); });   // FUN_004b3e10: out of town, all greet again
         fight.spawning.game_quests = game_bits;          // the town markers' inits read them as rooms come up
-        // a3q7: the Dark Wanderer gone (ai/act3.cpp) marks every player in act 3 (FUN_005bd260: word 0x20 bit 0, if missing).
+        fight.spawning.tombs_open = tombs.open;          // and a2q4's palace objects the Seven Tombs record
+        fight.spawning.tombs_state = tombs.state;
+        // a3q7: the Dark Wanderer dead (ai/act3.cpp) marks every player in act 3 (FUN_005bd260: word 0x20 bit 0, if missing).
         if (d2d::rules::level_act(level->id) == 2
-            && std::ranges::any_of(fight.monsters, [](const Monster& monster) { return monster.gone && monster.type == d2d::rules::monster_ids::kDarkWanderer; }))
+            && std::ranges::any_of(fight.monsters, [](const Monster& monster) { return !monster.alive() && monster.type == d2d::rules::monster_ids::kDarkWanderer; }))
             each_player([&](Player&) { if (!d2d::rules::quest::bit(quests(), 0x20, 0)) d2d::rules::quest::set(quests(), 0x20, 0); });
         // FUN_005bd390, once a game: round where he went (0x741538's
         // (dx, dy), from index `quest seed & 1`: 7 or 8; index 7 repeats
@@ -311,37 +548,55 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
         // gone 27 frames on (InitFn 59), two ticks after he goes (the record's
         // timer, FUN_005bd4a0), each at the spot FUN_00545340 finds round it
         // (size 3, mask 0x3f11, 100 rings: Level::free_area); none, not made.
-        if (const auto wanderer = std::ranges::find_if(fight.monsters, [](const Monster& monster) { return monster.gone && monster.type == d2d::rules::monster_ids::kDarkWanderer; });
+        // The mask's unit bits meet whoever stands there: on the player's own
+        // level its players, mercs, NPCs and monsters (loot.units_at).
+        if (const auto wanderer = std::ranges::find_if(fight.monsters, [](const Monster& monster) { return !monster.alive() && monster.type == d2d::rules::monster_ids::kDarkWanderer; });
             !afterglow_made && wanderer != fight.monsters.end() && !game_data->afterglow.code.empty()) {
             if (afterglow_in == 0 && !afterglow_due) afterglow_in = d2d::rules::quest_timer_steps(2);
         }
-        if (const auto wanderer = std::ranges::find_if(fight.monsters, [](const Monster& monster) { return monster.gone && monster.type == d2d::rules::monster_ids::kDarkWanderer; });
+        if (const auto wanderer = std::ranges::find_if(fight.monsters, [](const Monster& monster) { return !monster.alive() && monster.type == d2d::rules::monster_ids::kDarkWanderer; });
             !afterglow_made && afterglow_due && wanderer != fight.monsters.end()) {
             afterglow_made = true;
             cues.cue_on(unit_key(kSoundOnMonster, wanderer->id), "object_wanderer_fissure", now_ms, wanderer->unit.x, wanderer->unit.y);
             static constexpr std::array<std::pair<int, int>, 8> kAround{ { { -3, -3 }, { -3, 0 }, { -3, 3 }, { 0, -3 }, { 0, 3 }, { 3, -3 }, { 3, 0 }, { -3, 3 } } };
             const int from_x = int(std::floor(wanderer->unit.x * 5)), from_y = int(std::floor(wanderer->unit.y * 5));
+            Crowd glow_crowd;
+            if (fight.mon_level == level) {
+                for (const auto& one : players) {
+                    glow_crowd.units.push_back(&one->player);
+                    if (one->merc) glow_crowd.units.push_back(&one->merc->unit);
+                }
+                for (std::size_t npc_at = 0; npc_at < npc_states.size() && npc_at < level->npcs.size(); ++npc_at)
+                    if (level->npcs[npc_at].root != "objects" && !npc_states[npc_at].hidden) glow_crowd.units.push_back(&npc_states[npc_at]);
+                for (const auto& monster : fight.monsters)
+                    if (monster.targetable()) glow_crowd.units.push_back(&monster.unit);
+            }
+            loot.standing = &glow_crowd;
+            const std::function<int(int, int)> glow_units = [&](int at_x, int at_y) { return loot.units_at(at_x, at_y); };
             for (auto at = std::size_t(fight.spawning.quests.next() & 1); at < kAround.size(); ++at)
-                if (const auto spot = fight.mon_level->free_area(from_x + kAround[at].first, from_y + kAround[at].second, 3, 0x3f11, 100))   // his level, though the player's left it
+                if (const auto spot = fight.mon_level->free_area(from_x + kAround[at].first, from_y + kAround[at].second, 3, 0x3f11, 100, glow_units))   // his level, though the player's left it
                     fires.push_back({ fight.mon_level, &game_data->afterglow, (float(spot->first) + 0.5f) / 5, (float(spot->second) + 0.5f) / 5, now_ms, now_ms + 27 * kTickMs });
+            loot.standing = nullptr;
             d2d::log::info("the Dark Wanderer's afterglow: {}", std::ranges::count(fires, &game_data->afterglow, &Fire::npc));
         }
         std::erase_if(fires, [&](const Fire& fire) { return fire.gone && now_ms >= fire.gone; });
         if (level != wanted_near) { want_nearby(*game_data, *level); wanted_near = level; }
         each_player([&](Player&) { item_ids(); });
         // This tick's day frames (tick): the day and the quests' timers step
-        // once a tick, in the first turn; every turn's players each frame.
-        // ponytail: split levels run the quest timers (act1_tick, act2_tick)
-        // in the first turn's level only; their level tests see that one.
+        // once a tick, in the first turn; every turn's players each frame. A
+        // timer's level test asks each player's level (each_in_game, level_of);
+        // Tyrael's think runs in his own level's turn.
         const std::uint32_t day_end = day_at;
         for (const std::uint32_t frame_at : day_frames) {
             day_at = frame_at;
             if (first_turn) {
                 day.step(act(), level->id);
+                replenish_ground_frame();
                 const bool quest_step = quest_clock.frame_step();   // the quest timers: every 20th frame (FUN_0052d870)
                 credit_party([&] { act1_tick(); act2_tick(); if (quest_step) { act1_quest_step(); act2_quest_step(); act3_quest_step(); act4_quest_step(); act5_quest_step(); } });
             }
-            each_player([&](Player&) { stamina_frame(); life_update_frame(frame_at); footstep_frame(frame_at); find_voice(frame_at); });
+            tyrael_frame();
+            each_player([&](Player&) { stamina_frame(); replenish_frame(frame_at); life_update_frame(frame_at); footstep_frame(frame_at); find_voice(frame_at); });
         }
         day_at = day_end;
         each_player([&](Player& player) {
@@ -373,15 +628,18 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
             const auto& npc = key.first->npcs[npc_index];
             const int reset = npc.operate_fn == d2d::rules::operate_fn::kShrine && std::size_t(npc.shrine) < game_data->shrines.size() ? game_data->shrines[std::size_t(npc.shrine)].reset : 0;
             const bool back = reset > 0 && now_ms - when_ms >= d2d::rules::shrine_reset_frames(reset) * kTickMs;
+            const auto on_ticks = object_op_ticks(npc);
+            const bool never_on = on_ticks < 0;
+            const std::uint32_t on_ms = never_on ? 0 : when_ms + std::uint32_t(on_ticks) * kTickMs;
+            const bool opening = never_on || now_ms < on_ms;
+            const std::string_view mode = back ? std::string_view{} : opening ? "OP" : "ON";
+            const bool solid = (npc.collision >> mode_index(mode.empty() ? npc.mode : mode) & 1) != 0;
+            // Its footprint in the new mode (ON: FUN_00623830 when HasCollision2 is off; jugs q4 / q5, xj).
+            // On another level too: the server ends the mode whoever's near (its room stays up), so
+            // the footprint changes as OP turns ON (since the last tick) or as the shrine's back.
+            if (key.first != level && (back || (!never_on && last_ms < on_ms && on_ms <= now_ms))) set_footprint(*key.first, npc, solid);
             if (key.first == level && npc_index < npc_states.size()) {
-                const auto on_ticks = object_op_ticks(npc);
-                const bool never_on = on_ticks < 0;
-                const std::uint32_t on_ms = never_on ? 0 : when_ms + std::uint32_t(on_ticks) * kTickMs;
-                const bool opening = never_on || now_ms < on_ms;
-                const std::string_view mode = back ? std::string_view{} : opening ? "OP" : "ON";
-                // Its footprint in the new mode (ON: FUN_00623830 when HasCollision2 is off; jugs q4 / q5, xj).
-                // ponytail: on this level's tick only; one left mid-OP keeps OP's until it's back in view.
-                if (npc_states[npc_index].mode != mode) set_footprint(*level, npc, npc.collision >> mode_index(mode.empty() ? npc.mode : mode) & 1);
+                if (npc_states[npc_index].mode != mode) set_footprint(*level, npc, solid);
                 npc_states[npc_index].mode = mode;
                 npc_states[npc_index].mode_ms = back ? now_ms : opening ? when_ms : on_ms;   // its animation runs from the mode's start
                 // Its message overhead (ShrMsgN, 3683 + row: FUN_00661110 on
@@ -390,11 +648,12 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
             }
             entry = back ? operated.erase(entry) : std::next(entry);
         }
-        fissure_frame(now_ms);
+        object_events_frame(now_ms);
         slime_doors_on(now_ms);
-        for (const auto& [key, door] : doors)                  // doors in the mode they were left in
+        // Doors in the mode they were left in, animated from the hover if there is one (a click's new Door drops it), else the click.
+        for (const auto& [key, door] : doors)
             if (key.first == level && std::size_t(key.second) < npc_states.size())
-                std::tie(npc_states[std::size_t(key.second)].mode, npc_states[std::size_t(key.second)].mode_ms) = std::pair{ kObjectModes[std::size_t(door.mode)], door.when };
+                std::tie(npc_states[std::size_t(key.second)].mode, npc_states[std::size_t(key.second)].mode_ms) = std::pair{ kObjectModes[std::size_t(door.mode)], door.hovered.value_or(door.when) };
         // The Rogue camp's bonfire (and three sound emitters): the client sets
         // EnvEffect objects NU by day, OP otherwise, at birth and each time the
         // day's type changes (FUN_004bc5e0 via FUN_004bc720 / FUN_004646c0).
@@ -410,8 +669,17 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
         for (std::size_t i = 0; i < npc_states.size() && i < level->npcs.size(); ++i)
             if (level->npcs[i].root != "objects" && !npc_states[i].hidden) crowd.units.push_back(&npc_states[i]);
         bool in_moor = !in_town(level);           // outside: this level's monsters are about
+        // ...or a town's own: a pet's young made there (Fight::enter) think, walk and strike as anywhere.
+        const auto monsters_about = [&] { return in_moor || (level == fight.mon_level && !fight.monsters.empty()); };
         const Level* tick_level = level;
-        if (in_moor) fight.crowd(crowd);       // the monsters around the player
+        // A barricade door's death opens its blocker on the level it died on: the kills so far here, before a
+        // command below (a respawn) or a warp or portal moves `level`; the fight's own after it (below).
+        std::size_t barricade_kills = 0;
+        const auto open_barricades = [&] {
+            for (; !hosted_quests && barricade_kills < fight.kills.size(); ++barricade_kills) barricade_broken(fight.kills[barricade_kills], now_ms);
+        };
+        open_barricades();
+        if (monsters_about()) fight.crowd(crowd);   // the monsters around the player
         loot.standing = &crowd;                // FUN_00555da0: this level's 0x1000 / 0x2000
         drop_wirt_gold(now_ms);
         // Dead: the death plays out, then Resurrect respawns in camp; a
@@ -448,27 +716,58 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
                     death_penalty(now_ms);
                     actor->interact_npc = -1;
                     actor->character.header.status |= 0x08;   // the save's died bit (FUN_00580ec0: FUN_00538650 with 8 at 00580f7c)
-                    if (split_levels) { announce({ ev::Message::slain, actor->character.name, {} }); d2d::log::info("{} died", actor->character.name); }   // ponytail: the killer's name (game.exe's "was slain by")
+                    // The slain message (FUN_00580ec0 -> FUN_0054d8a0) goes out only with a killer, named as
+                    // the client's FUN_0049eb10 shows it: a monster's MonStats NameStr or its SuperUnique's
+                    // name, an object's Objects.txt Name ("an Exploding Barrel", 0xc98, for object 0xb).
+                    // The killer is the striker of the record that took the life under one point (Fight::hurt_side
+                    // walks the frame's blows in landing order). FUN_0054d8a0 swaps a monster killer for its owner (FUN_0058f0d0)
+                    // only when that owner is a player: another player's pet (killer_name); a monster's owner
+                    // (party_owner) is a monster, so that killer stands as it is.
+                    if (const auto killer = killer_name(actor->killer); split_levels && !killer.empty()) {
+                        announce({ ev::Message::slain, actor->character.name, killer });
+                        d2d::log::info("{} was slain by {}", actor->character.name, killer);
+                    }
                 }
-                if (actor->pmode == kModeDD) { if (shared_screen()) become_ghost(player); else make_corpse(); }   // co-op (one screen): a ghost, the gear kept; a screen of one's own: a corpse, as game.exe
+                if (actor->pmode == kModeDD) { if (shared_screen()) become_ghost(player); else make_corpse(now_ms); }   // co-op (one screen): a ghost, the gear kept; a screen of one's own: a corpse, as game.exe
                 actor->last_pmode = actor->pmode;
             }
             for (const auto& command : cmds) if (std::holds_alternative<cmd::Say>(command)) apply(command, now_ms);   // the dead chat too
             if (!fight.dead() || actor->ghost) {
-            const bool busy = actor->pmode >= 0 && !actor->ghost;
             for (const auto& command : cmds) {
                 if (std::holds_alternative<cmd::Resurrect>(command) || std::holds_alternative<cmd::Say>(command)) continue;
                 if (actor->ghost && !std::holds_alternative<cmd::Move>(command) && !std::holds_alternative<cmd::Run>(command)) continue;   // a ghost only walks
+                const auto worn = [&] {
+                    std::vector<std::pair<std::uint32_t, int>> worn_now;
+                    for (const auto& item : actor->character.items)
+                        if (item.location == d2d::d2s::item_location::kEquipped) worn_now.emplace_back(item.id, item.slot + (item.wielded ? 0x100 : 0));
+                    return worn_now;
+                };
+                const auto worn_before = worn();
+                const auto header_before = actor->character.header.weapon_set;
                 apply(command, now_ms);
                 // ItemMode.cpp's server moves end with FUN_0055dbc0: a hand's or body
                 // slot's item off (FUN_00560cd0) or on (FUN_005606b0 ..), into the
                 // inventory (FUN_00560200), the weapon switch (FUN_005616a0), a mend
-                // (FUN_0055f900).
-                if (std::holds_alternative<cmd::ToBody>(command) || std::holds_alternative<cmd::ToCursor>(command) || std::holds_alternative<cmd::ToGrid>(command)
-                    || std::holds_alternative<cmd::SwapWeapons>(command) || std::holds_alternative<cmd::Buy>(command) || std::holds_alternative<cmd::Sell>(command)
+                // (FUN_0055f900); d2d's EquipFromBag is a body slot's item on.
+                if (std::holds_alternative<cmd::ToBody>(command) || std::holds_alternative<cmd::EquipFromBag>(command) || std::holds_alternative<cmd::ToCursor>(command)
+                    || std::holds_alternative<cmd::ToGrid>(command) || std::holds_alternative<cmd::SwapWeapons>(command) || std::holds_alternative<cmd::Buy>(command) || std::holds_alternative<cmd::Sell>(command)
                     || std::holds_alternative<cmd::Repair>(command))
                     settle_requirements(*game_data, actor->character);
+                // A body slot's item off or on and the weapon switch then run the hand-skill
+                // pass (FUN_00560cd0, FUN_005606b0, FUN_00560f00, FUN_00561220, FUN_00563d20,
+                // FUN_005616a0 -> FUN_0055c5c0); a mend's is in deal / replenish_frame.
+                if (worn() != worn_before || actor->character.header.weapon_set != header_before) {
+                    hand_skills(now_ms);
+                    fight.gear_worn(now_ms);
+                    // A later cast in this batch picks its missile by the weapon class (Fight::skill_missile): refresh it as update_fighters does.
+                    const auto* wielded = d2d::rules::wielded_weapon(game_data->rules, actor->character.items);
+                    const auto base = wielded ? game_data->rules.item_base.find(wielded->code) : game_data->rules.item_base.end();
+                    actor->player_combat.bow = wielded && base != game_data->rules.item_base.end() && base->second.wclass == "bow";   // FUN_00623c60 1
+                }
+                else if (std::holds_alternative<cmd::MercItem>(command)) fight.gear_worn(now_ms);   // the merc's: FUN_0054d130, its own lists off or on
             }
+            // Busy as the commands left it: one can cut a sequence (Fight::cut_sequence), then pick up or talk this tick.
+            const bool busy = actor->pmode >= 0 && !actor->ghost;
             // In reach as the server's interact has it (FUN_005b0f50): an
             // object by rules::object_reach (a player's size 2) with no wall
             // between (FUN_00622b50, 0x804), an NPC under 7 (unit_distance).
@@ -497,6 +796,7 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
                     if (operable(npc.operate_fn) || npc.operate_fn == d2d::rules::operate_fn::kMoldyTome || npc.operate_fn == d2d::rules::ToolsQuest::kStand || quest_object(npc.operate_fn)) {
                         credit_party([&] { operate(actor->interact_npc, now_ms); });
                     } else if (npc.operate_fn == d2d::rules::operate_fn::kStash) {
+                        tome_rebuild();   // the stash's operate (FUN_005bf0c0, object 0x10b): interaction 4, then FUN_0055fa40
                         actor->events.push_back(ev::OpenUI{ ev::OpenUI::stash, actor->interact_npc });
                     } else if (npc.operate_fn == d2d::rules::operate_fn::kWaypoint) {
                         // FUN_00584e30: touching activates this level's waypoint
@@ -519,21 +819,42 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
                             constexpr int kRespec = d2d::rules::kRespecQuest;
                             if (quest::bit(quest_bits, d2d::rules::DenQuest::kQuest, 0) && !quest::bit(quest_bits, kRespec, 1) && !quest::bit(quest_bits, kRespec, 0)) { d2d::rules::quest::set(quest_bits, kRespec, 13); d2d::rules::quest::set(quest_bits, kRespec, 1); }
                         }
-                        auto lines = quest_talk(npc.hc_idx);
-                        // Its greeting as the menu opens (FUN_004b66b0, kind 0), unless it has news to tell;
-                        // one with a talk record only once a stay in town (its +0x15, Player::greeted), and
-                        // its return line (kind 2) when S->C 0x91 named it (+0x12, Player::returning, taken
-                        // even when it doesn't greet). That one sends C->S 0x4d: its bit off (FUN_005724c0).
-                        const bool gated = has_talk_record(npc.hc_idx);
-                        if (!std::ranges::any_of(lines, &d2d::rules::QuestMsg::greet)) {
-                            const int kind = gated && std::erase(actor->returning, npc.hc_idx) > 0 ? 2 : 0;
-                            if (!(gated && std::ranges::contains(actor->greeted, npc.hc_idx))) {
-                                if (gated) actor->greeted.push_back(npc.hc_idx);
-                                cues.cue_on(unit_key(kSoundOnMonster, -1 - actor->interact_npc), greet_sound(npc, kind), now_ms, actor->player.x, actor->player.y);
-                                if (kind == 2) d2d::rules::NpcReturns::heard(congrats(), npc.hc_idx);
+                        // The talk's start lists the player among the NPC's talkers (FUN_00548b00
+                        // case 1 -> FUN_00573020 -> FUN_00572c10): not while it's with another
+                        // NPC (FUN_00554d00), the NPC is dying (mode 0 / 0xc) or the player is busy
+                        // (FUN_00535060: an item in the hand, FUN_0063c1e0 of the inventory), nor
+                        // with Tristram Cain once a talk with him closed (a1q4 +0x93, FUN_00594610).
+                        // ponytail: FUN_00535060's other two (an interaction, FUN_00554100; player
+                        // data +0x4c) aren't kept by d2d's World.
+                        const d2d::rules::TalkGate gate{ .interacting = actor->talking[0] >= 0 && actor->talking[0] != actor->interact_npc,
+                                                         .dying = state.mode == "DT" || state.mode == "DD",
+                                                         .busy = actor->held.has_value(),
+                                                         .cain_done = npc.hc_idx == d2d::rules::CainQuest::kCain && cain.tristram_talked };
+                        const auto joined = npc_talkers[{ level->id, actor->interact_npc }].add(actor->id, gate);
+                        // A hire NPC rolls its list as the player joins its talkers (FUN_00572c10 ->
+                        // FUN_00576770: classes 0x96 Kashya, 0xc6 Greiz, 0xfc Asheara, 0x203 Qual-Kehk;
+                        // FUN_00576070 once, its +0x21), so a free merc (FUN_00579180) finds it rolled.
+                        constexpr std::array kHireNpcs{ d2d::rules::monster_ids::kKashya, 0xc6, d2d::rules::monster_ids::kAsheara, d2d::rules::act5_detail::kQualKehk };
+                        if (joined == d2d::rules::Join::added && std::ranges::contains(kHireNpcs, npc.hc_idx)) hire_list(act());
+                        // Refused, the talk doesn't open: FUN_00572c10 sends its quest talk and its
+                        // menu (FUN_00543d10, FUN_0053d670) only for a talker it adds.
+                        if (joined != d2d::rules::Join::refused) {
+                            auto lines = quest_talk(npc.hc_idx);
+                            // Its greeting as the menu opens (FUN_004b66b0, kind 0), unless it has news to tell;
+                            // one with a talk record only once a stay in town (its +0x15, Player::greeted), and
+                            // its return line (kind 2) when S->C 0x91 named it (+0x12, Player::returning, taken
+                            // even when it doesn't greet). That one sends C->S 0x4d: its bit off (FUN_005724c0).
+                            const bool gated = has_talk_record(npc.hc_idx);
+                            if (!std::ranges::any_of(lines, &d2d::rules::QuestMsg::greet)) {
+                                const int kind = gated && std::erase(actor->returning, npc.hc_idx) > 0 ? 2 : 0;
+                                if (!(gated && std::ranges::contains(actor->greeted, npc.hc_idx))) {
+                                    if (gated) actor->greeted.push_back(npc.hc_idx);
+                                    cues.cue_on(unit_key(kSoundOnMonster, -1 - actor->interact_npc), greet_sound(npc, kind), now_ms, actor->player.x, actor->player.y);
+                                    if (kind == 2) d2d::rules::NpcReturns::heard(congrats(), npc.hc_idx);
+                                }
                             }
+                            actor->events.push_back(ev::OpenUI{ ev::OpenUI::talk, actor->interact_npc, std::move(lines) });
                         }
-                        actor->events.push_back(ev::OpenUI{ ev::OpenUI::talk, actor->interact_npc, std::move(lines) });
                     }
                     actor->player.walking = false; actor->interact_npc = -1;
                 } else if (state.hidden || (!busy && !actor->player.walking && from_x == to_x && from_y == to_y)) {
@@ -553,7 +874,16 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
                 const auto& ground_item = loot.ground[ground_index];
                 if (std::hypot(ground_item.x - actor->player.x, ground_item.y - actor->player.y) <= 1.f) {
                     const bool malus = ground_item.item.code == "hdm";
-                    loot.take(ground_index, now_ms);
+                    const std::string code = ground_item.item.code;
+                    if (actor->pick_to_cursor) loot.take_to_cursor(ground_index, actor->held, now_ms);   // FUN_0055cf50: no count
+                    else {
+                        const auto had = item_ids_now();
+                        const auto quantities = item_quantities_now();
+                        loot.take(ground_index, now_ms);
+                        tome_add_grown(quantities);   // FUN_00560020: into a carried tome, FUN_0055c070
+                        tome_add_new(had);   // FUN_00563560: into the belt or the bags (FUN_005600a0), FUN_0055c270
+                    }
+                    if (loot.index_of(actor->pick_item) < 0) item_event(code, now_ms);   // taken: event 4, into the bags (FUN_00563560) or the hand (FUN_0055cf50, 0x55d0ad)
                     if (malus && holding_malus() && tools.picked_up(quests())) d2d::log::info("Tools of the Trade: the malus picked up (the player's line, FUN_00553380)");
                     actor->pick_item = -1; actor->player.walking = false; actor->player.path.clear();
                 } else {
@@ -576,7 +906,8 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
             const UnitState* walk_target = to_npc && std::size_t(actor->interact_npc) < npc_states.size() ? &npc_states[std::size_t(actor->interact_npc)] : nullptr;
             if (const auto target = fight.engage(now_ms)) {
                 std::tie(actor->target_x, actor->target_y) = *target; actor->player.walking = true; to_unit = true;
-                walk_target = &fight.monsters[std::size_t(actor->attack_mon)].unit;
+                if (actor->attack_mon >= 0) walk_target = &fight.monsters[std::size_t(actor->attack_mon)].unit;
+                else if (const auto* struck = fight.hero_of(actor->attack_player)) walk_target = &struck->player;   // a hostile player (PvP)
             }
             if (actor->player.walking && (actor->pmode < 0 || actor->ghost)) {
                 // A route to the target (path type 7), re-planned as
@@ -597,11 +928,12 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
                     actor->player.goal_x = actor->target_x; actor->player.goal_y = actor->target_y;
                 }
                 const auto save_class = std::size_t(std::max(actor->character.character_class, 0));
-                // FUN_00623f50: the walk velocity x a % (at least 25) of 100 (run: run x 100 / walk),
-                // faster run/walk's effective % (150 x v / (150 + v)) and chill's -50.
-                const int walk = std::max(game_data->walk_velocity[save_class], 1);
+                // FUN_00623f50: the walk velocity (a look's own, FUN_00621360) x a % (at least 25) of 100 (run: run x
+                // 100 / walk), faster run/walk's effective % (150 x v / (150 + v)) and chill's -50.
+                const int walk = std::max(game_data->move_velocity(fight.player_disguise(kModeWL), int(save_class)), 1);
                 const float before_x = actor->player.x, before_y = actor->player.y;
                 bool blocked = false;
+                actor->player.turns_on = true;
                 actor->player.walking = follow_path(*level, actor->player, path_velocity(walk, walk_percent(*actor, now_ms)), walk_crowd, &blocked);
                 // The merc's think reads the player's footsteps (FUN_00580c20): walking or
                 // running, 25 ms on from the last, over 45 (squared) from it.
@@ -631,6 +963,10 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
                         else actor->pick_item = actor->take_warp = -1;
                     }
                 }
+            } else if (actor->player.turns_on && actor->player.facing.now != actor->player.facing.goal) {
+                // FUN_00463390 advances the turn a step per frame (FUN_00648640, every mode: no return
+                // before it): after a walk, and an action's turn (Fight::turn_toward) through its swing.
+                turn_frame(actor->player);
             }
             }
         });
@@ -643,15 +979,12 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
             }
             for (std::size_t i = 0; i < npc_states.size() && i < level->npcs.size(); ++i)
                 if (level->npcs[i].root != "objects" && !npc_states[i].hidden) crowd.units.push_back(&npc_states[i]);
-            if (in_moor) fight.crowd(crowd);
+            if (monsters_about()) fight.crowd(crowd);
         }
         leash(before);
         // The world goes on with the player dead (game.exe runs the rooms
         // around the corpse till the respawn): monsters see the dead player
         // as not alive (Fight::world) and think on.
-        std::array<int, 3> talking{ -1, -1, -1 };    // the NPCs a player has a menu, speech or store open with
-        for (const auto& player : players)
-            for (std::size_t k = 0; k < talking.size(); ++k) if (player->talking[k] >= 0) talking[k] = player->talking[k];
         // The "!" (FUN_00544590, from the NPC's think): only the NPC's own act's
         // quests are asked, and objects have no think.
         using ActAlert = bool (World::*)(int);
@@ -659,6 +992,11 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
         const ActAlert act_alert = kActAlerts[std::size_t(act())];
         // Each NPC heeds the nearest player with a "!" for them (FUN_005dde80, rules::npc_visitor_pick).
         std::vector<const UnitState*> visitors(npc_states.size(), nullptr);
+        // Each NPC's talk: a player among this level's talkers for it (FUN_00572dc0), and
+        // its visitor busy (FUN_00535060: d2d asks whether that player has a talk open).
+        std::vector<NpcHeed> talk(npc_states.size());
+        for (std::size_t i = 0; i < talk.size(); ++i)
+            if (const auto talkers = npc_talkers.find({ level->id, int(i) }); talkers != npc_talkers.end()) talk[i].listed = talkers->second.any();
         {
             std::vector<std::vector<d2d::rules::NpcCandidate>> candidates(npc_states.size());
             each_player([&](Player& player) {
@@ -667,10 +1005,19 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
                         candidates[i].push_back({ int(std::floor(player.player.x * 5)), int(std::floor(player.player.y * 5)), (this->*act_alert)(level->npcs[i].hc_idx) });
             });
             for (std::size_t i = 0; i < npc_states.size(); ++i)
-                if (const int pick = d2d::rules::npc_visitor_pick(int(std::floor(npc_states[i].x * 5)), int(std::floor(npc_states[i].y * 5)), candidates[i]); pick >= 0)
+                if (const int pick = d2d::rules::npc_visitor_pick(int(std::floor(npc_states[i].x * 5)), int(std::floor(npc_states[i].y * 5)), candidates[i]); pick >= 0) {
                     visitors[i] = &players[std::size_t(pick)]->player;
+                    talk[i].visitor_busy = players[std::size_t(pick)]->talking[0] >= 0;
+                }
         }
-        npc_patrol(*game_data, *level, npc_states, talking, now_ms, elapsed, crowd, visitors, arcane.guard_state == 2);
+        std::vector<NpcShot> shots;
+        // Ormus's walk to the Gidbinn stand (World::gidbinn_stand): his think's quest spot.
+        const bool ormus_walks = ormus_walk.level == level;
+        NpcQuest ormus{ ormus_walks ? d2d::rules::BladeQuest::kOrmus : -1, ormus_walk.x, ormus_walk.y };
+        npc_patrol(*game_data, *level, npc_states, talk, now_ms, elapsed, crowd, visitors, arcane.guard_state == 2, fight.monsters, look_viewer(), &shots, &npc_linger_walks, &ormus);
+        if (ormus.reached) ormus_at = level;
+        for (const auto& shot : shots)                         // Flavie's arrow, before the fight's frame (the monsters' think)
+            fight.npc_shot(level->npcs[shot.npc], int(shot.npc), npc_states[shot.npc].x, npc_states[shot.npc].y, shot.x, shot.y, now_ms);
         for (std::size_t i = 0; i < npc_states.size() && i < level->npcs.size(); ++i)
             if (std::exchange(npc_states[i].greets, false)) {   // unit sound 0x12 to the visitor, at its spot
                 const UnitState& heard = visitors[i] ? *visitors[i] : lead().player;
@@ -681,21 +1028,34 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
             auto& states = other_npcs[neighbour.level];
             if (states.size() > neighbour.level->npcs.size()) states = npc_start(*neighbour.level);   // a new game's
             grow_states(states, *neighbour.level);
-            npc_patrol(*game_data, *neighbour.level, states, { -1, -1, -1 }, now_ms, elapsed, Crowd{});
+            npc_patrol(*game_data, *neighbour.level, states, {}, now_ms, elapsed, Crowd{}, {}, false, {}, nullptr, nullptr, &npc_linger_walks);
         }
         for (std::size_t i = 0; i < npc_states.size() && i < level->npcs.size(); ++i)
             npc_states[i].alert = level->npcs[i].root != "objects" && (this->*act_alert)(level->npcs[i].hc_idx);
         // The player's mode as the merc's think reads it: 2 walk, 3 run, 6 walk in town.
         for (auto& player : players)
             player->owner_mode = !player->player.walking ? 1 : player->running && player->character.stats.values[d2d::d2s::kStamina] > 0 ? 3 : in_moor ? 2 : 6;
-        fight.world(in_moor, now_ms, elapsed, crowd);
+        // The fight moves players too (a leap's flight, a knockback's slide:
+        // Fight::hurt_side): the leash again after it.
+        std::vector<std::pair<float, float>> before_fight;
+        for (const auto& player : players) before_fight.emplace_back(player->player.x, player->player.y);
+        fight.world(monsters_about(), now_ms, elapsed, crowd);
+        leash(before_fight);
+        fissure_frame(*level, npc_states, true, now_ms);         // the objects' timers after the commands and the fight
+        for (const auto& neighbour : level->nearby)
+            if (const auto found = other_npcs.find(neighbour.level); found != other_npcs.end()) fissure_frame(*neighbour.level, found->second, false, now_ms);
+        open_barricades();                                       // the fight's kills, before a warp or portal below moves `level`
         den_count(now_ms);                                       // the killers' credit, then their party's (den_count)
         each_player([&](Player& player) {
             if (std::exchange(player.reassigned, false)) player.events.push_back(ev::Reassigned{});
             if (std::exchange(player.storm_struck, false)) player.events.push_back(ev::Lightning{});
             if (!fight.dead()) {
                 use_warp();
-                if (actor->portal_due) { actor->portal_due = false; open_portal(now_ms); }
+                if (actor->portal_due) {
+                    actor->portal_due = false;
+                    if (const int skill = std::exchange(actor->portal_skill, -1); skill >= 0) read_skill_item(skill, now_ms);
+                    else open_portal(now_ms);
+                }
                 if (actor->take_corpse >= 0 && std::size_t(actor->take_corpse) < actor->corpses.size() && actor->corpses[std::size_t(actor->take_corpse)].level == level) {
                     const auto& corpse = actor->corpses[std::size_t(actor->take_corpse)];
                     if (std::hypot(corpse.x - actor->player.x, corpse.y - actor->player.y) < 2.f) { take_corpse_items(std::size_t(actor->take_corpse), now_ms); actor->take_corpse = -1; }
@@ -719,6 +1079,7 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
         fight.kills.clear();
         cloak_dips();
         credit_party([&] {
+            act1_update();
             act2_update();
             act3_update(now_ms);
             act4_update(now_ms);
@@ -726,11 +1087,24 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
         });
         each_player([&](Player&) { cross_level(); });
         for (const auto& player : players) if (here(*player)) fight.rooms_up(*level, player->player.x, player->player.y, false);
+        make_client_players();
         act3_bind_new_bosses();
         init_new_objects();
+        hide_paired_red_portals();                 // the states are this level's here
+        drop_new_gold();
+        ground_rooms_up();
         reopen_doors();
         const auto grown_from = npc_states.size();
         grow_states(npc_states, *level);
+        // A quest's NPC or object made outside its room's population (act4 / act5's makes, Tristram's Cain,
+        // the palace's NPCs, here from the start and hidden till made) takes its unit id the tick it shows.
+        if (const auto filed = fight.spawning.levels.find(level); filed != fight.spawning.levels.end())
+            for (std::size_t i = 0; i < level->npcs.size() && i < npc_states.size(); ++i) {
+                const auto& npc = level->npcs[i];
+                const auto& rooms_up = filed->second.rooms_up;
+                const bool room_up = npc.room < 0 || (std::size_t(npc.room) < rooms_up.size() && rooms_up[std::size_t(npc.room)]);
+                if (npc.unit_id == 0 && room_up && !npc_states[i].hidden) fight.spawning.number_npc(npc);
+            }
         // Their rooms came into play this frame (FUN_0053a8e0): thinks filed from now.
         for (auto index = grown_from; index < npc_states.size(); ++index) file_first_think(npc_states[index], now_ms);
         stones_up();
@@ -738,7 +1112,16 @@ auto World::tick_level(std::span<const Order> orders, std::uint32_t now_ms, std:
         raise_step(elapsed, now_ms);
         if (in_town(level))                                      // the party in a town: its ghosts are up again
             each_player([&](Player& player) { if (player.ghost) revive(player, now_ms); });
+        hand_statuses(now_ms);
         loot.standing = nullptr;                                 // the crowd dies with this tick
+    }
+
+// Each player's Player::hand_status, at the end of a level's tick (what FUN_00467880 asks).
+auto World::hand_statuses(std::uint32_t now_ms) -> void {
+        each_player([&](Player& player) {
+            const auto& header = player.character.header;
+            player.hand_status = { fight.skill_status(int(header.left_skill), now_ms), fight.skill_status(int(header.right_skill), now_ms) };
+        });
     }
 
 // State 153 on a unit: each client's setfunc 2 (FUN_004d87e0) dips its

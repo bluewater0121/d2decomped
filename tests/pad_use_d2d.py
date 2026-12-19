@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The pad's A on what the field offers besides monsters (Steam Deck playtest 2026-10-21).
+"""The pad's Attack (RT) on what the field offers besides monsters (Steam Deck playtest 2026-10-21).
 
 Usage: pad_use_d2d.py <path-to-d2d>
 
-A headless d2d with a synthetic save and devctl's virtual pad: A takes a
-town portal cast in the Blood Moor back to camp, A opens the camp's
+A headless d2d with a synthetic save and devctl's virtual pad: RT takes a
+town portal cast in the Blood Moor back to camp, RT opens the camp's
 waypoint, the d-pad steps its rows from the first (the cursor lands
 there) and A travels to the Cold Plains. Skips without the MPQs.
 """
-import atexit, os, struct, subprocess, sys, tempfile, time
+import atexit, math, os, struct, subprocess, sys, tempfile, time
 
 import devctl_client
 
@@ -43,6 +43,8 @@ for index, name in enumerate(["Alpha"]):   # expansion softcore, newest first: A
     struct.pack_into("<I", b, 0x30, 1_000_000 - index)   # last played
     with open(os.path.join(saves, name + ".d2s"), "wb") as f:
         f.write(b)
+    stamp = 2_000_000_000 - index * 60     # char select lists newest file time first (FUN_00438ad0)
+    os.utime(os.path.join(saves, name + ".d2s"), (stamp, stamp))
 patch = os.environ.get("D2_PATCH_INSTALLER")
 with open(os.path.join(user, "d2d.cfg"), "w") as f:
     if patch and os.path.exists(patch):
@@ -109,10 +111,30 @@ def press(button):
     cmd(f"pad 0 {button} up"); frames(3)
 def level():
     return int(cmd("debug level").split()[1])
+def game_clock():
+    """The session's game clock in ms, or None before d2d answers."""
+    try:
+        return int(state()["clock"])
+    except (OSError, KeyError, ValueError):
+        return None
+def game_deadline(seconds):
+    """Expired after `seconds` of the game's clock (it slows when the machine can't keep up: game time is
+    the World's ticks), or ten times that of wall time, so a stopped game still fails; before d2d
+    answers, after `seconds` of wall time."""
+    began, start = time.time(), [game_clock()]
+
+    def expired():
+        now = game_clock()
+        if start[0] is None:
+            start[0] = now
+        if start[0] is None or now is None:
+            return time.time() - began >= seconds
+        return now - start[0] >= seconds * 1000 or time.time() - began >= seconds * 10
+    return expired
 def until(what, test, seconds=20):
-    deadline = time.time() + seconds
+    expired = game_deadline(seconds)
     while not test():
-        assert time.time() < deadline, f"timed out: {what}"
+        assert not expired(), f"timed out: {what}"
         frames(5)
 def face(x, y):
     """The aiming stick toward world (x, y) for a moment: A's target is there."""
@@ -199,7 +221,7 @@ if keyboard_ux:
 
 if seed_ux:
     sheet = os.path.join(saves, "Alpha.padskills")
-    assert not os.path.exists(sheet), "classic preset created a controller sheet"
+    assert not os.path.exists(sheet), "play without a pad created a controller sheet"
     for skill in (36, 37, 39, 42, 54):
         cmd(f"debug points {skill} 5")
     frames(4)
@@ -231,8 +253,8 @@ if seed_ux:
             assert proc.poll() is None, "restart exited"
             time.sleep(.05)
         frames(1); cmd("key Return"); frames(30)
-    with open(os.path.join(user, "d2d.cfg"), "a") as f:
-        f.write("pad_skill_buttons = 1\n")
+        cmd("pad 0 plug"); frames(2)                 # the pad playing seeds the sheet
+        cmd("pad 0 axis rightx .5"); frames(3); cmd("pad 0 axis rightx 0"); frames(3)
     restart_seed()
     with open(sheet) as f:
         bindings = f.read()
@@ -248,8 +270,7 @@ if seed_ux:
     if state().get("mini") == "0":
         cmd("click 399 575"); frames(4)
     assert state()["mini"] == "1", "main-bar panel shortcuts did not open"
-    cmd("pad 0 plug"); frames(3)
-    cmd("pad 0 axis rightx .5"); frames(3); cmd("pad 0 axis rightx 0"); frames(3)
+    cmd("pad 0 axis rightx .5"); frames(3); cmd("pad 0 axis rightx 0"); frames(3)   # the pad last, after the clicks
     screenshot("seed-mainbar-controls.png")
     proc.kill(); proc.wait()
     with open(sheet, "w") as f:
@@ -260,13 +281,10 @@ if seed_ux:
     proc.kill(); proc.wait()
     with open(sheet) as f:
         cleared = f.read()
-    for enabled in (0, 1):
-        with open(os.path.join(user, "d2d.cfg"), "a") as f:
-            f.write(f"pad_skill_buttons = {enabled}\n")
-        restart_seed()
-        with open(sheet) as f:
-            assert f.read() == cleared, "preset switching reseeded an existing layout"
-        proc.kill(); proc.wait()
+    restart_seed()
+    with open(sheet) as f:
+        assert f.read() == cleared, "a restart reseeded an existing layout"
+    proc.kill(); proc.wait()
     os.chmod(sheet, 0)
     try:
         restart_seed()
@@ -298,8 +316,9 @@ if portal_ux:
     sys.exit(0)
 
 if controller_ux:
+    press("back")
     assert state()["pad_south"] == "-1", "without saved hotkeys, initial face slots stay empty"
-    press("back"); press("a"); press("back")  # explicitly assign Attack/Use for the held-attack checks
+    press("a"); press("back")  # explicitly assign Attack/Use for the held-attack checks
     cmd("key i"); frames(5)
     for expected in (4, 5, 0, 1, 2, 3):
         press("rightshoulder")
@@ -425,11 +444,27 @@ if touch_ux:
     cmd("debug stat 9 256000"); cmd("debug stat 8 256000")
     cmd("debug stat 7 256000"); cmd("debug stat 6 256000"); frames(5)
     pixel_x, pixel_y = skill_panel(aimed)
-    tap(pixel_x, pixel_y)
-    tap(500, 565)
-    tap(565, 470)
+    tap(pixel_x, pixel_y)   # the tree previews the skill
+    tap(136, 570)           # Assign (touch::kTreeAssign)
+    tap(598, 530)           # onto skill ring 1
     screenshot("touch-assignment-corpse.png" if corpse_ux else "touch-assignment.png")
-    tap(720, 32); tap(720, 32)  # Done, then Back from the tree
+    tap(768, 30); tap(768, 30)  # Done, then Back from the tree
+    tap(30, 30)
+    assert state()["inventory"] == "1", "Inventory touch toggle did not open"
+    tap(30, 30)
+    assert state()["inventory"] == "0", "Inventory touch toggle did not close"
+    tap(100, 30)
+    assert state()["tree"] != "0", "Skill touch toggle did not open"
+    tap(100, 30)
+    assert state()["tree"] == "0", "Skill touch toggle did not close"
+    tap(170, 30)  # Stats from the field, outside the NPC dispatch branch.
+    assert state()["character_panel"] == "1", "Stats did not open Character from the field"
+    tap(768, 30)
+    tap(30, 30)
+    assert state()["inventory"] == "1", "Inventory fixture did not open"
+    tap(170, 30)
+    assert state()["character_panel"] == "1" and state()["inventory"] == "0", "Stats did not replace Inventory"
+    tap(768, 30)
     cmd("debug goto 2"); frames(20)
     cmd("debug kill"); frames(40)
     if corpse_ux:
@@ -439,34 +474,37 @@ if touch_ux:
         cmd(f"debug warp {float(bodies[0][1]) + 2} {bodies[0][2]}"); frames(10)
     # Aiming and cancellation travel through injected SDL finger events.
     mana = state()["mana"]
-    finger(1, "down", 100, 430); finger(1, "move", 160, 430)
-    finger(2, "down", 565, 470)
+    finger(1, "down", 90, 460); finger(1, "move", 140, 460)
+    finger(2, "down", 591, 556)
     assert state()["touch_aiming"] == "1" and state()["touch_skill"] == str(aimed), cmd("state")
     if corpse_ux:
         assert int(state()["touch_target"]) >= 0, "corpse skill did not select a corpse"
-    finger(2, "move", 630, 450)
+    finger(2, "move", 636, 450)
     screenshot("touch-corpse-aim.png" if corpse_ux else "touch-teleport-aim.png")
-    finger(2, "cancel", 630, 450)
+    finger(2, "cancel", 636, 450)
     assert state()["touch_aiming"] == "0" and state()["touch_move"] != "0.000000,0.000000", "cancellation interrupted movement"
     assert state()["mana"] == mana, "cancelled skill spent mana"
-    finger(3, "down", 680, 280); finger(3, "up", 680, 280)
+    finger(3, "down", 774, 445); finger(3, "up", 774, 445)
     assert state()["touch_page"] == "1" and state()["touch_move"] != "0.000000,0.000000", "page switch interrupted movement"
-    finger(1, "up", 160, 430)
-    # Sidecar-style pointer input can operate the overlay without SDL fingers.
-    cmd("click 680 280"); frames(4)
-    assert state()["touch_page"] == "0", "pointer click did not switch touch page"
-    finger(2, "down", 565, 470)
+    finger(1, "up", 140, 460)
+    # A pointer that moves, then clicks, is a non-touch mouse: it takes the seat and
+    # the overlay leaves it alone; the next finger brings it back (controller-touch.md).
+    cmd("click 774 445"); frames(4)
+    assert state()["touch_page"] == "1", "a mouse click switched the touch page"
+    finger(3, "down", 774, 445); finger(3, "up", 774, 445)
+    assert state()["touch_page"] == "0", "the next finger did not switch the touch page"
+    finger(2, "down", 591, 556)
     cmd("key i"); frames(5)
-    finger(2, "up", 630, 450)
+    finger(2, "up", 640, 500)
     assert state()["touch_aiming"] == "0" and state()["mana"] == mana, "opening a panel committed the pending skill"
     screenshot("touch-inventory.png")
-    tap(720, 32)
-    finger(2, "down", 565, 470)
+    tap(768, 30)
+    finger(2, "down", 591, 556)
     if not corpse_ux:
-        finger(2, "move", 610, 480)
+        finger(2, "move", 640, 500)
     preview = tuple(map(float, state()["touch_point"].split(",")))
     before_cast = players()["Alpha"][:2]
-    finger(2, "up", 610 if not corpse_ux else 565, 480 if not corpse_ux else 470)
+    finger(2, "up", 640 if not corpse_ux else 591, 500 if not corpse_ux else 556)   # a corpse skill: a tap, no drag
     frames(35)
     if corpse_ux:
         assert state()["pets"] != "-", "touch corpse skill did not raise a minion"
@@ -491,56 +529,107 @@ if touch_ux:
         target = carried("cap", 2, 0)
         portal = carried("tbk", 4, 0)
         cmd("debug unid"); frames(4)
+        def sheet(action, rows=1):
+            """Choose an action, then the Confirm below all rows (including a separate Sell row)."""
+            tap(400, 208 + 48 * action); tap(340, 208 + 48 * rows + 6)
         cmd("key i"); frames(5)
         before = int(state()["unid"])
-        tap(*item_point(identify))
+        tap(*item_point(identify)); sheet(0)                   # Use, Confirm
         assert int(state()["identify"]) >= 0, "touch did not activate the identify tome"
-        tap(*item_point(target))
+        tap(*item_point(target)); tap(340, 208)                # the target, then Confirm (make_confirm_sheet)
         assert int(state()["unid"]) == before - 1, "touch identify target was not applied"
-        tap(*item_point(portal))
+        tap(*item_point(portal)); sheet(0)
         until("touch opened a portal", lambda: any(line.startswith("0\t") for line in cmd("debug portals").splitlines()))
-        tap(720, 32)
+        tap(768, 30)
         cmd("debug goto 1"); frames(20)
         akara = next(line.split("\t") for line in cmd("npcs").splitlines() if line.startswith("Akara\t"))
         cmd(f"debug warp {float(akara[5]) + 1} {akara[6]}"); frames(6)
         cmd("debug stat 14 100000"); cmd(f"cmd trade {akara[4]}"); frames(8)
-        for pointer in (False, True):
+        def buy(drag=False):
+            """Buy on release or drag; discover occupied stock through the real touch adapter."""
             before = int(state()["items"])
-            tap(110, 137)
-            assert int(state()["items"]) == before + 1, "touch stock tap did not buy"
+            stock_point = None
+            for row in range(10):
+                for col in range(10):
+                    point = (110 + 29 * col, 137 + 29 * row)
+                    finger(2, "down", *point)
+                    if state()["touch_item_finger"] == "2":
+                        stock_point = point
+                        break
+                    finger(2, "cancel", *point)
+                if stock_point is not None:
+                    break
+            assert stock_point is not None, "no stock captured"
+            if drag:   # into the bag's grid (touch_trade_drop: the grid, not the whole panel)
+                finger(2, "move", *grid_cell); finger(2, "cancel", *grid_cell)
+                assert int(state()["items"]) == before, "cancelled drag bought stock"
+                finger(2, "down", *stock_point); finger(2, "move", *grid_cell)
+                finger(2, "up", *grid_cell)
+            else:
+                finger(2, "up", *stock_point); tap(400, 208)
+            assert int(state()["items"]) == before + 1, "touch stock gesture did not buy"
             bought = [line for line in cmd("items").splitlines() if line.startswith("[") and "panel=1 " in line][-1]
-            bought_id = bought.split(" id=")[1].split()[0]
-            pixel_x, pixel_y = item_point(bought_id)
-            if pointer:
-                cmd(f"click {pixel_x} {pixel_y} down"); frames(3)
-            else:
-                finger(2, "down", pixel_x, pixel_y)
-            assert state()["touch_item_finger"] == ("-2" if pointer else "2"), "sale test did not capture the intended pointer"
-            held_from = time.time()
-            while time.time() - held_from < .8:
-                frames(3)
-            if pointer:
-                cmd(f"click {pixel_x} {pixel_y} up"); frames(3)
-            else:
-                finger(2, "up", pixel_x, pixel_y)
-            assert int(state()["items"]) == before, f"hold did not sell with pointer={pointer}"
+            return item_point(bought.split(" id=")[1].split()[0])
+        # A sellable potion retains Use, and using it must not sell it instead.
+        potion = carried("hp1", 6, 0)
+        grid_cell = item_point(potion)                         # a cell of the bag's grid, where a stock drag buys
+        cmd("debug stat 6 256"); frames(3)
+        before = int(state()["items"])
+        before_gold = state()["gold"]
+        before_life = int(state()["life"].split("/")[0])
+        tap(*item_point(potion)); sheet(0, rows=2)
+        assert int(state()["items"]) == before - 1, "shop potion Use did not consume the potion"
+        assert state()["gold"] == before_gold, "shop potion Use sold the potion"
+        until("shop potion Use heals", lambda: int(state()["life"].split("/")[0]) > before_life, 2)   # on the World's ticks, not the frames
+        # Sellable bag items must still move within inventory while a vendor is open.
+        movable = carried("cap", 6, 0)
+        origin = item_point(movable)
+        destination = (origin[0] + 58, origin[1] + 58)
+        finger(2, "down", *origin); finger(2, "move", *destination)
+        finger(2, "up", *destination)
+        assert item_point(movable) != origin, "shop drag did not rearrange the bag item"
+        before = int(state()["items"])
+        sale_gold = int(state()["gold"])
+        finger(2, "down", *item_point(movable)); finger(2, "move", 110, 137)
+        finger(2, "up", 110, 137)
+        assert int(state()["items"]) == before - 1, "drag into vendor grid did not sell"
+        assert state()["held"] == "-" and int(state()["gold"]) > sale_gold, "sale left the item on the cursor"
+        pixel_x, pixel_y = buy()
+        before = int(state()["items"])
+        finger(2, "down", pixel_x, pixel_y)
+        assert state()["touch_item_finger"] == "2", "sale test did not capture the finger"
+        held_from = time.time()
+        while time.time() - held_from < .8:
+            frames(3)
+        finger(2, "up", pixel_x, pixel_y)
+        assert int(state()["items"]) == before - 1, "hold did not sell"
         # Cancelled item holds must not sell, including after the hold threshold.
-        tap(110, 137)
-        bought = [line for line in cmd("items").splitlines() if line.startswith("[") and "panel=1 " in line][-1]
-        pixel_x, pixel_y = item_point(bought.split(" id=")[1].split()[0])
+        pixel_x, pixel_y = buy(drag=True)
         before = int(state()["items"])
         finger(2, "down", pixel_x, pixel_y)
         finger(2, "cancel", pixel_x, pixel_y)
         assert state()["touch_item_finger"] == "-1", "cancel kept the item pointer"
         frames(50)
         assert int(state()["items"]) == before, "cancelled touch hold sold an item"
-        cmd(f"click {pixel_x} {pixel_y} down"); frames(3)
-        tap(720, 32)
-        assert state()["touch_item_finger"] == "-1", "closing the shop kept the item pointer"
+        finger(2, "down", pixel_x, pixel_y)
+        finger(3, "down", 768, 30); finger(3, "up", 768, 30)   # Done with another finger
+        assert state()["touch_item_finger"] == "-1", "closing the shop kept the item finger"
         frames(50)
-        cmd(f"click {pixel_x} {pixel_y} up"); frames(3)
-        assert int(state()["items"]) == before, "closing the shop committed a pointer sale"
-        tap(720, 32)
+        finger(2, "up", pixel_x, pixel_y)
+        assert int(state()["items"]) == before, "closing the shop committed a held sale"
+        tap(768, 30)
+    # Android's Back: Esc, it closes the game menu and opens it again; the touch controls stay.
+    frames(5)
+    assert state()["touch_last"] == "1", "touch was not the last device before Back"
+    if not state()["gamemenu"].startswith("0:"):
+        cmd("key AC_Back"); frames(5)
+        assert state()["gamemenu"].startswith("0:"), "Back did not close the game menu"
+    cmd("key AC_Back"); frames(5)
+    assert not state()["gamemenu"].startswith("0:"), "Back did not open the game menu"
+    assert state()["touch_last"] == "1", "Back switched the touch controls off"
+    screenshot("touch-back-menu.png")
+    cmd("key AC_Back"); frames(5)
+    assert state()["gamemenu"].startswith("0:"), "Back did not close the game menu"
     print("ok: touch assignment, independent page/movement, aim/cancel, actual cast, tomes and separate buy/sell where applicable")
     sys.exit(0)
 
@@ -553,6 +642,7 @@ if skill_buttons:
     press("a")
     press("back")
     press("a")
+    until("the assigned Inventory button opens the panel", lambda: state()["inventory"] == "1")
     cmd("debug equip cap 1"); frames(5)
     cap = cmd("items").split("[cap ")[1].split(" id=")[1].split()[0].rstrip("]")
     words = cmd(f"debug itemat {cap}").split()
@@ -563,10 +653,8 @@ if skill_buttons:
     assert state()["panel_tab"] == "3" and state()["held"] == "cap", "panel switch lost a held item"
     cmd("cmd grid 0 0"); frames(5)
     cmd("key Escape"); frames(5)
-    # RT remains Attack (skill 0), which must also use things on a fresh press.
-    attack_button = "righttrigger"
-else:
-    attack_button = "a"
+# RT is Attack (skill 0) until assigned, which must also use things on a fresh press.
+attack_button = "righttrigger"
 
 if identify_ux:
     def identify_item(code, column):
@@ -681,7 +769,7 @@ if skill_buttons:
     assert state()["picker"] == "3", "field stayed blocked after trading: " + cmd("state")
     press("back")
 
-# The waypoint: A opens it, the cursor on its first row; down and A travel.
+# The waypoint: RT opens it, the cursor on its first row; down and A travel.
 cmd("debug wp 1")                                   # the Cold Plains' is on
 waypoint = [line.split("\t") for line in cmd("debug presets").splitlines() if line.endswith("\tWaypoint")][0]
 wp_x, wp_y = float(waypoint[2]), float(waypoint[3])
@@ -696,14 +784,52 @@ if skill_buttons:
     # Holding Attack/Use must finish walking to a drop, not replace the
     # queued pickup with an attack (FUN_00462930's held-unit gate).
     cmd("debug kill"); frames(5)
+    # The killed drop their loot, and the pad takes the nearest drop it faces: the rune goes where
+    # none lies within six cells (which pack stands by the waypoint is the game seed's).
+    loot = [(float(r[5]), float(r[6])) for line in cmd("ground").splitlines() if len(r := line.split("\t")) == 7]
+    here_x, here_y = (float(v) for v in state()["cam"].split(","))
+    spots = ((here_x + dx, here_y + dy) for reach in range(0, 24, 2) for dx in range(-reach, reach + 1, 2) for dy in (-reach, reach))
+    clear = next((x, y) for x, y in spots
+                 if all(math.hypot(x - lx, y - ly) >= 6 for lx, ly in loot) and cmd(f"debug blocked {x} {y}").split()[1] == "0")
+    cmd(f"debug warp {clear[0]} {clear[1]}"); frames(5)
     before = int(state()["items"])
-    cmd("debug give r01"); frames(5)
-    drop = next(line.split("\t") for line in cmd("ground").splitlines() if line.startswith("r01\t"))
-    drop_x, drop_y = float(drop[5]), float(drop[6])
-    cmd(f"debug warp {drop_x + 3} {drop_y}"); frames(5)
-    face(drop_x, drop_y)
-    cmd("pad 0 righttrigger down"); frames(50)
-    cmd("pad 0 righttrigger up"); frames(5)
-    assert int(state()["items"]) == before + 1, "held Attack/Use abandoned its pickup"
+    rune_id = cmd("debug give r01").split()[1]
+    frames(5)
+    def rune_on_ground():
+        return next((row for line in cmd("ground").splitlines()
+                     if len(row := line.split("\t")) == 7 and row[4] == rune_id), None)
 
-print("ok: pad Attack/Use takes portals and waypoints" + ("; wheel inventory and both tomes work" if skill_buttons else ""))
+    drop = rune_on_ground()
+    assert drop is not None, "the spawned rune did not appear on the ground"
+    drop_x, drop_y = float(drop[5]), float(drop[6])
+    # Keep the start outside pickup distance and inside targeting range,
+    # with a clear route to this drop instead of warping through scenery.
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        if all(cmd(f"debug blocked {drop_x + dx * step / 5} {drop_y + dy * step / 5}").split()[1] == "0"
+               for step in range(1, 13)):
+            cmd(f"debug warp {drop_x + dx * 2.4} {drop_y + dy * 2.4}")
+            break
+    else:
+        raise AssertionError("could not place the player on a clear approach to the rune")
+    frames(5)
+    until("the player can act after the waypoint", lambda: state()["pad_field"] == "1" and state()["pmode"] == "-")
+    face(drop_x, drop_y)
+    cmd("pad 0 righttrigger down")
+    try:
+        until("held Attack/Use picks up the spawned rune",
+              lambda: int(state()["items"]) == before + 1 and rune_on_ground() is None)
+    finally:
+        cmd("pad 0 righttrigger up"); frames(5)
+
+# A cave mouth: Interact (the right stick's click) facing one takes it, as a click on it does.
+until("the player can act in the Cold Plains", lambda: level() == 3 and state()["pad_field"] == "1" and state()["pmode"] == "-")
+cave = next(row for line in cmd("debug warps").splitlines() if len(row := line.split("\t")) == 6)
+cave_to, unit_x, unit_y = int(cave[3]), float(cave[4]), float(cave[5])
+start = next((unit_x + dx * 2.5, unit_y + dy * 2.5) for dx, dy in ((1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1))
+             if cmd(f"debug blocked {unit_x + dx * 2.5} {unit_y + dy * 2.5}").split()[1] == "0")
+cmd(f"debug warp {start[0]} {start[1]}"); frames(5)
+face(unit_x, unit_y)
+press("rightstick")
+until(f"Interact takes the warp to level {cave_to}", lambda: level() == cave_to)
+
+print("ok: pad Attack/Use takes portals, waypoints and cave mouths" + ("; wheel inventory and both tomes work" if skill_buttons else ""))

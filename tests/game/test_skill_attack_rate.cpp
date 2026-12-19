@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // test-links: game
-// A monster's S1..S4 / SQ run at its attack rate while its current skill has UseAttackRate (FUN_00621580: the mode row's +8,
-// Skills record byte +6 & 8), else at other_animrate like any other mode (FUN_00623f50). skill_attack_rate_cases.inc is
+// A monster's S1..S4 / SQ that aren't moving modes run at its attack rate while its current skill has UseAttackRate
+// (FUN_00621580: the mode row's +8, Skills record byte +6 & 8), else at other_animrate like any other mode (FUN_00623f50);
+// the cases' unit has no class, so no S-mode is a moving one here (test_mode_rates has those). skill_attack_rate_cases.inc is
 // game.exe's own +0x4c on 3000 cases (tools/emu/skill_attack_rate.py), run here against anim_rate_pct with the real Skills.txt.
-// GH, DD and DT are left out: the oracle starts at 0x6241d7 and d2d keeps their own rules (GH: get_hit_rate).
+// GH, BL, KB, DD and DT are left out: the oracle starts at 0x6241d7, past their own branches (tools/emu/mode_rates.py
+// runs those from the entry, test_mode_rates).
 
 #include <ai.hpp>
+#include <ai/units.hpp>
 #include <gamedata.hpp>
 #include <gamedata_load.hpp>
 
@@ -32,7 +35,7 @@ constexpr Case kCases[] = {
 
 int main() try {
     Monster monster;
-    monster.anim_pct = 30;
+    monster.anim_pct = monster.attack_pct = 30;
     assert(anim_rate_pct(monster, "SQ", true) == 30 && anim_rate_pct(monster, "S2", true) == 30 && anim_rate_pct(monster, "BL", true) == 30);
     monster.props.ias = 60;   // 120 x 60 / 180 = 40 more, on an attack mode only
     assert(anim_rate_pct(monster, "SQ", true) == 70 && anim_rate_pct(monster, "SQ", false) == 30 && anim_rate_pct(monster, "BL", true) == 30);
@@ -47,10 +50,11 @@ int main() try {
     if (!data->patched) { std::printf("SKIP: 1.14d's tables: set D2_PATCH_INSTALLER\n"); return D2D_TEST_SKIPPED; }
     int bad = 0;
     for (const auto& one : kCases) {
+        if (one.mode == "BL" || one.mode == "KB") continue;   // their own branches, before 0x6241d7
         Monster unit;
         unit.skill = one.skill;
         unit.props.ias = one.ias;
-        unit.anim_pct = one.pct - 100;
+        unit.anim_pct = unit.attack_pct = one.pct - 100;   // the oracle sets stats 68 and 69 to one value
         const int rate = std::min((100 + anim_rate_pct(*data, unit, one.mode)) * one.speed / 100, 0x7fff);
         if (rate != one.rate && ++bad <= 5)
             std::printf("FAIL: %.*s skill %d ias %d pct %d speed %d: d2d %d, game.exe %d\n", int(one.mode.size()), one.mode.data(), one.skill, one.ias, one.pct,

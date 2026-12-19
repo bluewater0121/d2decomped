@@ -4,8 +4,9 @@
 // Skill-button sheets: the wheel's angle, which hand a skill uses, and the
 // per-character file. Assigning again keeps the skill; Clear is the only
 // way to empty a slot.
-#include "skillpad.hpp"
+#include "skills/pad.hpp"
 
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -49,6 +50,23 @@ int main() try {
     assert(page.start == 12 && page.shown == 8);
     page = wheel_page(3, 1, 8, 0);
     assert(page.shown == 3 && page.start == 0);
+    using d2d::client::skillpad::bind_wheel_pick;
+    using d2d::client::skillpad::bind_wheel_skill;
+    using d2d::client::skillpad::kBindWheelRx;
+    using d2d::client::skillpad::kBindWheelRy;
+    {
+        const auto hub = bind_wheel_pick(0.f, 0.f, 8, 0, 0);
+        assert(!hub.hit);
+        assert(bind_wheel_skill(std::array{ 0, 6, 7 }, hub) == kEmpty);
+        const auto empty = bind_wheel_pick(kBindWheelRx, 0.f, 0, 0, 0);
+        assert(!empty.hit);
+        const std::array ids{ 0, 6, 7, 8, 9, 54, 36, 42 };
+        const float angle = d2d::client::skillpad::wedge_center(5, 8);
+        const auto pick = bind_wheel_pick(std::cos(angle) * kBindWheelRx, std::sin(angle) * kBindWheelRy, int(ids.size()), 0, 0);
+        assert(pick.hit && pick.index == 5);
+        assert(bind_wheel_skill(ids, pick) == 54);
+        assert(ids[0] == 0);
+    }
     d2d::client::skillpad::HoldSet held_set;
     assert(held_set.set_for(0, true, true, false) == 0);
     assert(held_set.set_for(0, false, true, true) == 0);
@@ -76,7 +94,7 @@ int main() try {
     const Sheet actions = d2d::client::skillpad::read(d2d::client::skillpad::write(sheet));
     assert(actions.slot(false, 2) == kInteract && actions.main == kShowItems);
     // Resurrect's sentinel (0x7ffe) is not a Skills.txt id. The sidecar keeps it.
-    // This does not run Town::apply_skill_pad or body_near.
+    // This does not run ClientSession::apply_skill_pad or body_near.
     sheet.set_slot(true, 4, 0x7ffe);
     const Sheet raised = d2d::client::skillpad::read(d2d::client::skillpad::write(sheet));
     assert(raised.slot(true, 4) == 0x7ffe);

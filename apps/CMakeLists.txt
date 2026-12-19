@@ -50,7 +50,7 @@ if(D2D_FLATPAK)
     configure_file("${PROJECT_SOURCE_DIR}/assets/flatpak/metainfo.xml.in" "${_flatpak_metainfo}" @ONLY)
 
     install(TARGETS d2d-launcher d2d RUNTIME DESTINATION bin)
-    if(NOT D2D_SENTRY_PREFIX)   # a prebuilt Sentry put its handler in bin itself
+    if(TARGET crashpad_handler)   # a prebuilt Sentry put its handler in bin itself
         install(TARGETS crashpad_handler RUNTIME DESTINATION bin)
     endif()
     install(FILES "${_flatpak_desktop}" DESTINATION share/applications)
@@ -81,7 +81,10 @@ foreach(tool mpq-cat drlg-dump)
         list(APPEND tools ${tool})
     endif()
 endforeach()
-set(beside_d2d d2d crashpad_handler ${tools})
+set(beside_d2d d2d ${tools})
+if(TARGET crashpad_handler)   # a release build's crash reports
+    list(INSERT beside_d2d 1 crashpad_handler)
+endif()
 install(TARGETS d2d-launcher BUNDLE DESTINATION . RUNTIME DESTINATION .)
 install(FILES "${PROJECT_SOURCE_DIR}/LICENSE" "${PROJECT_SOURCE_DIR}/README.md" DESTINATION .)
 
@@ -142,11 +145,28 @@ else()
             \"/lib(X11|X11-xcb|xcb|wayland-[a-z]+)[.]so\"
             \"/lib(asound|pulse|pulse-simple|jack|pipewire-[0-9.]+)[.]so\"
             \"/lib(dbus-1|udev|systemd|fontconfig|freetype|expat)[.]so\"")
+    # Qt 6.8 (Debian 13, the AppImage's base) deploys the plugins its plugin
+    # targets list, and Debian's Qt has none for Gui (no Qt6GuiPlugins.cmake):
+    # the list is empty and the package gets no platform plugin. Then take the
+    # window's plugin types from Qt's plugin folder; the deploy copies each and
+    # the libraries it needs. Newer Qt finds them itself, from its module
+    # descriptions (the support file then names their folder), and skips this.
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/qt_plugin_fallback.cmake" [[
+if(NOT DEFINED __QT_DEPLOY_QT_INSTALL_DESCRIPTIONSDIR AND "${__QT_DEPLOY_PLUGINS}" STREQUAL "")
+    foreach(type platforms platforminputcontexts xcbglintegrations egldeviceintegrations
+            wayland-decoration-client wayland-graphics-integration-client wayland-shell-integration)
+        file(GLOB found "${__QT_DEPLOY_QT_INSTALL_PREFIX}/${__QT_DEPLOY_QT_INSTALL_PLUGINS}/${type}/*.so")
+        list(APPEND __QT_DEPLOY_PLUGINS ${found})
+    endforeach()
+    message(STATUS "Qt listed no plugins, so they come from its plugin folder: ${__QT_DEPLOY_PLUGINS}")
+endif()
+]])
+    set(deploy_prelude "include(\"${CMAKE_CURRENT_BINARY_DIR}/qt_plugin_fallback.cmake\")")
 endif()
 
 # Qt's deploy tool: macdeployqt (also d2d's dylibs), windeployqt, or
 # Qt's generic one on Linux (also d2d's .so files).
-qt_generate_deploy_script(TARGET d2d-launcher OUTPUT_SCRIPT deploy_script CONTENT "
+qt_generate_deploy_script(TARGET d2d-launcher OUTPUT_SCRIPT deploy_script CONTENT "${deploy_prelude}
 qt_deploy_runtime_dependencies(${deploy_args}
     LIB_DIR lib PLUGINS_DIR plugins
     GENERATE_QT_CONF NO_TRANSLATIONS NO_COMPILER_RUNTIME)")

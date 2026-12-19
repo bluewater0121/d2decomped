@@ -30,14 +30,27 @@ def make_save(name, status, cls, level):
     struct.pack_into("<III", b, 0, 0xAA55AA55, 96, len(b))
     b[0x14:0x14 + len(name)] = name.encode()
     b[0x24], b[0x28], b[0x2B] = status, cls, level
-    with open(os.path.join(saves, name + ".d2s"), "wb") as f:
+    path = os.path.join(saves, name + ".d2s")
+    with open(path, "wb") as f:
         f.write(b)
+    # Char select lists saves newest file time first (FUN_00438ad0): each
+    # one made is a minute older than the last, so they list as written,
+    # all before now, so a save the test writes later lists first.
+    made = len(os.listdir(saves))
+    stamp = int(time.time()) - 3600 - made * 60
+    os.utime(path, (stamp, stamp))
 
 real = os.environ.get("D2_SAVES_DIR")
 if real:
     for f in os.listdir(real):
-        if f.endswith(".d2s"):
-            shutil.copy(os.path.join(real, f), saves)
+        if not f.endswith(".d2s"):
+            continue
+        with open(os.path.join(real, f), "rb") as save:
+            status = save.read(0x25)[0x24:0x25]
+        if status and status[0] & 0x0C == 0x0C:   # a dead hardcore one (status 0x24: 4 hardcore, 8 died) can't go in
+            continue
+        shutil.copy2(os.path.join(real, f), saves)   # its file time: the list's order, so slot 0 is the newest playable
+    assert os.listdir(saves), f"{real}: no playable save (dead hardcore ones are skipped)"
 else:
     make_save("Alpha", 0x24, 0, 10)   # hardcore expansion Amazon
     make_save("Beta",  0x20, 3, 20)   # expansion Paladin
@@ -121,9 +134,13 @@ try:
     frames()
     assert state()["scroll"] == "0"
 
-    cmd("click 142 120")              # slot 0 (saves sort by name)
-    frames()
-    assert state()["save"] == "0"
+    if max_scroll:
+        cmd("click 142 120")          # reselect the first save after scrolling
+        frames()
+    # With no scrollbar the first save is still selected. Another click
+    # within 500 ms would play it before the keyboard checks below.
+    st = state()
+    assert st["screen"] == "charselect" and st["save"] == "0"
 
     # Keyboard, as LoD: Left/Right stay in the row, Up/Down move a row,
     # End/Home jump and scroll to keep the pick visible.
@@ -173,12 +190,17 @@ try:
         def walk_to(name, done, dy=40, tries=12):
             """Click `name` (a step its way when off screen: the edge may
             be a wall), wait for the walk to end; again (it may patrol)
-            until done(state)."""
+            until done(state). A click the hero can't path from where it
+            stands (a corner the town's wanderers left it at) is tried
+            again a little to one side, then the other."""
+            stuck = 0
             for _ in range(tries):
                 x, y = npc_at(name)
                 y -= dy
                 f = min(1.0, 250 / max(abs(x - 400), 2 * abs(y - 292), 1))
                 x, y = int(400 + (x - 400) * f), int(292 + (y - 292) * f)
+                y += (0, 60, -60)[stuck % 3]
+                before = state()["cam"]
                 cmd(f"move {x} {y}"); frames(2); cmd(f"click {x} {y}"); frames(2)
                 for _ in range(60):
                     st = state()
@@ -188,6 +210,7 @@ try:
                 frames(6)
                 if done(state()):
                     return
+                stuck = stuck + 1 if state()["cam"] == before else 0
         walk_to("Warriv", lambda st: st["menu"] != "0")
         assert state()["menu"] in ("3", "4"), "Warriv's menu did not open"   # 4 with Go East (Andariel dead)
         # talk -> the talk submenu (talk, introduction, gossip, cancel);
@@ -315,13 +338,13 @@ try:
         press("b"); near("Akara")
         press("b")
         assert state()["menu"] == "0", "pad B didn't close Akara's menu"
-        # In the field the pad hovers what A would use: the right stick
-        # aims at Akara (up-left of the hero) without walking, A talks.
+        # In the field the pad hovers what Interact would use: the right stick
+        # aims at Akara (up-left of the hero) without walking, its click talks.
         cmd("pad axis rightx -0.8"); cmd("pad axis righty -0.56"); frames(4)
         assert int(state()["hover"]) >= 0, "aiming at Akara didn't hover her"
         cmd("pad axis rightx 0"); cmd("pad axis righty 0"); frames(2)
-        press("a"); frames(30)
-        assert state()["menu"] != "0", "A on the hovered Akara didn't talk"
+        press("rightstick"); frames(30)
+        assert state()["menu"] != "0", "the right stick's click on the hovered Akara didn't talk"
         press("b")
         # Configure Controls (Esc, Options, Configure Controls): Inventory's
         # first key to Y, Accept; <name>.key and default.key keep it (0x59).
@@ -338,31 +361,25 @@ try:
         inventory = [struct.unpack_from("<iHi", keyfile, 2 + 10 * i) for i in range(114) if struct.unpack_from("<i", keyfile, 2 + 10 * i)[0] == 1]
         assert (1, 0x59, 1) in inventory, f"Accept didn't keep Y on Inventory: {inventory}"
         assert os.path.getsize(os.path.join(saves, "default.key")) == 6 + 1140, "Accept didn't write default.key"
-        # Its gamepad page: Inventory Screen takes the pad's View (Quest Log's,
-        # which loses it); Accept keeps it in d2d.cfg.
+        # Its gamepad page: Inventory Screen takes the pad's View in panels
+        # (the field's View stays the wheel's); Accept keeps it in d2d.cfg.
         cmd("key Escape"); frames(3); cmd("key Up"); cmd("key Up"); frames(2); cmd("key Return"); frames(3)
         cmd("key Up"); frames(2); cmd("key Return"); frames(5)
         cmd("move 631 438"); frames(2); cmd("click 631 438"); frames(3)
-        for _ in range(11): cmd("key Down")                   # past 4 settings, 4 layouts (the gap skipped), 3 actions
+        for _ in range(9): cmd("key Down")                    # past 4 settings, 3 layouts (the gap skipped), 2 actions
         cmd("key Return"); frames(2); press("back"); frames(2)
         cmd("move 476 438"); frames(2); cmd("click 476 438"); frames(5)
         with open(os.path.join(user, "d2d.cfg")) as f:
             cfg = dict(line.split(" = ", 1) for line in f.read().splitlines() if " = " in line)
-        assert cfg.get("pad_inventory") == "back" and cfg.get("pad_quest_log") == "none", f"the pad page didn't keep View on Inventory: {cfg}"
+        assert cfg.get("pad_inventory") == "back" and cfg.get("pad_skill_picker") == "back", f"the pad page didn't keep View on Inventory: {cfg}"
         # Screen Shot (Print Screen): Screenshot000.png in the screenshots folder.
         cmd("key PrintScreen"); frames(3)
         assert os.path.exists(os.path.join(user, "screenshots", "Screenshot000.png")), "Print Screen wrote no screenshot"
-        # The skill picker on a pad: the right stick's click opens the right
-        # hand's; hops left end on the left skill button, A there switches
-        # to the left hand's (the cursor on its skill), A again chooses it.
-        press("rightstick")
-        assert state()["picker"] == "2", "the right stick's click didn't open the skill picker"
-        for _ in range(12):
-            press("dpleft")
-        press("a")
-        assert state()["picker"] == "1", "A on the left skill button didn't switch pickers"
-        press("a")
-        assert state()["picker"] == "0", "A didn't choose the left skill"
+        # The skill wheel on a pad: View opens it and View again is Done.
+        press("back")
+        assert state()["picker"] == "3", "View didn't open the skill wheel"
+        press("back")
+        assert state()["picker"] == "0", "View didn't close the skill wheel"
         # The weapon switch (expansion): W, then the pad's left trigger, trade
         # the hands (body slot 4) for the switch's (11) and back.
         def sword_slot():
@@ -452,6 +469,16 @@ try:
     cmd("key Escape"); frames()
     assert state()["picker"] == "0" and state()["screen"] == "ingame"
 
+    # The synthetic saves have no stats section (life 0/0, level 0): the
+    # first blow outside is a hardcore death, and a dead player's attack
+    # never lands (#652); a level-0 save doesn't keep its gold. Only the
+    # patch steps above set a level, so give it one and life here.
+    if not real:
+        if state()["level"] == "0":
+            cmd("debug stat 12 10")                                       # the save header's level
+        cmd("debug stat 7 256000"); cmd("debug stat 6 256000"); frames(2)   # max life, life: 1000 (<<8)
+        assert state()["life"] == "1000/1000" and state()["level"] != "0", state()
+
     # Leaving camp (default map seed 3: the Blood Moor east of the town,
     # townE1): from the west end of the town's bridge (row 16), walk east
     # across it into the Blood Moor; its west edge leads back. On normal:
@@ -503,13 +530,20 @@ try:
     # Waypoint travel (C->S 0x49): Cold Plains' waypoint (index 1) active,
     # the town's sends the player to it once 10 s have passed since the
     # last level change; they arrive beside it.
-    # The synthetic saves have no stats section: life 0/0, so the first
-    # blow lands a (hardcore) death. Standing out the 10 s by the Cold
-    # Plains' waypoint, its monsters may walk up and strike, as game.exe's
-    # would; clear the ones in play on arrival (the player stands still,
+    # Standing out the 10 s by the Cold Plains' waypoint, its monsters may
+    # walk up and strike, as game.exe's would (a real save may be a low
+    # level one); clear the ones in play on arrival (the player stands still,
     # so no more rooms populate).
     cmd("debug wp 1")
-    wp = next(r.split("\t") for r in cmd("npcs").splitlines()[:-1] if r.split("\t")[0] == "Waypoint")
+    # The control channel returns the localized object name. The zhTW
+    # installation (language 9) calls the waypoint 小站 in both levels.
+    def waypoint_row(names):
+        rows = [line.split("\t") for line in cmd("npcs").splitlines()[:-1]]
+        matches = [row for row in rows if row[0] in names]
+        assert len(matches) == 1, f"expected one waypoint, found {matches}"
+        return matches[0]
+
+    wp = waypoint_row(("Waypoint", "小站"))
     for _ in range(180):
         cmd(f"cmd waypoint {wp[4]} 3"); frames(5)
         lv = cmd("debug level").split()
@@ -518,7 +552,7 @@ try:
     assert lv[1] == "3", f"waypoint travel didn't reach the Cold Plains: {lv}"
     cmd("debug kill"); frames(2)
     assert not [m for m in cmd("monsters").splitlines()[:-1] if m.split("\t")[6] not in ("DT", "DD")], "debug kill left the Cold Plains' monsters"
-    there = next(r.split("\t") for r in cmd("npcs").splitlines()[:-1] if r.split("\t")[0] == "Waypoint")
+    there = waypoint_row((wp[0],))
     assert abs(float(there[5]) - float(lv[2])) < 3 and abs(float(there[6]) - float(lv[3])) < 3, (there, lv)
     for _ in range(30):
         cmd(f"cmd waypoint {there[4]} 1"); frames(30)
@@ -564,6 +598,14 @@ try:
     assert os.path.getsize(os.path.join(saves, "Newbie.d2s")) > 0x2FD
     with open(os.path.join(saves, "Newbie.d2s"), "rb") as save:
         assert save.read()[0x24] & 0x20 == 0, "Expansion Character unticked, yet an expansion save"
+
+    # The camp's river, down its east side: its sound objects (0x41) made with the rows as their rooms come up,
+    # each looping riverloop (Sounds.txt 2599) while in sight.
+    cmd("debug warp 46 20"); frames(30)
+    sounds = [line.split("\t") for line in cmd("debug rivers").splitlines() if line.startswith("sound")]
+    assert sounds, "no river sound objects by the camp's river"
+    assert all(row[3] == row[4] for row in sounds), f"a river sound's loop wanted out of sight, or not in it: {sounds}"
+    assert any(row[3] == "1" for row in sounds), f"no river sound in sight: {sounds}"
     cmd("quit")
     assert proc.wait(timeout=10) == 0
     print("OK")

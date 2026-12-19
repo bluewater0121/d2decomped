@@ -2,6 +2,8 @@
 
 # D2Decomp
 
+[![game.exe code progress](https://psi29a.github.io/d2decomped/progress.svg)](https://psi29a.github.io/d2decomped/gaps.html)
+
 ![D2Decomp widescreen gameplay](https://mindwerks.net/assets/images/2026/10/d2decomp-widescreen-rogue-encampment.png)
 
 ## Sanctuary Pocket: the New 3DS port
@@ -59,13 +61,23 @@ keyboard.
 | Single player, softcore and hardcore | ✅ |
 | Gamepad (Xbox, PlayStation, Switch, Steam Deck) | ✅ remappable ([apps/d2d](apps/d2d/README.md)) |
 | Joining a game hosted by the original | 🚧 Acts I–IV checked live, Act V not yet |
-| Sound | 🚧 3,416 of 3,520 base-install sounds covered (104 remain); 3,416 of the 3,423 the original plays, as traced ([unit-sounds.md](docs/research/re/unit-sounds.md)) |
-| Multiplayer with a d2d host | Not started |
+| Sound | ✅ every sound the original plays: 3,416 of the base install's 3,520 rows; the other 104 are traced as never played by stock 1.14d ([unit-sounds.md](docs/research/re/unit-sounds.md)) |
+| Multiplayer with a d2d host | 🚧 LAN hosting for d2d clients; original clients cannot join ([LAN host](docs/design/lan-host.md)) |
 | Dedicated server | Not started |
 
-Every ✅ act's maps, monster and object placement, drops and monster AI are
-checked against the original; the few details left are in the
+Maps, placement, drops and monster AI have been checked against the original,
+but there are still gameplay and fidelity gaps, including skills and the
+uber levels. See the [open gaps](docs/research/re/todo.md) and
 [roadmap](docs/PLAN.md).
+
+The badge is the [gap map](https://psi29a.github.io/d2decomped/gaps.html)'s
+estimate of the share of game.exe 1.14d function bytes marked ported or
+verified, based on address citations in the repository, plus the library
+code, stubs, Win32 wrappers and plumbing d2d replaces (docs/research/re/replaced.tsv)
+left out of scope on purpose (counted as done, shown as their own band); it
+is not a measure of gameplay
+completeness or a guarantee of correctness. It updates when the gap map is
+published after a push to `main`.
 
 ## Bring your own game
 
@@ -95,8 +107,18 @@ the screen's edges at any resolution, the world's sounds pause with the
 game menu, and Configure Controls can put Attack and the right-hand skill on
 a mouse's extra buttons.
 
-**Planned:** let d2d host multiplayer games and run a dedicated server, and
-support high-DPI displays. These features are not implemented yet.
+**Planned:** let original game clients join a d2d host, run a dedicated
+server, and support high-DPI displays. These features are not implemented yet.
+
+## Linux
+
+Download `d2d-<version>-x86_64.AppImage` from the
+[latest release](https://github.com/psi29a/d2decomped/releases/latest), make it
+executable (`chmod +x d2d-*.AppImage`) and run it: it opens the launcher. It
+needs glibc 2.41 or newer (Debian 13 and Void Linux have it), and no FUSE 2.
+Its debug info is a separate download, `d2d-<version>-x86_64.AppImage-debug.zip`:
+to debug with gdb, run the AppImage with `--appimage-extract` and unzip the file
+into the `squashfs-root` folder it makes.
 
 ## Steam Deck
 
@@ -124,9 +146,10 @@ keyboard in Gaming Mode; if one doesn't, press STEAM + X.
 ## Build and run
 
 You'll need a C++23 compiler, CMake 3.28+, Ninja, SDL3, OpenAL, zlib, libcurl
-and Qt 6.5+ for the launcher. The build fetches CLI11 and Sentry itself. On Linux
-and macOS it also builds a small Bink-only FFmpeg. StormLib comes from your
-system if it has one, or from source if not.
+and Qt 6.5+ for the launcher. The build fetches CLI11; Sentry is fetched only
+when crash-report support is enabled (`-DD2D_SENTRY=ON`). On Linux and macOS
+it also builds a small Bink-only FFmpeg. StormLib comes from your system if
+it has one, or from source if not.
 
 Debian / Ubuntu (CI uses Ubuntu 26.04; you need a release with `libsdl3-dev`,
 which means Ubuntu 25.04+ or Debian 13+):
@@ -159,7 +182,15 @@ build/apps/d2d/d2d --join 192.168.1.10   # an original game's TCP/IP host, your 
 
 You can also join from the menus: Other Multiplayer → TCP/IP Game → Join
 Game, type the host's address, then pick a character. d2d remembers the
-address as `last_tcp_ip` in `d2d.cfg`. Alt+Enter switches between a window
+address as `last_tcp_ip` in `d2d.cfg`. Joining an original host also needs
+your own 1.14d `game.exe`, found beside the MPQs or in `bin/`, or specified
+with `--game-exe` or `D2_GAME_EXE`.
+
+For d2d-to-d2d LAN play, use the TCP/IP menu's Host Game and Join Game, or
+start the host with `--host 6113` and the joiner with `--connect <host-ip>`.
+This protocol is for d2d clients only.
+
+Alt+Enter switches between a window
 and borderless fullscreen; `fullscreen = 1` in `d2d.cfg` starts that way.
 
 Widescreen is an opt-in quality-of-life improvement (`--widescreen`, or
@@ -177,7 +208,8 @@ d2d looks for the game data in this order, and the first hit wins:
 If the first hit is wrong, d2d stops with an error and doesn't try the
 next one. The launcher (`d2d-launcher`) finds an installed Diablo II and writes `data =`
 (and `patch =` for a non-1.14d install, pointing at `LODPatch_114d.exe`)
-into `d2d.cfg`. That file lives in `~/Library/Preferences/d2d` on macOS,
+into `d2d.cfg`. Without 1.14d's data d2d won't start, and the launcher won't
+launch it. That file lives in `~/Library/Preferences/d2d` on macOS,
 `~/.config/d2d` on Linux, and `Documents\My Games\d2d` on Windows.
 Your install is read in place and never changed. Its Fullscreen,
 Widescreen and Skip intro movies boxes set `fullscreen =`, `widescreen =` and

@@ -16,9 +16,9 @@ tail +0x1bc, free list +0x1c0; block = u32 length, 0x200 data bytes, u32 next at
 
 Covers: FUN_0053b280 queue, 0053b320, 0053b340, 0053b390, 0053b430, 0053b4b0,
 0053b520, 0053b570, 0053b9f0, 0053ba40, 0053baa0, 0053bb00, 0053bb70, 0053bc10,
-0053bdd0, 0053be40, 0053bee0, 0053bfd0, 0053c320, 0053c3f0, 0053c590, 0053c900,
-0053cb30, 0053cb80, 0053d2e0, 0053d4d0, 0053d710, 0053d780, 0053d7e0, 0053d8d0,
-0053d960, 0053e020, 0053e060, 0053e9b0.
+0053bdd0, 0053be40, 0053bee0, 0053bfd0, 0053c0e0, 0053c150, 0053c190, 0053c320,
+0053c3f0, 0053c590, 0053c900, 0053cb30, 0053cb80, 0053d2e0, 0053d4d0, 0053d710,
+0053d780, 0053d7e0, 0053d8d0, 0053d960, 0053e020, 0053e060, 0053e1a0, 0053e9b0.
 
 Hooked (their work is not claimed): 0x53_FD40 (game difficulty seed, returns a
 dword), 0x40_B430 / 0x40_B480 (pool, logged), 0x40_8A60 (fatal report, logged),
@@ -71,7 +71,7 @@ def u(value, width):
 
 
 # Fixed layouts: address -> (stack words, packet size, [(offset, width, source)]); source is "dl" (EDX low
-# byte), "edx" (EDX), "aN" (stack word N) or an integer constant. Written from the disassembly.
+# byte), "edx" (EDX, its low `width` bytes), "aN" (stack word N) or an integer constant. Written from the disassembly.
 FIXED = {
     0x53_B320: (0, 1, [(0, 1, "dl")]),
     0x53_B390: (4, 0xC, [(0, 1, "dl"), (1, 1, "a0"), (2, 4, "a1"), (6, 2, "a3"), (8, 4, "a2")]),
@@ -87,10 +87,15 @@ FIXED = {
                           (0xB, 1, "a5"), (0xC, 2, "a6"), (0xE, 2, "a7")]),
     0x53_BB70: (3, 10, [(0, 1, 0x6D), (1, 4, "edx"), (5, 2, "a0"), (7, 2, "a1"), (9, 1, "a2")]),
     0x53_BC10: (5, 0xB, [(0, 1, "dl"), (1, 1, "a0"), (2, 4, "a1"), (6, 2, "a2"), (8, 2, "a3"), (0xA, 1, "a4")]),
+    0x53_C0E0: (8, 0x18, [(0, 1, 0xA3), (1, 1, "dl"), (2, 2, "a0"), (4, 2, "a1"), (6, 1, "a2"), (7, 4, "a3"),
+                          (0xB, 1, "a4"), (0xC, 4, "a5"), (0x10, 4, "a6"), (0x14, 4, "a7")]),
+    0x53_C150: (2, 7, [(0, 1, 0xAB), (1, 1, "dl"), (2, 4, "a0"), (6, 1, "a1")]),
+    0x53_C190: (2, 8, [(0, 1, 0xA5), (1, 1, "dl"), (2, 4, "a0"), (6, 2, "a1")]),
     0x53_C590: (4, 0xD, [(0, 1, 0x23), (1, 1, "dl"), (2, 4, "a0"), (6, 1, "a1"), (7, 2, "a2"), (9, 4, "a3")]),
     0x53_CB30: (4, 0xD, [(0, 1, 0x7A), (1, 1, "dl"), (2, 1, "a0"), (3, 2, "a3"), (5, 4, "a2"), (9, 4, "a1")]),
     0x53_CB80: (6, 0x14, [(0, 1, 0x81), (1, 1, "a0"), (2, 2, "a3"), (4, 4, "a2"), (8, 4, "a1"), (0xC, 4, "a4"),
                           (0x10, 4, "a5")]),
+    0x53_E1A0: (0, 3, [(0, 1, 0xA4), (1, 2, "edx")]),
 }
 # Fixed layouts that first reject a byte >= 6 in stack word 0 with the fatal report (call-site address).
 FATAL6 = {
@@ -556,6 +561,140 @@ def run_queue(rng, count):
     return cases + 1
 
 
+def answer(queued, fatals):
+    """One builder run as the test reads it: the packet's hex, `fatal <site>`, or `-` for nothing queued."""
+    if fatals:
+        return f"fatal {fatals[0][1]:x}"
+    if not queued:
+        return "-"
+    return " ".join(packet.hex() for _, packet, _ in queued)
+
+
+def fixture_lines(rng, count):
+    """game.exe's own answers for tests/test_scmd_builders.cpp: `addr args... | answer`, args in hex."""
+    rig = Rig()
+    lines = []
+
+    def emit(address, args, queued, fatals):
+        lines.append(f"{address:x} {' '.join(f'{a:x}' for a in args)} | {answer(queued, fatals)}")
+
+    for address, (nstack, _, _) in FIXED.items():
+        for _ in range(count):
+            edx = rand_word(rng)
+            stack = [rand_word(rng) for _ in range(nstack)]
+            queued, fatals, _ = rig.call(address, stack, edx)
+            emit(address, [edx] + stack, queued, fatals)
+    for address, (nstack, _, _, _) in FATAL6.items():
+        for _ in range(count):
+            edx = rand_word(rng)
+            stack = [rand_word(rng) for _ in range(nstack)]
+            if rng.random() < 0.5:
+                stack[0] = (stack[0] & ~0xFF) | rng.choice((0, 1, 5, 6, 7, 0xFF, rng.getrandbits(8)))
+            queued, fatals, _ = rig.call(address, stack, edx)
+            emit(address, [edx] + stack, queued, fatals)
+    for address in COPIES:
+        for _ in range(count // 4):
+            data = bytes(rng.getrandbits(8) for _ in range(0x30))
+            pointer = rig.m.alloc(0x30)
+            rig.m.mu.mem_write(pointer, data)
+            queued, fatals, _ = rig.call(address, [], pointer)
+            lines.append(f"{address:x} {data.hex()} | {answer(queued, fatals)}")
+    queued, fatals, _ = rig.call(0x53_E020, [], rng.getrandbits(32))
+    emit(0x53_E020, [], queued, fatals)
+    for _ in range(count):
+        game = rig.m.alloc(0x100)
+        raw = bytearray(rng.getrandbits(8) for _ in range(0x100))
+        raw[0x70:0x74] = u(rng.choice((0, 0, 1, 0x100, 0x80000000)), 4)
+        raw[0x74:0x78] = u(rng.choice((0, 0, 1, 0x100, 0x80000000)), 4)
+        rig.m.mu.mem_write(game, bytes(raw))
+        rig.seed = rng.getrandbits(32)
+        edx = rand_word(rng)
+        queued, fatals, _ = rig.call(0x53_B340, [game], edx)
+        flags = [struct.unpack("<I", raw[at:at + 4])[0] for at in (0x70, 0x74)]
+        emit(0x53_B340, [edx, raw[0x6D], rig.seed] + flags, queued, fatals)
+    for _ in range(count * 2):
+        x = rand_word(rng)
+        d = rng.choice((0, 1, 0xFE, 0xFF, 0x100, 0xFFFD, 0xFFFE, 0xFFFF, 0x10000, 0xFFFFFFFF, 0x80000000, rng.getrandbits(32)))
+        y = (x - d) & 0xFFFFFFFF
+        for address in (0x53_BDD0, 0x53_E9B0):
+            queued, fatals, _ = rig.call(address, [y], x)
+            emit(address, [x, y], queued, fatals)
+        edx = rng.choice((0, 1, 0xFE, 0xFF, 0x100, 0xFFFF, rng.getrandbits(32), (rng.getrandbits(16) << 16) | rng.randrange(0xFF)))
+        value = rng.choice(EDGES + (rng.getrandbits(32),))
+        queued, fatals, _ = rig.call(0x53_BE40, [value], edx)
+        emit(0x53_BE40, [edx, value], queued, fatals)
+    unit = rig.m.alloc(0x40)
+    for _ in range(count * 2):
+        word = rng.getrandbits(32)
+        rig.m.mu.mem_write(unit, bytes(rng.getrandbits(8) for _ in range(0x40)))
+        pointer = rng.choice((unit, unit, 0))
+        ident = struct.unpack("<I", rig.m.read(unit + 0xC, 4))[0] if pointer else 0
+        index = rng.choice((0, 1, 0xFE, 0xFF, 0x100, 0x1FF, word & 0xFFFF, word, (rng.getrandbits(16) << 16) | rng.randrange(0xFF)))
+        value = rng.choice(EDGES + (word,))
+        queued, fatals, _ = rig.call(0x53_BEE0, [index, value], pointer)
+        emit(0x53_BEE0, [int(pointer != 0), ident, index, value], queued, fatals)
+        first = rand_word(rng)
+        second = rng.choice((first, (first + rng.choice((0, 1, 0xFE, 0xFF, 0x100, 0xFFFE, 0xFFFF, 0x10000))) & 0xFFFFFFFF,
+                             rand_word(rng)))
+        queued, fatals, _ = rig.call(0x53_BFD0, [index, first, second], pointer)
+        emit(0x53_BFD0, [int(pointer != 0), ident, index, first, second], queued, fatals)
+    for _ in range(count):
+        record = rig.m.alloc(0x20)
+        raw = bytes(rng.getrandbits(8) for _ in range(0x20))
+        rig.m.mu.mem_write(record, raw)
+        pointer = rng.choice((record, 0))
+        queued, fatals, _ = rig.call(0x53_D2E0, [], pointer)
+        emit(0x53_D2E0, [int(pointer != 0), raw[0], struct.unpack("<I", raw[12:16])[0]], queued, fatals)
+        edx = rand_word(rng)
+        stack = [rand_word(rng) for _ in range(7)]
+        stack[6] = rng.choice((0, 1, 0x100, 0x80000000, rng.getrandbits(32)))
+        queued, fatals, _ = rig.call(0x53_D4D0, stack, edx)
+        emit(0x53_D4D0, [edx] + stack, queued, fatals)
+    for address, (nstack, _, _) in BITPACKED.items():
+        for _ in range(count):
+            edx = rand_word(rng)
+            stack = [rand_word(rng) for _ in range(nstack)]
+            queued, fatals, _ = rig.call(address, stack, edx)
+            emit(address, [edx] + stack, queued, fatals)
+    world = mw.World()
+    machine = world.m
+    for _ in range(count * 2):
+        client = machine.alloc(0x200)
+        machine.mu.mem_write(client, bytes(0x200))
+        tail_len = rng.choice((None, 0, 1, 0x100, 0x1F0, 0x1FF, 0x200, rng.randrange(0, 0x201)))
+        size = rng.choice((1, 8, 0x15, 0x21, 0x100, 0x1FF, 0x200, 0x201, 0x205, 1 + rng.randrange(0x40)))
+        old = 0
+        if tail_len is not None:
+            old = machine.alloc(BLOCK)
+            machine.w32(old, tail_len)
+            machine.w32(old + NEXT, 0)
+        machine.w32(client + 0x1B8, old)
+        machine.w32(client + 0x1BC, old)
+        machine.w32(client + 0x1C0, 0)
+        pointer = machine.put(bytes(rng.getrandbits(8) for _ in range(size)))
+        world.run(QUEUE, pointer, size, regs={"edi": client}, nstack=2)
+        tail = machine.r32(client + 0x1BC)
+        where = "append" if tail == old and old else "new"
+        before = "-1" if tail_len is None else f"{tail_len:x}"
+        lines.append(f"{QUEUE:x} {before} {size:x} | {where} {machine.r32(tail):x}")
+    return lines
+
+
+def inc(count):
+    """Print tests/scmd_builders_cases.inc: the fixture lines as C string literals."""
+    lines = fixture_lines(random.Random(0x5C3E), count)
+    print(f"// Stock game.exe 1.14d's SCmd.cpp builders and queue; generated by tools/emu/scmd_senders.py inc {count}.")
+    print("// Each line: the address, its arguments in hex, `|`, what game.exe did. The arguments by address:")
+    print("// a builder: EDX, then the stack words (`fatal <site>` where it exits), but 53b340: EDX, the game's byte")
+    print("// +0x6d, the seed, its dwords +0x70 and +0x74; 53bee0 and 53bfd0: 1 with a unit (else 0), its id, then the")
+    print("// stack words; 53d2e0: 1 with a record (else 0), its byte +0 and dword +0xc; 53e020: none. A record copy")
+    print("// (53c900, 53d710, 53d780, 53d7e0, 53d8d0, 53d960, 53e060): the record's bytes. The queue (53b280): the")
+    print("// tail block's length before (-1: no block) and the packet's size, answered `append` or `new` and the")
+    print("// length after.")
+    for line in lines:
+        print(f'    "{line}",')
+
+
 def run_all():
     """Run every group; returns the case count."""
     rng = random.Random(0x5C3D)
@@ -573,4 +712,7 @@ def run_all():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "inc":
+        inc(int(sys.argv[2]))
+        sys.exit(0)
     mw.drive(__doc__, sys.modules[__name__], run_all, "SCmd.cpp builder and queue cases match the stock code")
